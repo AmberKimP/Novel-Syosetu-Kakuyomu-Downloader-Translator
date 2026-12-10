@@ -1,22 +1,22 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator/refs/heads/main/main.ico?v=2" width="128" height="128">
+<img src="https://raw.githubusercontent.com/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator/refs/heads/main/main.ico?v=2" width="128" height="128">
 
 # MINE DOWNLOADER
 
 ### Novel (Syosetu · Kakuyomu) Downloader & Translator
 
 <p>
-  <a href="https://github.com/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator/releases/latest">
-    <img src="https://img.shields.io/github/v/release/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator?display_name=tag&sort=date" alt="Latest Release">
+  <a href="https://github.com/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator/releases/latest">
+    <img src="https://img.shields.io/github/v/release/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator?display_name=tag&sort=date" alt="Latest Release">
   </a>
 
-  <a href="https://github.com/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator/releases">
-    <img src="https://img.shields.io/github/downloads/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator/total" alt="Downloads">
+  <a href="https://github.com/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator/releases">
+    <img src="https://img.shields.io/github/downloads/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator/total" alt="Downloads">
   </a>
 
-  <a href="https://github.com/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator">
-    <img src="https://img.shields.io/github/license/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator" alt="License">
+  <a href="https://github.com/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator">
+    <img src="https://img.shields.io/github/license/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator" alt="License">
   </a>
 
 </p>
@@ -26,9 +26,13 @@
 번역 및 EPUB 전자책 변환까지 한 곳에서 처리할 수 있는 Windows Desktop Application입니다.
 </p>
 
+<p>
+<sub>이 저장소는 <a href="https://github.com/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator">Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator</a>를 fork해 수정한 버전입니다.<br>원본 저작권과 MIT 라이선스는 <a href="LICENSE">LICENSE</a>에 그대로 있습니다.</sub>
+</p>
+
 <br/>
 
-<a href="https://minekmj.github.io/Novel-Syosetu-Kakuyomu-Downloader-Translator/latest.html">
+<a href="https://github.com/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator/releases/latest">
   <img src="https://img.shields.io/badge/Download-Latest%20Version-2ea44f?style=for-the-badge&logo=windows&logoColor=white" alt="Download Latest Version">
 </a>
 
@@ -109,7 +113,7 @@
 
 Python이나 별도의 개발 환경을 설치하지 않고 바로 실행하려면 EXE 버전을 사용할 수 있습니다.
 
-<a href="https://minekmj.github.io/Novel-Syosetu-Kakuyomu-Downloader-Translator/latest.html">
+<a href="https://github.com/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator/releases/latest">
   <img src="https://img.shields.io/badge/Download-Latest%20Version-2ea44f?style=for-the-badge&logo=windows&logoColor=white" alt="Download Latest Version">
 </a>
 
@@ -131,7 +135,7 @@ Python이나 별도의 개발 환경을 설치하지 않고 바로 실행하려�
 ### 1. 저장소 클론
 
 ```bash
-git clone https://github.com/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator.git
+git clone https://github.com/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator.git
 cd Novel-Syosetu-Kakuyomu-Downloader-Translator
 ```
 
@@ -205,7 +209,7 @@ USE_LOCAL_AI = True
 
 <div align="center">
 
-<a href="https://minekmj.github.io/Novel-Syosetu-Kakuyomu-Downloader-Translator/opinion/home.html">
+<a href="https://github.com/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator/issues">
   <img src="https://img.shields.io/badge/Send%20Feedback-의견%20보내기-5865F2?style=for-the-badge" alt="Send Feedback">
 </a>
 
@@ -254,8 +258,8 @@ Novel Downloader & Translator
 <br>
 <br>
 
-<a href="https://github.com/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator/releases/latest">Releases</a>
-  ·   <a href="https://minekmj.github.io/Novel-Syosetu-Kakuyomu-Downloader-Translator/opinion/home.html">Feedback</a>
-  ·   <a href="https://github.com/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator">GitHub</a>
+<a href="https://github.com/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator/releases/latest">Releases</a>
+  ·   <a href="https://github.com/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator/issues">Feedback</a>
+  ·   <a href="https://github.com/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator">GitHub</a>
 
 </div>

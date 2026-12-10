@@ -505,9 +505,9 @@ class InfoTab(QWidget):
                 btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(url)))
             return btn
 
-        btn_opinion = create_link_btn("의견 보내기", "https://minekmj.github.io/Novel-Syosetu-Kakuyomu-Downloader-Translator/opinion/home.html")
-        btn_release = create_link_btn("릴리즈", "https://github.com/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator/releases")
-        btn_github = create_link_btn("GitHub", "https://github.com/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator")
+        btn_opinion = create_link_btn("의견 보내기", "https://github.com/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator/issues")
+        btn_release = create_link_btn("릴리즈", "https://github.com/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator/releases")
+        btn_github = create_link_btn("GitHub", "https://github.com/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator")
         btn_update = create_link_btn("업데이트 내역", "UpdateView")
 
         link_layout.addStretch(1)
