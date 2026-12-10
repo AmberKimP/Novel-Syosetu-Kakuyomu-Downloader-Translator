@@ -145,6 +145,9 @@ class KakuyomuSite(BaseSite):
                 try:
                     data = json.loads(next_data_script.string)
                     apollo_state = data.get("props", {}).get("pageProps", {}).get("__APOLLO_STATE__", {})
+                    status = (apollo_state.get(f"Work:{novel_code}") or {}).get("serialStatus")
+                    if status:
+                        self.completed = status == "COMPLETED"
                     episodes = [
                         v for k, v in apollo_state.items()
                         if isinstance(v, dict) and (k.startswith("Episode:") or v.get("__typename") == "Episode")

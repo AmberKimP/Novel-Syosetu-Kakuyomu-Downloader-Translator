@@ -4,7 +4,7 @@ import webbrowser
 from PySide6.QtWidgets import (
     QWidget, QFrame, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QSizePolicy, QMenu,
-    QMessageBox, QApplication
+    QMessageBox, QApplication, QInputDialog
 )
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QAction
@@ -14,6 +14,7 @@ from app_state import state
 from system.data import load_data, save_data, open_folder
 import main.thread_pyqt as thread_pyqt
 from .dialogs import EditTitleDialog, EditTitleRawDialog, EditActDialog, DownloadDetailDialog
+from .list_service import DONE_GROUP, group_names, add_group, set_group, auto_mark_done, remember_total
 from UI import ui_codes
 
 def find_downloaded_txt(title_text, raw_title, site_url=None, outfolder=None):
@@ -55,10 +56,19 @@ def find_downloaded_txts(title_text, raw_title, outfolder=None):
 class AddressRowWidget(QWidget):
     status_updated = Signal()
     fetch_finished = Signal()
+    group_changed = Signal()
 
-    def __init__(self, site_url, title_text=None, parent=None, last="0", down_time="0", act_massage="", title_raw_text="", main_window=None):
+    def __init__(self, site_url, title_text=None, parent=None, last="0", down_time="0", act_massage="", title_raw_text="", main_window=None,
+                 group="", total="", total_time=""):
         super().__init__(parent)
         self.site_url = site_url
+        self.group = group or ""
+        self.total = str(total or "")
+        self.total_time = str(total_time or "")
+        self.completed = None            # 마지막 조회에서 본 완결 여부 (True/False/None)
+        self.worker = None
+        self._old_workers = []           # 아직 끝나지 않은 이전 조회 스레드 (참조를 놓으면 Qt가 앱을 종료시킨다)
+        self._pending_check = False      # 조회 중에 다운로드가 끝나면: 지금 조회가 끝난 뒤 완결 확인 조회를 한 번 더
         self.main_window = main_window
         self.last = "0" if last == "" else last
         self.down_time = "0" if not down_time else down_time
@@ -178,29 +188,100 @@ class AddressRowWidget(QWidget):
         self.customContextMenuRequested.connect(self.show_context_menu)
         self.start_async_fetch()
 
+    @property
+    def is_done_group(self):
+        return self.group == DONE_GROUP
+
+    def _refresh_label(self):
+        time_display = f" - {self.time}" if self.time else ""
+        done = " · 완료" if self.is_done_group else ""
+        self.new_and_now.setText(f"{self.last} / {self.now} 화{time_display}{done}")
+
     def start_async_fetch(self):
         if self.is_empty:
             return
+        if self.is_done_group:
+            # 완료 그룹은 최신화를 확인하지 않고, 넣을 때 기록한 전체 화수를 보여 준다
+            if self.total:
+                self.is_loading = False
+                self.now = self.total
+                self.time = self.time or self.total_time
+                self._refresh_label()
+                return
+            # 화수를 모르고 완료에 들어온 작품은 한 번만 조회해서 기록한다
+        if self.is_loading:
+            return  # 이미 조회 중: 결과가 곧 온다 (돌고 있는 스레드를 바꾸지 않는다)
+        self._start_worker(False)
+
+    def _start_worker(self, check_completed):
         self.is_loading = True
         self.new_and_now.setText("조회 중...")
-        self.worker = thread_pyqt.FetchNewNumberWorker(self.site_url, True)
-        self.worker.finished.connect(self.update_new_label)
-        self.worker.start()
+        self._old_workers = [w for w in self._old_workers if w.isRunning()]
+        if self.worker is not None:
+            self._old_workers.append(self.worker)
+        worker = thread_pyqt.FetchNewNumberWorker(self.site_url, True, check_completed)
+        worker.finished.connect(lambda result, w=worker, c=check_completed: self._on_fetched(w, result, c))
+        self.worker = worker
+        worker.start()
 
-    def update_new_label(self, result_text):
+    def _on_fetched(self, worker, result_text, check_completed):
+        try:
+            from shiboken6 import isValid
+            if not isValid(self):
+                return  # 조회 중에 삭제된 행
+        except ImportError:
+            pass
+        if worker is not self.worker:
+            return  # 이전 조회의 늦은 결과
+        self.update_new_label(result_text, check_completed)
+        if self._pending_check and not self.is_done_group:
+            self._pending_check = False
+            self._start_worker(True)
+
+    def update_new_label(self, result_text, check_done=False):
         self.is_loading = False
         self.now = str(result_text[0])
         self.time = str(result_text[1]) if len(result_text) > 1 and result_text[1] else ""
-        time_display = f" - {self.time}" if self.time else ""
-        self.new_and_now.setText(f"{self.last} / {self.now} 화{time_display}")
+        self.completed = result_text[2] if len(result_text) > 2 else None
+        if self.now.isdigit() and not self.is_empty:
+            try:
+                if self.is_done_group and not self.total:
+                    if remember_total(self.title_text, self.now, self.time):
+                        self.total, self.total_time = self.now, self.time
+                elif check_done and self.is_fully_downloaded_and_completed():
+                    if auto_mark_done(self.title_text, self.now, self.time):
+                        self.group = DONE_GROUP
+                        self.total, self.total_time = self.now, self.time
+                        self.group_changed.emit()
+            except Exception as e:
+                print(f"완료 그룹 기록 실패 ({self.title_text}): {e}")
+        self._refresh_label()
         self.status_updated.emit()
         self.fetch_finished.emit()
+
+    def is_fully_downloaded_and_completed(self):
+        """사이트가 완결이라고 하고, 최신 화까지 다 받았다."""
+        return (self.completed is True and self.last.isdigit() and self.now.isdigit()
+                and int(self.now) > 0 and int(self.last) >= int(self.now))
+
+    def check_done_after_download(self, start=None, prev_last=None):
+        """다운로드가 끝나면 최신화/완결 여부를 새로 확인한다. 완결이고 끝까지 받았으면 완료 그룹으로 옮긴다.
+        받은 범위가 앞서 받은 화와 이어지지 않으면(예: 처음인데 90~100화만) 끝까지 받은 것으로 보지 않는다."""
+        if self.is_empty or self.is_done_group:
+            return
+        if start is not None:
+            s, p = str(start), str(prev_last if prev_last is not None else "0")
+            if s.isdigit() and p.isdigit() and int(s) > int(p) + 1:
+                return
+        if self.is_loading:
+            self._pending_check = True
+            return
+        self._start_worker(True)
 
     def update_download_info(self, last, down_time):
         self.last = str(last)
         self.down_time = str(down_time)
-        time_display = f" - {self.time}" if self.time else ""
-        self.new_and_now.setText(f"{self.last} / {self.now} 화{time_display}")
+        self._refresh_label()
         self.status_updated.emit()
 
     def set_download_state(self, state_text, enabled=True):
@@ -240,9 +321,54 @@ class AddressRowWidget(QWidget):
         menu.addAction(visit_action)
         menu.addAction(backup_action)
         menu.addSeparator()
+        self._add_group_menu(menu)
+        menu.addSeparator()
         menu.addAction(delete_action)
 
         menu.exec(self.mapToGlobal(pos))
+
+    def _add_group_menu(self, menu):
+        group_menu = menu.addMenu(f"그룹: {self.group or '없음'}")
+        none_action = group_menu.addAction("그룹 없음")
+        none_action.setCheckable(True)
+        none_action.setChecked(not self.group)
+        none_action.triggered.connect(lambda: self.move_to_group(""))
+        group_menu.addSeparator()
+        for name in group_names(load_data()):
+            act = group_menu.addAction(name)
+            act.setCheckable(True)
+            act.setChecked(name == self.group)
+            act.triggered.connect(lambda _=False, g=name: self.move_to_group(g))
+        group_menu.addSeparator()
+        new_action = group_menu.addAction("새 그룹 만들기...")
+        new_action.triggered.connect(self.move_to_new_group)
+
+    def move_to_new_group(self):
+        name, ok = QInputDialog.getText(self, "새 그룹", "그룹 이름:")
+        name = (name or "").strip()
+        if not ok or not name:
+            return
+        if not add_group(name) and name not in group_names(load_data()):
+            QMessageBox.warning(self, "알림", f"'{name}' 은(는) 그룹 이름으로 쓸 수 없습니다.")
+            return
+        self.move_to_group(name)
+
+    def move_to_group(self, group):
+        if group == self.group:
+            return
+        total = self.now if group == DONE_GROUP and self.now.isdigit() else None
+        when = self.time if total else None
+        if not set_group(self.title_text, group, total, when):
+            return
+        was_done = self.is_done_group
+        self.group = group
+        if total:
+            self.total, self.total_time = total, when or ""
+        if was_done and not self.is_done_group:
+            self.start_async_fetch()  # 완료에서 빼면 다시 최신화를 확인한다
+        else:
+            self._refresh_label()
+        self.group_changed.emit()
 
     def open_edit_title_dialog(self):
         dialog = EditTitleDialog(self.title_text, self)

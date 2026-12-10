@@ -428,7 +428,11 @@ def test_pin_main_window(app):
         assert w.windowTitle().startswith("[01] MINE DOWNLOADER")
         assert _describe(w) == PIN_MAIN
         # 나중에 넣은 '배치 번역'은 LAST: 기존 번호(작품 행 포함)를 밀지 않고 맨 뒤에 온다
-        assert ui_codes.button_code(w.header_bar.batch_btn) == f"01-{len(ui_codes.buttons_of(w)):02d}"
+        assert ui_codes.button_code(w.header_bar.batch_btn) == "01-16"
+        # 그 뒤에 넣은 그룹 콤보/삭제 버튼도 LAST: 배치 번역 번호를 밀지 않는다
+        assert ui_codes.button_code(w.control_bar.group_del_btn) == "01-17"
+        assert len(ui_codes.buttons_of(w)) == 17
+        assert ui_codes.fields_of(w)["C"][-1] is w.control_bar.group_combo
     finally:
         w.click_watcher.stop()
         w.hide(); w.deleteLater()

@@ -20,7 +20,8 @@ from .ui_components import (
 from .download_manager import DownloadManager
 from .list_service import (
     normalize_site_url, filter_and_sort_rows,
-    save_novel_entry, delete_novel_entry
+    save_novel_entry, delete_novel_entry,
+    group_names, delete_group, DONE_GROUP, ALL_GROUPS, NO_GROUP
 )
 from .handlers import (
     init_system_config, check_app_version,
@@ -72,6 +73,7 @@ class MainWindow(QMainWindow):
         self.control_bar.filter_changed.connect(self.apply_filter_and_sort)
         self.control_bar.sort_changed.connect(self.on_sort_changed)
         self.control_bar.refresh_clicked.connect(self.refresh_all_rows)
+        self.control_bar.group_delete_clicked.connect(self.delete_selected_group)
         self.main_layout.addWidget(self.control_bar)
 
         self.scroll_area = SmoothScrollArea(self)
@@ -152,6 +154,7 @@ class MainWindow(QMainWindow):
         self.refresh_timer.stop()
         for row in self.row_widgets:
             row.start_async_fetch()
+        self.check_all_fetched()  # 완료 그룹만 있으면 조회할 것이 없다
 
     def on_sort_changed(self):
         self.newly_added_widget = None
@@ -163,7 +166,8 @@ class MainWindow(QMainWindow):
         only_rem = self.filter_chk.isChecked()
 
         visible_widgets = filter_and_sort_rows(
-            self.row_widgets, query, mode, only_rem, self.newly_added_widget
+            self.row_widgets, query, mode, only_rem, self.newly_added_widget,
+            group=self.control_bar.selected_group()
         )
         for row in visible_widgets:
             self.rows_layout.addWidget(row)
@@ -181,11 +185,15 @@ class MainWindow(QMainWindow):
                 down_time=item.get("down_time", "0"),
                 act_massage=item.get("act_masseage", ""),
                 title_raw_text=item.get("original_title", ""),
-                main_window=self
+                main_window=self,
+                group=item.get("group", ""),
+                total=item.get("total", ""),
+                total_time=item.get("total_time", "")
             )
             row.del_btn.clicked.connect(lambda _, r=row: self.delete_row(r))
             row.status_updated.connect(self.apply_filter_and_sort)
             row.fetch_finished.connect(self.check_all_fetched)
+            row.group_changed.connect(self.on_group_changed)
 
             self.rows_layout.addWidget(row)
             self.row_widgets.append(row)
@@ -195,6 +203,42 @@ class MainWindow(QMainWindow):
         else:
             self.is_first_massage.hide()
 
+        self.reload_groups()
+        self.apply_filter_and_sort()
+        self.check_all_fetched()
+
+    def reload_groups(self):
+        self.control_bar.set_groups(group_names(load_data()), ALL_GROUPS, NO_GROUP, DONE_GROUP)
+
+    def on_group_changed(self):
+        # 새로고침 때 여러 작품이 한꺼번에 완료로 옮겨져도 목록 갱신은 한 번만 한다
+        timer = getattr(self, "_group_timer", None)
+        if timer is None:
+            timer = self._group_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(200)
+            timer.timeout.connect(self._apply_group_change)
+        timer.start()
+
+    def _apply_group_change(self):
+        self.reload_groups()
+        self.apply_filter_and_sort()
+        self.check_all_fetched()
+
+    def delete_selected_group(self):
+        name = self.control_bar.selected_group()
+        if not name or name in (ALL_GROUPS, NO_GROUP, DONE_GROUP):
+            return
+        ans = QMessageBox.question(
+            self, "그룹 삭제",
+            f"'{name}' 그룹을 삭제할까요?\n그룹 안의 작품은 삭제되지 않고 '그룹 없음'으로 옮겨집니다.")
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        delete_group(name)
+        for row in self.row_widgets:
+            if row.group == name:
+                row.group = ""
+        self.reload_groups()
         self.apply_filter_and_sort()
 
     def add_address_row(self):
@@ -228,6 +272,7 @@ class MainWindow(QMainWindow):
         row.del_btn.clicked.connect(lambda _, r=row: self.delete_row(r))
         row.status_updated.connect(self.apply_filter_and_sort)
         row.fetch_finished.connect(self.check_all_fetched)
+        row.group_changed.connect(self.on_group_changed)
 
         self.refresh_btn.setEnabled(False)
         self.refresh_timer.stop()
@@ -240,6 +285,12 @@ class MainWindow(QMainWindow):
             self.search_edit.blockSignals(True)
             self.search_edit.clear()
             self.search_edit.blockSignals(False)
+        # 새 작품은 그룹이 없으니 그룹 거르기를 풀어서 보이게 한다
+        if self.control_bar.group_combo.currentIndex() > 0:
+            self.control_bar.group_combo.blockSignals(True)
+            self.control_bar.group_combo.setCurrentIndex(0)
+            self.control_bar.group_combo.blockSignals(False)
+            self.control_bar._update_del_btn()
 
         self.apply_filter_and_sort()
         self.scroll_area.target_scroll_value = 0

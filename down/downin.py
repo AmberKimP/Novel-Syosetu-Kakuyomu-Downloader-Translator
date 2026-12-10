@@ -137,4 +137,5 @@ CheckTitle = down.CheckTitle
 CheckTitle_Raw = down.CheckTitle_Raw
 Download = down.Download
 new_number = down.new_number
+new_status = down.new_status
 number_average = down.number_average

@@ -102,6 +102,20 @@ def new_number(site, have=False):
     handler, clean_site = SiteRegistry.resolve(site)
     return Fs(handler.get_new_number(clean_site, have))
 
+def new_status(site, check_completed=False):
+    """(최신 화, 최신화 날짜, 완결 여부). 완결 여부는 True/False/None(모름).
+    check_completed 가 False 면 완결 여부를 따로 조회하지 않는다 (None, 요청을 아낀다)."""
+    handler, clean_site = SiteRegistry.resolve(site)
+    res = Fs(handler.get_new_number(clean_site, True))
+    num, when = res  # 실패(None)면 예외: 호출하는 쪽이 '오류'로 표시한다
+    completed = None
+    if check_completed:
+        try:
+            completed = handler.fetch_completed(clean_site)
+        except Exception as e:
+            print(f"완결 여부 확인 실패 ({site}): {e}")
+    return num, when, completed
+
 def number_average(site):
     handler, clean_site = SiteRegistry.resolve(site)
     new = Fs(handler.get_number_average(clean_site))

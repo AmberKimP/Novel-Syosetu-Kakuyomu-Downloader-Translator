@@ -93,17 +93,18 @@ class FetchNewNumberWorker(QThread):
     finished = Signal(tuple)
     _semaphore = threading.Semaphore(10)
 
-    def __init__(self, site_url, use_have=False):
+    def __init__(self, site_url, use_have=False, check_completed=False):
         super().__init__()
         self.site_url = site_url
         self.use_have = use_have
+        self.check_completed = check_completed
 
     def run(self):
         try:
             with FetchNewNumberWorker._semaphore:
                 if self.use_have:
-                    num, time = DOWN.downin.new_number(self.site_url, True)
-                    self.finished.emit((str(num), time))
+                    num, time, completed = DOWN.downin.new_status(self.site_url, self.check_completed)
+                    self.finished.emit((str(num), time, completed))
                 else:
                     num = DOWN.downin.new_number(self.site_url)
                     self.finished.emit((str(num), ""))

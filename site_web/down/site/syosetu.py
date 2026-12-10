@@ -157,6 +157,27 @@ class SyosetuSite(BaseSite):
                 print(f"오류 발생 ({novel_code}): {e}")
                 return None
 
+    def fetch_completed(self, novel_code: str, session=None):
+        """나로우 API 의 end 값으로 완결 여부 (0 = 완결/단편, 1 = 연재 중). 모르면 None."""
+        own = session is None
+        session = session or self.create_session()
+        try:
+            for api in ("novelapi", "novel18api"):
+                res = session.get(
+                    f"https://api.syosetu.com/{api}/api/",
+                    params={"out": "json", "of": "e", "ncode": novel_code}, timeout=15)
+                if res.status_code != 200:
+                    continue
+                data = res.json()
+                if isinstance(data, list) and len(data) > 1 and "end" in data[1]:
+                    return int(data[1]["end"]) == 0
+        except Exception as e:
+            print(f"완결 여부 확인 실패 ({novel_code}): {e}")
+        finally:
+            if own:
+                session.close()
+        return None
+
     def get_number_average(self, novel_code: str):
         code_match = re.search(r"(n\d{4}[a-z]+)", str(novel_code), re.I)
         novel_code = code_match.group(1).lower() if code_match else str(novel_code).strip("/")

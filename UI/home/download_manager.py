@@ -87,7 +87,13 @@ class DownloadManager:
                         save_data(data)
 
                 if row_widget:
+                    prev_last = getattr(row_widget, "last", None)
                     row_widget.update_download_info(end, now_time_str)
+                    # 완결 작품을 끝까지 받았으면 완료 그룹으로 옮긴다 (완결 여부는 새로 조회)
+                    try:
+                        row_widget.check_done_after_download(start, prev_last)
+                    except Exception as e:
+                        print(f"완료 확인 실패 ({title_text}): {e}")
 
                 if nums:
                     # 작품 고유 ID로 몇 화까지 받았는지 남긴다 (배치 번역 창이 읽는다)

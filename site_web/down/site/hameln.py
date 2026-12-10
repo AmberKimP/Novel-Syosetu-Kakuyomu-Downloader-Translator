@@ -265,6 +265,26 @@ class HamelnSite(BaseSite):
         finally:
             session.close()
 
+    def fetch_completed(self, novel_code: str, session=None):
+        """소설 정보 페이지(ss_detail)의 '話数' 칸으로 완결 여부. 칸을 못 찾으면 None (자동 이동 안 함)."""
+        nid, self.is_r18 = self.parse_novel_code(novel_code)
+        base_url = "https://h.syosetu.org" if self.is_r18 else "https://syosetu.org"
+        url = f"{base_url}/?mode=ss_detail&nid={nid}"
+        own = session is None
+        session = session or self.create_session()
+        try:
+            self.http_cookie(session)
+            res = self.http_get(url, session=session, is_r18=self.is_r18, headers={"Referer": url}, timeout=15)
+            if res.status_code != 200:
+                return None
+            return parse_completed_from_detail(res.text)
+        except Exception as e:
+            print(f"하멜른 완결 여부 확인 실패 ({novel_code}): {e}")
+            return None
+        finally:
+            if own:
+                session.close()
+
     def get_number_average(self, novel_code: str):
         nid, self.is_r18 = self.parse_novel_code(novel_code)
         base_url = "https://h.syosetu.org" if self.is_r18 else "https://syosetu.org"
@@ -346,3 +366,22 @@ def new_hameln(novel_code, have_make=False):
 
 def find_ep_hameln_average(novel_code):
     return HamelnSite().get_number_average(novel_code)
+
+def parse_completed_from_detail(html: str):
+    """하멜른 소설 정보 표에서 '話数'(또는 '状態') 칸 옆 글자만 본다.
+    줄거리/작가의 말 속 '完結' 같은 글자로 잘못 판단하지 않도록 표 칸만 읽는다."""
+    soup = BeautifulSoup(html, "html.parser")
+    for cell in soup.find_all(["td", "th"]):
+        if cell.get_text(strip=True) not in ("話数", "状態", "連載状況"):
+            continue
+        value = cell.find_next_sibling(["td", "th"])
+        if value is None:
+            continue
+        text = value.get_text(" ", strip=True)
+        if "未完" in text or "連載中" in text:
+            return False
+        if "完結" in text or "短編" in text:
+            return True
+        if "連載" in text:
+            return False
+    return None

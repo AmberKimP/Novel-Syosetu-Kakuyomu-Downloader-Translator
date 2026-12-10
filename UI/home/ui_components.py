@@ -127,6 +127,7 @@ class ListControlBar(QWidget):
     filter_changed = Signal()
     sort_changed = Signal()
     refresh_clicked = Signal()
+    group_delete_clicked = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -156,10 +157,51 @@ class ListControlBar(QWidget):
         self.filter_chk = ToggleSwitch("남은 화수 있음", self)
         self.filter_chk.stateChanged.connect(lambda *_: self.filter_changed.emit())
 
+        # 나중에 넣은 그룹 콤보/버튼은 LAST: 기존 UI 코드 번호를 밀지 않는다
+        self.group_combo = QComboBox(self)
+        self.group_combo.setFixedHeight(36)
+        self.group_combo.setMinimumWidth(110)
+        self.group_combo.setToolTip("그룹으로 거르기 (작품을 오른쪽 클릭해 그룹을 바꿉니다)")
+        self.group_combo.setProperty(ui_codes.LAST, True)
+        self.group_combo.currentIndexChanged.connect(lambda *_: self._on_group_changed())
+
+        self.group_del_btn = QPushButton("그룹 삭제", self)
+        self.group_del_btn.setObjectName("secondaryBtn")
+        self.group_del_btn.setFixedHeight(36)
+        self.group_del_btn.setEnabled(False)
+        self.group_del_btn.setProperty(ui_codes.LAST, True)
+        self.group_del_btn.clicked.connect(self.group_delete_clicked.emit)
+
         layout.addWidget(self.search_edit, 1)
+        layout.addWidget(self.group_combo)
+        layout.addWidget(self.group_del_btn)
         layout.addWidget(self.sort_combo)
         layout.addWidget(self.refresh_btn)
         layout.addWidget(self.filter_chk)
+
+    def selected_group(self):
+        return self.group_combo.currentData() or ""
+
+    def set_groups(self, names, all_label, none_label, done_name):
+        """콤보 항목을 다시 채운다. 고르고 있던 그룹이 남아 있으면 그대로 둔다."""
+        current = self.selected_group() or all_label
+        self.group_combo.blockSignals(True)
+        self.group_combo.clear()
+        for name in [all_label, none_label, *names]:
+            self.group_combo.addItem(name, name)
+        idx = self.group_combo.findData(current)
+        self.group_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.group_combo.blockSignals(False)
+        self._done_name, self._fixed = done_name, (all_label, none_label, done_name)
+        self._update_del_btn()
+
+    def _update_del_btn(self):
+        fixed = getattr(self, "_fixed", ())
+        self.group_del_btn.setEnabled(bool(self.selected_group()) and self.selected_group() not in fixed)
+
+    def _on_group_changed(self):
+        self._update_del_btn()
+        self.filter_changed.emit()
 
 class DownloadBottomBar(QFrame):
     def __init__(self, parent=None):

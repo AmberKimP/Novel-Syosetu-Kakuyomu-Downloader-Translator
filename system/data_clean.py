@@ -107,6 +107,7 @@ def data_clean(data: dict):
 
     d.set_src(DATA_FILE_LIST)
     d.get_data("list", {})
+    d.get_data("groups", [])
 
     d.set_src(DATA_FILE_TRANS)
     d.get_data("translate_ai_target", 0)

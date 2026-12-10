@@ -115,6 +115,12 @@ class ContentParser:
 class BaseSite:
     site_name = ""
     base_data = None  # 외부 주입용
+    # get_new_number(have_make=True) 중에 알게 된 완결 여부: True(완결) / False(연재 중) / None(모름)
+    completed = None
+
+    def fetch_completed(self, novel_code: str, session=None):
+        """완결 여부. 기본은 get_new_number 가 페이지에서 읽어 둔 값 (카쿠요무). 사이트별로 덮어쓴다."""
+        return self.completed
 
     @classmethod
     def match(cls, site_str: str) -> bool:
