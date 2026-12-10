@@ -228,3 +228,4 @@ class BatchTranslateDialog(QDialog):
             return
         from UI import trans_view
         trans_view.open_translate_dialog(self.main_window, paths)
+        self.close()  # 번역창(10)으로 넘겼으면 배치 번역 창은 닫는다 (다시 열면 진행 기록을 새로 읽는다)

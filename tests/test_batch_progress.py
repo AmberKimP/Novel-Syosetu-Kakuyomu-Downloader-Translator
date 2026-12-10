@@ -120,14 +120,18 @@ def test_batch_dialog_filter_and_send(pfile, tmp_path, monkeypatch):
         assert not d.table.isRowHidden(0) and d.table.isRowHidden(1)
         assert "번역 완료 1개" in d.summary_lbl.text() and "표시 1개" in d.summary_lbl.text()
         d.set_view(batch_dialog.VIEW_PENDING)
+        d.show()
         d.translate_all()
         assert sent == [[f1]]
+        assert not d.isVisible()                    # 번역창을 열면 배치 번역 창은 닫는다 (18-07 체크 항목 번역·18-08 전체 번역)
+        d.show()
         d.set_view(batch_dialog.VIEW_ALL)
         assert not d.table.isRowHidden(0) and not d.table.isRowHidden(1)
         d.table.item(0, batch_dialog.COL_CHECK).setCheckState(Qt.CheckState.Checked)
         monkeypatch.setattr(batch_dialog.QMessageBox, "information", lambda *a, **k: None)
         d.translate_checked()                       # 파일 없는 작품만 체크: 번역창을 열지 않는다
         assert sent == [[f1]]
+        assert d.isVisible()                        # 번역창을 열지 않았으면 닫지 않는다
     finally:
         d.deleteLater()
 
