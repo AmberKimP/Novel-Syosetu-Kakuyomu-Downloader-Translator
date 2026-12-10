@@ -1,5 +1,6 @@
 import argparse
 import os
+import re
 import shutil
 import sys
 import threading
@@ -35,6 +36,23 @@ try:
     from system.v import V
 except Exception:
     pass
+
+
+def _version_tuple(text):
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", str(text).strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _is_newer(latest, current):
+    """릴리즈 버전이 현재 버전보다 높을 때만 업데이트를 권한다.
+
+    빌드 때 버전이 자동으로 올라가므로, 아직 릴리즈하지 않은 빌드가 옛 릴리즈로 '업데이트'하지 않게 한다.
+    형식을 알 수 없으면 예전처럼 다르기만 하면 새 버전으로 본다.
+    """
+    a, b = _version_tuple(latest), _version_tuple(current)
+    if a is None or b is None:
+        return latest != current
+    return a > b
 
 
 def format_file_size(size):
@@ -340,7 +358,7 @@ def check_and_update(root, sub_label, callback, retry=0):
                     return
 
                 latest_version = release.get("tag_name", "")
-                if not latest_version or latest_version == str(V):
+                if not latest_version or not _is_newer(latest_version, str(V)):
                     callback(True)
                     return
 
