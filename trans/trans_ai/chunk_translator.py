@@ -38,7 +38,10 @@ from trans.trans_ai_utils import (
 )
 from . import config
 from .config import ForceStopException
-from .chunk_utils import _is_stopped, adjust_split_mid, peel_edge_delimiters, delimiter_split_index
+from .chunk_utils import (
+    _is_stopped, adjust_split_mid, peel_edge_delimiters, delimiter_split_index,
+    load_piece, save_piece, load_split, save_split, too_much_japanese,
+)
 
 # 서버 혼잡(503 등): 시도 횟수에 넣지 않고 점점 길게 기다린다. 청크를 나눠도 풀리지 않으므로 나누지 않는다.
 OVERLOAD_BASE_WAIT = 10.0      # 첫 대기(초), 이후 2배씩
@@ -57,16 +60,55 @@ class ServerOverloadError(ChunkFailedError):
     """서버 혼잡이 계속돼 포기한 청크."""
 
 
+class CensorBlockedError(ChunkFailedError):
+    """나눠도 검열 차단(빈 응답)이 계속돼 포기한 청크. 같은 원문은 다시 보내도 막힐 가능성이 크다."""
+
+
 def _err_text(e):
     """로그용 오류 문구: 메시지가 비면(asyncio.TimeoutError 등) 예외 이름이라도 남긴다."""
     text = str(e).strip()
     return f'{type(e).__name__}: {text}' if text else type(e).__name__
 
 
+_ERR_CODE_FIELD_RE = re.compile(r"""['"]code['"]\s*:\s*(\d{3})""")
+_ERR_CODE_LEAD_RE = re.compile(r"""^\s*(\d{3})\b""")
+_ERR_MSG_RE = re.compile(r"""['"]message['"]\s*:\s*(?:'([^']*)'|"([^"]*)")""")
+
+
+def _short_err(e, limit=160):
+    """서버 혼잡처럼 자주 찍히는 오류는 상태 코드와 메시지만 남긴다 (오류 JSON 전체가 줄마다 들어가 로그가 커지지 않게)."""
+    text = ' '.join(str(e).split())
+    m = _ERR_MSG_RE.search(text)
+    if m:
+        code = _ERR_CODE_FIELD_RE.search(text) or _ERR_CODE_LEAD_RE.search(text)
+        text = f'{code.group(1) + " " if code else ""}{m.group(1) if m.group(1) is not None else m.group(2)}'
+    text = text or type(e).__name__
+    return text[:limit] + ('…' if len(text) > limit else '')
+
+
 def _reply_preview(text, limit=80):
     """실패한 응답을 로그에 남길 짧은 문구: 길이와 앞부분 (한글 0%·일어 0% 응답의 실제 내용을 알 수 있게)."""
     t = ' '.join(str(text or '').split())
     return f'[응답 {len(str(text or ""))}자: "{t[:limit]}{"…" if len(t) > limit else ""}"]'
+
+
+_CENSOR_FINISH = ('SAFETY', 'RECITATION', 'PROHIBITED', 'BLOCKLIST', 'SPII')
+
+
+def _looks_censored(reason):
+    """빈 응답의 이유가 검열·차단 계열인가. 이유가 없거나 입력 차단·거절·필터면 그렇다고 본다.
+    생성이 다른 이유(OTHER 등)로 멈춘 것은 아니다 (MAX_TOKENS는 모델 쪽에서 예외로 바뀐다)."""
+    r = str(reason or '')
+    if r.startswith('출력 중단: '):
+        return any(k in r for k in _CENSOR_FINISH)
+    return True
+
+
+def _keeps_sibling(err):
+    """분할한 한쪽 조각이 이 오류로 실패해도 다른 쪽은 끝까지 번역해 저장해 둘 것인가.
+
+    검열 차단·분할 한계처럼 그 조각만의 문제면 그렇다. 서버 혼잡은 다른 쪽도 같이 막히므로 바로 멈춘다."""
+    return isinstance(err, ChunkFailedError) and not isinstance(err, ServerOverloadError)
 
 
 def _halt(ai_target, reason):
@@ -233,6 +275,16 @@ def _build_chunk_system_prompt(current_chunk, masked_chunk, raw, expected_img_co
 
 async def translate_chunk_safe_async(chunk, *args, raw=False, **kwargs):
     """청크 하나를 번역한다. 앞뒤 '+---+' 줄은 떼고 보낸 뒤 다시 붙인다(모델이 빠뜨려 버려지는 응답을 막는다)."""
+    piece_dir = kwargs.get('piece_dir')
+    if piece_dir and kwargs.get('depth', 0) >= 1:
+        # 지난 실행에서 청크가 실패할 때 남겨 둔 성공 조각 (분할 단계에서 저장한 것과 같은 원문으로 찾는다)
+        cached = load_piece(piece_dir, chunk, raw)
+        if cached is not None:
+            log_callback, check_i = kwargs.get('log_callback'), kwargs.get('check_i')
+            if log_callback and not (check_i and check_i()):
+                log_callback(f"[{kwargs.get('chunk_idx', 0)} - {kwargs.get('model_name', '')}] [{kwargs.get('depth')}] "
+                             f'지난 실행에서 번역해 둔 조각 사용 ({len(chunk.splitlines())}줄, 다시 요청하지 않음)')
+            return cached, len(chunk.splitlines()), False
     if raw:
         return await _translate_chunk_core(chunk, *args, raw=raw, **kwargs)
     head, core, tail = peel_edge_delimiters(chunk)
@@ -269,8 +321,11 @@ async def _translate_chunk_core(
     semaphore=None,
     concurrency=4,
     session_id=None,
-    term_collector=None
+    term_collector=None,
+    piece_dir=None
 ):
+    """piece_dir: 조각 저장소 폴더(chunk_utils.PIECES_DIR). 주면 지난 실행에서 성공한 조각과 나눈 위치를 다시 쓰고,
+    이번에 청크가 실패하면 성공한 조각을 남긴다."""
     if dicts is None:
         dicts = {}
     if max_retries is None:
@@ -290,7 +345,13 @@ async def _translate_chunk_core(
 
     force_split = br_start > 0
 
-    if not force_split and get_japanese_ratio(chunk) < 0.03:
+    # 지난 실행에서 이 청크가 실패했을 때 남긴 것: 성공한 조각은 그대로 쓰고, 나눴던 원문은 통째로 보내지 않고 같은 자리에서 나눈다
+    # (성공한 조각은 translate_chunk_safe_async가 앞뒤 구분자를 떼기 전 원문으로 찾는다)
+    resume_mid = None
+    if piece_dir and not force_split and len(lines) > 2:
+        resume_mid = load_split(piece_dir, chunk, raw, len(lines))
+
+    if not force_split and resume_mid is None and get_japanese_ratio(chunk) < 0.03:
         if log_callback and not (check_i and check_i()):
             log_callback(f'[{chunk_idx} - {model_name}] [{depth}] [시도 0] 원문의 일본어 비율이 너무 낮아 번역 생략')
         return chunk, len(lines), False
@@ -330,9 +391,10 @@ async def _translate_chunk_core(
     split_for_untranslated = False  # 번역되지 않은 응답(한글 거의 없음)이라 바로 나누는가
     delim_split_at = None     # '+---+' 개수가 틀리면 같은 크기로 다시 보내지 않고 이 줄에서 나눈다
     got_response = True    # 직전 회차에 실제 응답을 받았는가(세분화 검열 시도 횟수는 응답이 있을 때만 센다)
+    last_reply_empty = False  # 마지막 응답이 빈 응답(검열 차단)이었는가: 시도를 다 써서 실패해도 검열 차단으로 분류한다
     cur_thinking_budget = thinking_budget
 
-    while not force_split:
+    while not force_split and resume_mid is None:
         if _is_stopped(check, check_i):
             if log_callback and not (check_i and check_i()):
                 log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 중지: 다음 API 요청을 실행하지 않습니다.')
@@ -551,13 +613,13 @@ async def _translate_chunk_core(
                             raise api_err  # 500·504가 계속되면 원문 크기 문제일 수 있다: 일반 재시도·분할로
                         if overload_hits > OVERLOAD_MAX_RETRIES:
                             raise ServerOverloadError(
-                                f'서버 혼잡이 계속되어 {OVERLOAD_MAX_RETRIES}번 기다린 뒤 포기 ({api_err})')
+                                f'서버 혼잡이 계속되어 {OVERLOAD_MAX_RETRIES}번 기다린 뒤 포기 ({_short_err(api_err)})')
                         overload_wait = overload_delay(overload_hits)
                         # 이 AI 공용 대기: 다른 청크도 그동안 요청하지 않는다 (혼잡한 서버에 계속 보내 503만 늘리지 않게)
                         config.set_overload_pause(overload_wait, ai_target)
                         if log_callback and not (check_i and check_i()):
                             log_callback(
-                                f'{prefix_log} 경고: 서버 혼잡/일시 장애 ({api_err}) -> {int(overload_wait)}초 후 재시도 '
+                                f'{prefix_log} 경고: 서버 혼잡/일시 장애 ({_short_err(api_err)}) -> {int(overload_wait)}초 후 재시도 '
                                 f'(혼잡 대기 {overload_hits}/{OVERLOAD_MAX_RETRIES}, 시도 횟수·청크 분할에 포함 안 함)')
                         continue
                     elif _thinking_set(cur_thinking_budget) and any(kw in str(api_err).lower() for kw in ("thinking", "budget")):
@@ -571,6 +633,7 @@ async def _translate_chunk_core(
             _is_stopped(check, check_i)
 
             if response and response.text:
+                last_reply_empty = False
                 res_text = response.text.strip()
                 res_text = res_text.replace('「', '“').replace('」', '”').replace('｢', '“').replace('｣', '”')
                 # 새 용어 블록은 검증·캐시 전에 항상 잘라낸다 (옵션이 꺼져 있어도 방어적으로)
@@ -685,6 +748,7 @@ async def _translate_chunk_core(
             else:
                 # 빈 응답의 이유 (모델이 알려 준 경우): 검열 때문인지 다른 이유인지 로그에서 구분한다
                 why = getattr(response, 'reason', '') if response is not None else ''
+                last_reply_empty = _looks_censored(why)
                 why = f' (사유: {why})' if why else ''
 
                 if isno_x:
@@ -783,7 +847,7 @@ async def _translate_chunk_core(
             log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 오류: 재시도·분할로도 실패 ({_err_text(last_exc)}) -> 번역 실패로 남깁니다')
         raise ChunkFailedError(f'청크 번역 실패: {_err_text(last_exc)}')
 
-    at_limit = len(lines) <= 2 or depth >= max_split_depth
+    at_limit = resume_mid is None and (len(lines) <= 2 or depth >= max_split_depth)
     block_limit = split_for_block and depth >= BLOCK_SPLIT_MAX_DEPTH
     if at_limit or block_limit:
         # 일본어 원문을 성공처럼 돌려주지 않는다: 청크 파일에 '완료'로 저장되면 다시 실행해도 재번역되지 않는다
@@ -796,16 +860,21 @@ async def _translate_chunk_core(
             return chunk, len(lines), False
         if log_callback and not (check_i and check_i()):
             log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 오류: {why} -> 번역 실패로 남깁니다 (원문 유지 안 함, 다시 실행하면 이 청크를 재번역)')
-        raise ChunkFailedError(f'청크 번역 실패: {why}')
+        err_cls = CensorBlockedError if (split_for_block or last_reply_empty) else ChunkFailedError
+        raise err_cls(f'청크 번역 실패: {why}')
 
-    if delim_split_at is not None:
+    if resume_mid is not None:
+        mid = resume_mid
+    elif delim_split_at is not None:
         mid = delim_split_at
     else:
         mid = len(lines) // 2
         mid = adjust_split_mid(lines, mid, raw)
 
     if log_callback and not (check_i and check_i()):
-        if force_split:
+        if resume_mid is not None:
+            split_type = "[지난 실행에서 실패한 청크: 같은 자리 분할]"
+        elif force_split:
             split_type = f"[강제분할: 남은단계 {br_start}]"
         elif delim_split_at is not None:
             split_type = "[구분자 불일치: 회차 경계 분할]"
@@ -844,7 +913,8 @@ async def _translate_chunk_core(
             semaphore=semaphore,
             concurrency=concurrency,
             session_id=session_id,
-            term_collector=term_collector
+            term_collector=term_collector,
+            piece_dir=piece_dir
         )
     )
 
@@ -870,23 +940,67 @@ async def _translate_chunk_core(
             semaphore=semaphore,
             concurrency=concurrency,
             session_id=session_id,
-            term_collector=term_collector
+            term_collector=term_collector,
+            piece_dir=piece_dir
         )
     )
 
+    parts = ((task1, ''.join(lines[:mid])), (task2, ''.join(lines[mid:])))
+
+    async def _cancel_both():
+        task1.cancel()
+        task2.cancel()
+        await asyncio.gather(task1, task2, return_exceptions=True)
+
+    def _keep_done_pieces():
+        """한쪽이 실패했거나 중지됐을 때: 끝까지 번역된 조각과 나눈 위치를 저장한다 (다음 실행은 나머지만 요청)."""
+        saved = False
+        for task, piece_text in parts:
+            if not task.done() or task.cancelled() or task.exception() is not None:
+                continue
+            text, _, ignore = task.result()
+            # 원문 그대로 돌아온 조각('짧은 조각 원문 유지')은 성공 조각으로 굳히지 않는다: 다음에 다시 번역할 기회를 남긴다
+            if text is None or ignore or text.strip() == piece_text.strip() or too_much_japanese(text):
+                continue
+            save_piece(piece_dir, piece_text, raw, text)
+            saved = True
+        if saved:
+            save_split(piece_dir, chunk, raw, mid)
+
+    first_err = None
     try:
-        (part1_text, part1_len, part1_ignore), (part2_text, part2_len, part2_ignore) = await asyncio.gather(task1, task2)
+        await asyncio.wait((task1, task2), return_when=asyncio.FIRST_EXCEPTION)
+        first_err = next((t.exception() for t in (task1, task2) if t.done() and not t.cancelled() and t.exception()), None)
+        if first_err is not None and not (piece_dir and _keeps_sibling(first_err)):
+            # 한쪽이 서버 혼잡 등으로 포기하면 다른 쪽도 멈추고 같은 오류로 올린다 (남은 쪽이 혼자 계속 돌지 않게)
+            await _cancel_both()
+            if isinstance(first_err, (ForceStopException, asyncio.CancelledError)):
+                raise ForceStopException()
+            raise first_err
+        # 검열 차단처럼 이 조각만의 실패면 다른 조각은 끝까지 번역해 저장해 둔다 (다음 실행은 실패한 조각만 다시 요청)
+        results = await asyncio.gather(task1, task2, return_exceptions=True)
     except (ForceStopException, asyncio.CancelledError):
-        task1.cancel()
-        task2.cancel()
-        await asyncio.gather(task1, task2, return_exceptions=True)
+        await _cancel_both()
+        if piece_dir and first_err is not None and _keeps_sibling(first_err):
+            _keep_done_pieces()   # 한쪽이 실패해 남은 쪽을 기다리다 중지됨: 이미 끝난 조각은 남긴다
         raise ForceStopException()
-    except Exception:
-        # 한쪽이 서버 혼잡 등으로 포기하면 다른 쪽도 멈추고 같은 오류로 올린다 (남은 쪽이 혼자 계속 돌지 않게)
-        task1.cancel()
-        task2.cancel()
-        await asyncio.gather(task1, task2, return_exceptions=True)
-        raise
+
+    errors = [r for r in results if isinstance(r, BaseException)]
+    if any(isinstance(r, (ForceStopException, asyncio.CancelledError)) for r in errors):
+        if errors and any(isinstance(r, ChunkFailedError) for r in errors):
+            _keep_done_pieces()
+        raise ForceStopException()
+    if errors:
+        _keep_done_pieces()
+        # 두 쪽 다 실패했어도 나눈 위치는 남긴다: 통째로 보내면 또 막힐 원문을 다시 보내지 않게
+        # (서버 혼잡만으로 실패했으면 남기지 않는다: 원문 문제가 아니므로 다음엔 통째로 다시 시도)
+        if not all(isinstance(r, ServerOverloadError) for r in errors):
+            save_split(piece_dir, chunk, raw, mid)
+        # 서버 혼잡이 섞였으면 그것을 올린다 (검열 연속 횟수에 혼잡 실패가 섞이지 않게), 아니면 먼저 실패한 쪽
+        overload = next((r for r in errors if isinstance(r, ServerOverloadError)), None)
+        raise overload or (first_err if first_err in errors else errors[0])
+
+    (part1_text, part1_len, part1_ignore), (part2_text, part2_len, part2_ignore) = results
 
     if part1_ignore or part2_ignore:
         return None, 0, True

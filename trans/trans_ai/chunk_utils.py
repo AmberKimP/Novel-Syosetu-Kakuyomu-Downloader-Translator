@@ -80,19 +80,45 @@ def is_failure_text(text):
     return '[번역 실패' in t or 'error 청크 next' in t
 
 
-def load_failed(ai_dir):
-    """{청크 번호: 원문 해시}. 파일이 없거나 깨졌으면 빈 dict."""
+# 실패 사유: failed.json 의 "reasons": {"청크 번호": [사유, 같은 사유로 연속 실패한 횟수]}
+REASON_CENSOR = '검열 차단'
+REASON_OVERLOAD = '서버 혼잡'
+REASON_OTHER = '번역 실패'
+CENSOR_MANUAL_STREAK = 3   # 검열 차단이 이만큼 연속되면 자동 번역으로는 풀리지 않는 것으로 보고 수동 확인을 권한다
+
+
+def _read_failed_file(ai_dir):
     import json
     try:
         with open(os.path.join(ai_dir, FAILED_FILE), 'r', encoding='utf-8') as f:
             data = json.load(f)
-        failed = data.get('failed') if isinstance(data, dict) else None
-        return {int(k): str(v) for k, v in (failed or {}).items() if str(k).isdigit()}
-    except (OSError, ValueError, AttributeError):
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
         return {}
 
 
-def _write_failed(ai_dir, failed):
+def load_failed(ai_dir):
+    """{청크 번호: 원문 해시}. 파일이 없거나 깨졌으면 빈 dict."""
+    try:
+        failed = _read_failed_file(ai_dir).get('failed')
+        return {int(k): str(v) for k, v in (failed or {}).items() if str(k).isdigit()}
+    except (AttributeError, TypeError):
+        return {}
+
+
+def load_failed_reasons(ai_dir):
+    """{청크 번호: (사유, 연속 실패 횟수)}. 사유 기록이 없는 예전 파일이면 빈 dict."""
+    out = {}
+    try:
+        for k, v in (_read_failed_file(ai_dir).get('reasons') or {}).items():
+            if str(k).isdigit() and isinstance(v, (list, tuple)) and len(v) >= 2:
+                out[int(k)] = (str(v[0]), max(1, int(v[1])))
+    except (AttributeError, TypeError, ValueError):
+        return {}
+    return out
+
+
+def _write_failed(ai_dir, failed, reasons=None):
     import json
     path = os.path.join(ai_dir, FAILED_FILE)
     if not failed:
@@ -100,10 +126,15 @@ def _write_failed(ai_dir, failed):
             os.remove(path)
         except OSError:
             pass
+        clear_pieces(ai_dir)   # 남은 실패가 없으면 조각 저장소도 필요 없다
     else:
+        reasons = {k: v for k, v in (reasons or {}).items() if k in failed}
+        body = {'failed': {str(k): v for k, v in sorted(failed.items())}}
+        if reasons:
+            body['reasons'] = {str(k): [r, n] for k, (r, n) in sorted(reasons.items())}
         tmp = path + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump({'failed': {str(k): v for k, v in sorted(failed.items())}}, f, ensure_ascii=False)
+            json.dump(body, f, ensure_ascii=False)
         os.replace(tmp, path)
     _record_work_failures(ai_dir, len(failed))
 
@@ -125,36 +156,124 @@ def _record_work_failures(ai_dir, count):
         pass
 
 
-def update_failed(ai_dir, failed_now, ok_now):
+def update_failed(ai_dir, failed_now, ok_now, reasons_now=None):
     """이번 실행 결과를 failed.json 에 합친다: 성공한 청크는 지우고 실패한 청크는 더한다.
 
-    failed_now: {청크 번호: 원문}, ok_now: 성공한(또는 저장된 번역을 쓴) 청크 번호들.
-    이번에 처리하지 않은 청크(중지 등)의 예전 기록은 그대로 둔다. 실패 청크 번호 목록을 돌려준다.
+    failed_now: {청크 번호: 원문}, ok_now: 성공한(또는 저장된 번역을 쓴) 청크 번호들,
+    reasons_now: {청크 번호: 사유}. 같은 원문이 같은 사유로 또 실패하면 연속 횟수를 늘린다.
+    이번에 처리하지 않은 청크(중지 등)의 예전 기록은 그대로 둔다. {실패 청크 번호: (사유, 연속 횟수)}를 돌려준다.
     """
+    reasons_now = reasons_now or {}
     if not ai_dir:
-        return sorted(failed_now)
+        return {int(i): (reasons_now.get(i, REASON_OTHER), 1) for i in failed_now}
     failed = load_failed(ai_dir)
+    reasons = load_failed_reasons(ai_dir)
     for idx in ok_now:
         failed.pop(int(idx), None)
+        reasons.pop(int(idx), None)
+        clear_pieces(ai_dir, idx)
     for idx, src in failed_now.items():
-        failed[int(idx)] = _sha1(src)
+        idx, sha = int(idx), _sha1(src)
+        reason = reasons_now.get(idx, REASON_OTHER)
+        prev = reasons.get(idx)
+        same = prev is not None and prev[0] == reason and failed.get(idx) == sha
+        reasons[idx] = (reason, prev[1] + 1 if same else 1)
+        failed[idx] = sha
     try:
-        _write_failed(ai_dir, failed)
+        _write_failed(ai_dir, failed, reasons)
     except OSError:
         pass
-    return sorted(failed)
+    return {i: reasons.get(i, (REASON_OTHER, 1)) for i in sorted(failed)}
 
 
 def clear_failed_chunk(ai_dir, idx):
     """청크 하나를 성공으로 바꿨을 때(청크 탭 다시하기·수정 저장) 실패 기록에서 지운다."""
     if not ai_dir or not os.path.isdir(ai_dir):
         return
+    clear_pieces(ai_dir, idx)
     failed = load_failed(ai_dir)
     if failed.pop(int(idx), None) is not None:
         try:
-            _write_failed(ai_dir, failed)
+            _write_failed(ai_dir, failed, load_failed_reasons(ai_dir))
         except OSError:
             pass
+
+
+# ---------- 조각 저장소 (분할 중 성공한 조각) ----------
+# 청크를 나눴는데 한 조각이 검열 차단 등으로 끝내 실패하면 청크 전체가 실패로 남는다. 그때 성공한 다른 조각과
+# 나눈 위치를 청크 폴더 pieces/ 에 남겨 두면, 다음 실행은 같은 원문을 통째로 다시 보내지 않고 바로 같은 자리에서
+# 나눠 실패했던 조각만 다시 요청한다. 청크마다 pieces/<청크 번호>/ 에 두고, 키는 조각 원문의 해시라
+# 원문이 바뀐 조각은 쓰지 않는다. 그 청크가 성공하면(update_failed·clear_failed_chunk) 그 청크 폴더를 지우고,
+# 실패 청크가 하나도 남지 않으면(_write_failed) 전체를 지운다: 성공한 청크를 나중에 다시 번역할 때
+# (모델·용어집을 바꿔서) 옛 조각이 섞이지 않게.
+PIECES_DIR = 'pieces'
+
+
+def pieces_dir_of(ai_dir, idx=None):
+    if not ai_dir:
+        return None
+    base = os.path.join(ai_dir, PIECES_DIR)
+    return base if idx is None else os.path.join(base, str(int(idx)))
+
+
+def _piece_path(piece_dir, text, raw, ext):
+    return os.path.join(piece_dir, _sha1(('R\n' if raw else 'N\n') + (text or '')) + ext)
+
+
+def load_piece(piece_dir, text, raw):
+    """저장해 둔 조각 번역. 없으면 None."""
+    if not piece_dir:
+        return None
+    try:
+        with open(_piece_path(piece_dir, text, raw, '.txt'), 'r', encoding='utf-8') as f:
+            out = f.read()
+    except OSError:
+        return None
+    return out if out.strip() and not is_failure_text(out) else None
+
+
+def save_piece(piece_dir, text, raw, result):
+    if not piece_dir or not result or not str(result).strip() or is_failure_text(result):
+        return
+    _write_atomic(_piece_path(piece_dir, text, raw, '.txt'), result)
+
+
+def _write_atomic(path, body):
+    """잘린 파일이 성공 조각으로 읽히지 않게 임시 파일에 쓴 뒤 바꿔 넣는다. 실패는 무시한다(저장소는 보조 수단)."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(body)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def load_split(piece_dir, text, raw, n_lines):
+    """지난 실행에서 이 원문을 나눈 줄 위치 (1 ~ n_lines-1). 없거나 맞지 않으면 None."""
+    if not piece_dir:
+        return None
+    try:
+        with open(_piece_path(piece_dir, text, raw, '.split'), 'r', encoding='utf-8') as f:
+            mid = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    return mid if 0 < mid < n_lines else None
+
+
+def save_split(piece_dir, text, raw, mid):
+    if not piece_dir:
+        return
+    _write_atomic(_piece_path(piece_dir, text, raw, '.split'), str(int(mid)))
+
+
+def clear_pieces(ai_dir, idx=None):
+    """조각 저장소를 지운다. idx를 주면 그 청크 것만."""
+    import shutil
+    d = pieces_dir_of(ai_dir, idx)
+    if d and os.path.isdir(d):
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def previous_failed(ai_dir, items):

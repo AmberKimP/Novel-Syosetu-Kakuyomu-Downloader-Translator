@@ -86,7 +86,14 @@ def install(app=None):
 
     try:
         _crash_file = open(os.path.join(LOG_DIR, "crash.log"), "a", encoding="utf-8")
+        # faulthandler는 시각을 남기지 않는다: 실행마다 시작 줄을 먼저 적어 어느 실행의 충돌인지 앱 로그와 맞춰 볼 수 있게 한다
         faulthandler.enable(file=_crash_file, all_threads=True)
+        try:
+            import datetime
+            _crash_file.write(f"=== 실행 시작 {datetime.datetime.now():%Y-%m-%d %H:%M:%S} (pid={os.getpid()}) ===\n")
+            _crash_file.flush()
+        except Exception:
+            pass
     except Exception:
         logger.exception("faulthandler 설정 실패")
 

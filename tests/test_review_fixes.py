@@ -165,6 +165,51 @@ def test_changed_keys_clear_blocks_same_keys_keep_them(pools):
     assert config.is_key_usable(AiTarget.GEMINI, "g1")
 
 
+def test_changed_keys_keep_daily_quota_blocks(pools):
+    # 시간제 제외(일일 할당량 소진)는 목록을 바꿔도 남은 키에 유지된다. 빠진 키의 제외는 버린다.
+    config.block_key(AiTarget.CLAUDE, "c2", 3600, "일일 할당량 소진")
+    config.block_key(AiTarget.CLAUDE, "c3", 3600, "일일 할당량 소진")
+    config.set_target_keys(AiTarget.CLAUDE, ["c1", "c2", "new"], 0)
+    assert not config.is_key_usable(AiTarget.CLAUDE, "c2")
+    assert config.key_block_info(AiTarget.CLAUDE, "c2")[0] == "일일 할당량 소진"
+    assert "c3" not in config._key_blocks.get(int(AiTarget.CLAUDE), {})
+    assert config.is_key_usable(AiTarget.CLAUDE, "new")
+
+
+def test_daily_quota_block_survives_restart(pools, monkeypatch):
+    store = {"api": "g1", "api_keys": ["g1", "g2"], "api_index": 0}
+    monkeypatch.setattr(config, "load_data", lambda: dict(store))
+    monkeypatch.setattr(config, "save_data", lambda d: (store.clear(), store.update(d)))
+    config.rest()
+    config.block_key(AiTarget.GEMINI, "g2", 3600, "일일 할당량 소진")
+    config.block_key(AiTarget.GEMINI, "g1", None, "인증 실패")      # 세션 동안 제외는 저장하지 않는다
+    saved = store[config.KEY_BLOCKS_DATA_KEY][str(int(AiTarget.GEMINI))]
+    assert len(saved) == 1 and "g2" not in str(saved)               # 키 자체는 남기지 않는다
+    config.rest()                                                    # 앱 재시작
+    assert not config.is_key_usable(AiTarget.GEMINI, "g2")
+    assert config.key_block_info(AiTarget.GEMINI, "g2")[0] == "일일 할당량 소진"
+    assert config.is_key_usable(AiTarget.GEMINI, "g1")
+    config.block_key(AiTarget.GEMINI, "g1", None, "인증 실패")
+    config.set_api_index(1)                                          # 사용자가 직접 고른 키는 다시 사용 가능
+    assert config.is_key_usable(AiTarget.GEMINI, "g2")
+    assert not config.is_key_usable(AiTarget.GEMINI, "g1")           # 고르지 않은 키의 제외는 그대로
+    assert config.KEY_BLOCKS_DATA_KEY not in store
+
+
+def test_key_blocks_pass_real_save_filter(pools, monkeypatch):
+    # 실제 저장(data_clean 허용 목록)을 거쳐도 남는가 (conftest가 작업 폴더를 임시 폴더로 옮겨 둔다)
+    from system import load_save
+    monkeypatch.setattr(config, "load_data", load_save.load_data)
+    monkeypatch.setattr(config, "save_data", load_save.save_data)
+    config.block_key(AiTarget.GEMINI, "g2", 3600, "일일 할당량 소진")
+    saved = load_save.load_data().get(config.KEY_BLOCKS_DATA_KEY)
+    assert saved and str(int(AiTarget.GEMINI)) in saved
+    config._key_blocks.clear()
+    config._key_block_reasons.clear()
+    config._restore_key_blocks(load_save.load_data())
+    assert config.key_block_info(AiTarget.GEMINI, "g2")[0] == "일일 할당량 소진"
+
+
 def test_prepare_moves_off_blocked_active_key(pools):
     config.block_key(AiTarget.CLAUDE, "c1")
     assert config.get_active_key(AiTarget.CLAUDE) == "c1"

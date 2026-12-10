@@ -80,9 +80,90 @@ def _reset_switch_state(target=None):
     _dirty_targets.discard(t)
 
 
+def _keys_changed_state(target, keys):
+    """키 목록이 바뀌었을 때: 쿨다운·전환 횟수는 초기화하되, 목록에 남은 키의 시간제 제외(할당량 소진 등)는 유지한다.
+
+    키 하나를 추가·삭제했다고 이미 소진된 다른 키를 다시 쓰면 같은 오류로 또 막히고 요청만 낭비한다.
+    세션 동안 제외(무효 키·크레딧 소진)는 예전처럼 푼다: 목록을 고친 것은 키를 바로잡았거나 충전했다는 뜻일 수 있다."""
+    t = _tkey(target)
+    blocks = dict(_key_blocks.get(t, {}))
+    reasons = dict(_key_block_reasons.get(t, {}))
+    _reset_switch_state(target)
+    kept = set(keys or [])
+    blocks = {k: v for k, v in blocks.items() if k in kept and v < float('inf')}
+    if blocks:
+        _key_blocks[t] = blocks
+        _key_block_reasons[t] = {k: v for k, v in reasons.items() if k in blocks}
+    _save_key_blocks()
+
+
 def _unblock_key(target, key):
+    had = key in _key_blocks.get(_tkey(target), {})
     _key_blocks.get(_tkey(target), {}).pop(key, None)
     _key_block_reasons.get(_tkey(target), {}).pop(key, None)
+    if had:
+        _save_key_blocks()
+
+
+# ---------- 키 제외 저장 ----------
+# 시간이 정해진 제외(일일 할당량 소진 등)는 앱을 다시 켜도 유지한다: 저장 데이터 'translate_key_blocks'
+# = {타깃 번호: {키 지문: [풀리는 시각 epoch, 사유]}}. 키 자체 대신 지문(SHA-256 앞 16자)만 남긴다.
+# 세션 동안 제외(inf: 무효 키·크레딧 소진)는 저장하지 않는다(키를 고치거나 충전하면 다시 켜서 바로 쓸 수 있게).
+KEY_BLOCKS_DATA_KEY = 'translate_key_blocks'
+
+
+def _key_fp(key):
+    import hashlib
+    return hashlib.sha256(str(key).encode('utf-8')).hexdigest()[:16]
+
+
+def _save_key_blocks():
+    """지금 걸린 시간제 제외를 저장 데이터에 반영한다. 저장 실패는 무시한다(이번 실행에는 메모리 값이 적용된다)."""
+    now = time.time()
+    out = {}
+    for t, blocks in _key_blocks.items():
+        reasons = _key_block_reasons.get(t, {})
+        rows = {_key_fp(k): [float(u), reasons.get(k, '')] for k, u in blocks.items() if now < u < float('inf')}
+        if rows:
+            out[str(t)] = rows
+    try:
+        with _SAVE_LOCK:
+            data = load_data()
+            if (data.get(KEY_BLOCKS_DATA_KEY) or {}) == out:
+                return
+            if out:
+                data[KEY_BLOCKS_DATA_KEY] = out
+            else:
+                data.pop(KEY_BLOCKS_DATA_KEY, None)
+            save_data(data)
+    except Exception:
+        pass
+
+
+def _restore_key_blocks(data):
+    """저장된 시간제 제외를 지금 키 목록에 다시 건다 (앱 시작 시). 이미 풀린 것은 버린다."""
+    saved = data.get(KEY_BLOCKS_DATA_KEY) if isinstance(data, dict) else None
+    if not isinstance(saved, dict):
+        return
+    now = time.time()
+    for t_str, rows in saved.items():
+        if not isinstance(rows, dict):
+            continue
+        try:
+            t = int(t_str)
+        except (TypeError, ValueError):
+            continue
+        by_fp = {_key_fp(k): k for k in get_keys(t)}
+        for fp, val in rows.items():
+            try:
+                until, reason = float(val[0]), str(val[1] or '')
+            except (TypeError, ValueError, IndexError):
+                continue
+            key = by_fp.get(fp)
+            if key and now < until < float('inf'):
+                _key_blocks.setdefault(t, {})[key] = until
+                if reason:
+                    _key_block_reasons.setdefault(t, {})[key] = reason
 
 
 def _us_pacific_offset_hours(utc_dt):
@@ -132,6 +213,8 @@ def block_key(target, key, seconds=None, reason=''):
         blocks[key] = until
         if reason:
             _key_block_reasons.setdefault(t, {})[key] = reason
+        if until < float('inf'):
+            _save_key_blocks()   # 할당량 소진 등은 앱을 다시 켜도 유지
 
 
 def key_block_info(target, key):
@@ -237,7 +320,7 @@ def set_target_keys(target, keys, active_index=0):
     old_keys, old_idx = get_keys(target), _get_index(target)
     _TARGET_POOLS[_tkey(target)] = {'keys': clean, 'index': idx}
     if clean != old_keys:
-        _reset_switch_state(target)
+        _keys_changed_state(target, clean)
     else:
         # 같은 키 목록을 다시 저장(시작/닫기 때의 설정 저장)한 것뿐이면 제외 목록·쿨다운은 유지한다.
         # 사용자가 다른 키를 직접 골랐다면 그 키는 다시 사용 가능하게 한다(수동 재활성화).
@@ -321,7 +404,7 @@ def set_api_key(api_key):
         else:
             API_KEYS.append(API)
             API_INDEX = len(API_KEYS) - 1
-    _reset_switch_state()
+    _keys_changed_state(None, API_KEYS)
     _save_default_keys()
 
 
@@ -332,7 +415,7 @@ def set_api_keys(keys, active_index=0):
     API = API_KEYS[API_INDEX] if API_KEYS else ''
     ai_route.set_api(API)
     if API_KEYS != old_keys:
-        _reset_switch_state()
+        _keys_changed_state(None, API_KEYS)
     else:
         _dirty_targets.discard(_tkey())
         if API_KEYS and API_INDEX != old_idx:
@@ -347,7 +430,13 @@ def set_api_index(index):
     API_INDEX = max(0, min(int(index), len(API_KEYS) - 1))
     API = API_KEYS[API_INDEX]
     ai_route.set_api(API)
-    _reset_switch_state()
+    # 키 목록은 그대로: 쿨다운·전환 상태만 초기화하고, 사용자가 직접 고른 키만 다시 사용 가능하게 한다 (다른 키의 제외는 유지)
+    t = _tkey()
+    _cooldown_until.pop(t, None)
+    _overload_until.pop(t, None)
+    _switch_state.pop(t, None)
+    _dirty_targets.discard(t)
+    _unblock_key(None, API)
     _save_default_keys()
     return True
 
@@ -533,6 +622,7 @@ def rest():
     ai_route.set_api(API)
     _reset_switch_state()
     _load_target_pools(data)
+    _restore_key_blocks(data)
 
 
 rest()

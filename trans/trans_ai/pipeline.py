@@ -10,8 +10,9 @@ from .config import ForceStopException
 from .chunk_utils import (
     _is_stopped, prepare_output_paths, read_chunk_cache, write_chunk_cache, emit_translation_output,
     attach_last_success, previous_failed, update_failed, is_failure_text, too_much_japanese,
+    pieces_dir_of, REASON_CENSOR, REASON_OVERLOAD, REASON_OTHER, CENSOR_MANUAL_STREAK,
 )
-from .chunk_translator import translate_chunk_safe_async, ChunkFailedError
+from .chunk_translator import translate_chunk_safe_async, ChunkFailedError, CensorBlockedError, ServerOverloadError
 from .episode_cache import emit_volumes, clear_plan
 from .runner import run_worker_pool
 from .new_terms import make_collector, strip_new_terms_block
@@ -110,10 +111,16 @@ def _harvest(work, item, text, log_callback, check_i, label='', skip_cached=Fals
             return
         why = work.harvest_check(meta, text)
         if why and 'eps' in meta and log_callback and not (check_i and check_i()):
-            log_callback(f'{label}[{item.idx}번 청크] 화 캐시에 저장하지 않음: {why} (다음 번역 때 이 화들은 다시 번역)')
+            log_callback(f'{label}[{_chunk_tag(item)}] 화 캐시에 저장하지 않음: {why} (다음 번역 때 이 화들은 다시 번역)')
     except Exception as e:
         if log_callback and not (check_i and check_i()):
-            log_callback(f'{label}[{item.idx}번 청크] 화 캐시 저장 실패: {e}')
+            log_callback(f'{label}[{_chunk_tag(item)}] 화 캐시 저장 실패: {e}')
+
+
+def _chunk_tag(item):
+    """로그용 청크 이름: 여러 파일을 한 번에 번역하면 번역기 로그의 전체 번호도 함께 적는다 (같은 청크를 찾을 수 있게)."""
+    g = getattr(item, 'global_idx', None)
+    return f'{item.idx}번 청크' + (f' / 전체 {g}' if g is not None and g != item.idx else '')
 
 
 def _stale_untranslated(saved_text, item, prefix, log_callback, check_i):
@@ -198,17 +205,39 @@ def _reconcile_retried(ai_dir, items, parts, failed_now, fail_times, ok_now):
             parts[pos] = strip_new_terms_block(text)
 
 
-def _finish_failed(ai_dir, failed_now, ok_now, log_callback, check_i, label=''):
+def _fail_reason(e):
+    """failed.json 에 남길 실패 사유."""
+    if isinstance(e, CensorBlockedError):
+        return REASON_CENSOR
+    if isinstance(e, ServerOverloadError):
+        return REASON_OVERLOAD
+    return REASON_OTHER
+
+
+def _finish_failed(ai_dir, failed_now, ok_now, log_callback, check_i, label='', reasons=None):
     """실패 청크 번호를 청크 폴더 failed.json 에 남기고 로그로 알린다."""
     try:
-        update_failed(ai_dir, failed_now, ok_now)
+        state = update_failed(ai_dir, failed_now, ok_now, reasons)
     except Exception:
-        pass
-    if failed_now and log_callback and not (check_i and check_i()):
-        nums = sorted(failed_now)
-        shown = ', '.join(map(str, nums[:10])) + (' …' if len(nums) > 10 else '')
-        log_callback(f'{label}실패한 청크 {len(nums)}개 ({shown}): 번호를 기억해 두었습니다. '
-                     '같은 파일을 다시 번역하거나 저장 JSON으로 복원하면 이 청크들만 다시 번역합니다.')
+        state = {}
+    if not failed_now or not log_callback or (check_i and check_i()):
+        return
+    nums = sorted(failed_now)
+    shown = ', '.join(map(str, nums[:10])) + (' …' if len(nums) > 10 else '')
+    by_reason = {}
+    for n in nums:
+        by_reason.setdefault((reasons or {}).get(n, REASON_OTHER), []).append(n)
+    why = ', '.join(f'{r} {len(v)}개' for r, v in by_reason.items())
+    log_callback(f'{label}실패한 청크 {len(nums)}개 ({shown}): 번호를 기억해 두었습니다 [사유: {why}]. '
+                 '같은 파일을 다시 번역하거나 저장 JSON으로 복원하면 이 청크들만 다시 번역합니다.')
+    if any(os.path.isdir(pieces_dir_of(ai_dir, n) or '') for n in nums):
+        log_callback(f'{label}나눠서 번역하다 실패한 청크는 성공한 조각을 저장해 두었습니다: 다시 실행하면 실패한 조각만 다시 요청합니다.')
+    stuck = [n for n in nums if state.get(n, ('', 0))[0] == REASON_CENSOR and state[n][1] >= CENSOR_MANUAL_STREAK]
+    if stuck:
+        log_callback(
+            f'{label}경고: 청크 {", ".join(map(str, stuck))}은(는) 검열 차단으로 {CENSOR_MANUAL_STREAK}번 이상 연속 실패했습니다. '
+            '자동 번역으로는 풀리지 않을 수 있습니다: 청크 탭에서 막힌 부분을 직접 번역·수정하거나, '
+            '다른 AI 모델이나 세분화 검열 설정으로 다시 시도해 보세요.')
 
 
 class TranslationItem:
@@ -250,6 +279,7 @@ async def run_translation_batch(
     attach_last_success(items, json_path)
     _log_previous_failed(ai_dir, items, log_callback, check_i)
     failed_now = {}  # 이번에 실패한 청크 번호 -> 원문
+    fail_reasons = {}  # 실패 사유 (검열 차단·서버 혼잡·번역 실패)
     fail_times = {}  # 실패한 시각 (그 뒤 청크 탭 다시하기로 파일이 생겼는지 본다)
     ok_now = set()   # 이번에 성공했거나 저장된 결과를 쓴 청크 번호
     safety_settings = get_safety_settings()
@@ -370,7 +400,8 @@ async def run_translation_batch(
                     semaphore=worker.semaphore,
                     concurrency=max(1, min(worker.max_concurrent, pending_items or total_items)) if int(worker.ai_target) == int(AiTarget.PLAYGROUND) else worker.max_concurrent,
                     session_id=session_id,
-                    term_collector=term_collector
+                    term_collector=term_collector,
+                    piece_dir=pieces_dir_of(ai_dir, item.idx)
                 )
 
                 if result_ignore or result_text is None or _is_stopped(check, check_i):
@@ -427,6 +458,7 @@ async def run_translation_batch(
                 log_callback(f' └ [{item.idx}번 청크] 마지막으로 성공한 번역을 그대로 둡니다')
             async with lock:
                 failed_now[item.idx] = item.source_text or item.orig_text or ''
+                fail_reasons[item.idx] = _fail_reason(e)
                 fail_times[item.idx] = time.time()
                 translated_parts[pos] = _failure_text(item)
                 original_chunks[pos] = item.orig_text
@@ -482,7 +514,7 @@ async def run_translation_batch(
         if claude_run.requests:
             _run_log(claude_run.summary())
         _reconcile_retried(ai_dir, items, translated_parts, failed_now, fail_times, ok_now)
-        _finish_failed(ai_dir, failed_now, ok_now, log_callback, check_i)
+        _finish_failed(ai_dir, failed_now, ok_now, log_callback, check_i, reasons=fail_reasons)
 
     _is_stopped(check, check_i)
 
@@ -567,6 +599,7 @@ class MultiTranslationJob:
         self.epub_error = None
         self.failed_now = {}  # 이번에 실패한 청크 번호 -> 원문
         self.fail_times = {}
+        self.fail_reasons = {}
         self.ok_now = set()
 
 
@@ -848,7 +881,8 @@ async def run_multi_translation_batch(
                     semaphore=worker.semaphore,
                     concurrency=max(1, min(worker.max_concurrent, pending_items or total_items)) if int(worker.ai_target) == int(AiTarget.PLAYGROUND) else worker.max_concurrent,
                     session_id=batch_id,
-                    term_collector=job.term_collector
+                    term_collector=job.term_collector,
+                    piece_dir=pieces_dir_of(job.ai_dir, item.idx)
                 )
 
                 if result_ignore or result_text is None or _is_stopped(check, check_i):
@@ -907,6 +941,7 @@ async def run_multi_translation_batch(
                 log_callback(f'[{job.title}] └ [{g_idx}번 청크] 마지막으로 성공한 번역을 그대로 둡니다')
             async with lock:
                 job.failed_now[item.idx] = item.source_text or item.orig_text or ''
+                job.fail_reasons[item.idx] = _fail_reason(e)
                 job.fail_times[item.idx] = time.time()
                 job.translated_parts[pos] = _failure_text(item)
                 job.original_chunks[pos] = item.orig_text
@@ -973,7 +1008,7 @@ async def run_multi_translation_batch(
         for job in jobs:
             if job.ai_dir:
                 _reconcile_retried(job.ai_dir, job.items, job.translated_parts, job.failed_now, job.fail_times, job.ok_now)
-                _finish_failed(job.ai_dir, job.failed_now, job.ok_now, log_callback, check_i, label=f'[{job.title}] ')
+                _finish_failed(job.ai_dir, job.failed_now, job.ok_now, log_callback, check_i, label=f'[{job.title}] ', reasons=job.fail_reasons)
     if finalize_tasks:
         await asyncio.gather(*finalize_tasks, return_exceptions=True)
     _is_stopped(check, check_i)
