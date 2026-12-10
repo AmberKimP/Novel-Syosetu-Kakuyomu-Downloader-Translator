@@ -84,3 +84,44 @@ def test_settings_panel_key_list(monkeypatch):
         assert panel.api_status_lbls[G].text() == f"등록된 {name} API: 총 2개 · 사용 가능 1개 / 활성 [0]번 키"
     finally:
         panel.deleteLater()
+
+
+# ---------- 키 순서 바꾸기 · 이름 붙이기 ----------
+@pytest.fixture
+def store(monkeypatch):
+    """update_data/load_data를 메모리 사본으로 바꾼다."""
+    box = {"data": _data(["k1", "k2", "k3"], idx=1)}
+
+    def fake_update(mutator):
+        d = dict(box["data"])
+        r = mutator(d)
+        if r is not False:
+            box["data"] = d
+        return r
+    monkeypatch.setattr(aks, "update_data", fake_update)
+    monkeypatch.setattr(aks, "load_data", lambda: dict(box["data"]))
+    config.set_api_keys(["k1", "k2", "k3"], 1)
+    return box
+
+
+def test_move_key_keeps_active_key_and_blocks(store):
+    config.block_key(G, "k3")                          # 무효 키처럼 이번 실행 동안 제외
+    assert aks.move_key(G, 2, -1) == 1                 # k3를 위로
+    _, list_k, idx_k = AiRoute.get_storage_keys(G)
+    assert store["data"][list_k] == ["k1", "k3", "k2"]
+    assert store["data"][idx_k] == 2                   # 활성 키 k2는 그대로 (번호만 바뀜)
+    assert config.get_active_key(G) == "k2" and config.get_keys(G) == ["k1", "k3", "k2"]
+    assert config.key_block_info(G, "k3") is not None  # 순서만 바꿨으니 제외 기록 유지
+    assert aks.move_key(G, 0, -1) is None              # 맨 위는 더 못 올린다
+
+
+def test_key_name_shown_and_cleared(store):
+    assert aks.set_key_name(G, 0, "  메인   계정 ")
+    assert "secret" not in str(store["data"][aks.NAMES_KEY])   # 키 원문 대신 지문으로 저장
+    assert "k1" not in str(store["data"][aks.NAMES_KEY])
+    row = aks.key_rows(G, store["data"])[0]
+    assert aks.row_text(row).startswith("[0] 메인 계정 (k1)")
+    aks.move_key(G, 0, 1)                               # 순서가 바뀌어도 이름은 키를 따라간다
+    assert aks.key_rows(G, store["data"])[1]["label"] == "메인 계정"
+    aks.set_key_name(G, 1, "")
+    assert aks.key_rows(G, store["data"])[1]["label"] == ""

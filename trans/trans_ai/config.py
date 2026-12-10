@@ -324,13 +324,14 @@ def set_target_keys(target, keys, active_index=0):
     clean, idx = _dedupe_keys(keys, active_index)
     old_keys, old_idx = get_keys(target), _get_index(target)
     _TARGET_POOLS[_tkey(target)] = {'keys': clean, 'index': idx}
-    if clean != old_keys:
+    if set(clean) != set(old_keys):   # 순서만 바꾼 것은 키를 고친 게 아니다: 제외 기록을 그대로 둔다
         _keys_changed_state(target, clean)
     else:
         # 같은 키 목록을 다시 저장(시작/닫기 때의 설정 저장)한 것뿐이면 제외 목록·쿨다운은 유지한다.
         # 사용자가 다른 키를 직접 골랐다면 그 키는 다시 사용 가능하게 한다(수동 재활성화).
         _dirty_targets.discard(_tkey(target))
-        if clean and idx != old_idx:
+        old_active = old_keys[old_idx] if 0 <= old_idx < len(old_keys) else None
+        if clean and clean[idx] != old_active:   # 다른 키를 직접 골랐을 때만 (순서를 바꿔 번호만 달라진 것은 아니다)
             _unblock_key(target, clean[idx])
 
 
@@ -419,11 +420,12 @@ def set_api_keys(keys, active_index=0):
     API_KEYS, API_INDEX = _dedupe_keys(keys, active_index)
     API = API_KEYS[API_INDEX] if API_KEYS else ''
     ai_route.set_api(API)
-    if API_KEYS != old_keys:
+    if set(API_KEYS) != set(old_keys):   # 순서만 바꾼 것은 키를 고친 게 아니다: 제외 기록을 그대로 둔다
         _keys_changed_state(None, API_KEYS)
     else:
         _dirty_targets.discard(_tkey())
-        if API_KEYS and API_INDEX != old_idx:
+        old_active = old_keys[old_idx] if 0 <= old_idx < len(old_keys) else None
+        if API_KEYS and API != old_active:
             _unblock_key(None, API)
     _save_default_keys()
 

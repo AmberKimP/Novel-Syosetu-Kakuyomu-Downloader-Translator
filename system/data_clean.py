@@ -127,6 +127,7 @@ def data_clean(data: dict):
     d.get_data("translate_budget_include_gemini", True)
     d.get_data("translate_log_max_lines", 5000)
     d.get_data("translate_key_blocks", {})  # 일일 할당량 소진 등 시간제 키 제외 (키 지문 → 풀리는 시각·사유)
+    d.get_data("translate_key_names", {})   # API 설정 탭에서 붙인 키 이름 ({타깃 번호: {키 지문: 이름}})
     d.get_data("translate_active_model", 0)
     d.get_data("translate_isno_x", False)
     d.get_data("translate_thinking_budget", "기본값")

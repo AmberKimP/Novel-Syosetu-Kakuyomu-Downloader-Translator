@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QTabWidget, QWidget, QLineEdit, QComboBox, QSizePolicy, QFileDialog, QMessageBox, QScrollArea, QFrame, QCheckBox,
-    QListWidget, QListWidgetItem, QAbstractItemView
+    QListWidget, QListWidgetItem, QAbstractItemView, QInputDialog
 )
 from ai import AiRoute, AiTarget
 from UI import ui_codes
@@ -348,12 +348,22 @@ class SettingsPanel(QTabWidget):
                 # 키 내용은 숨기고 목록만: 앞 3글자, 활성 여부, 사용량 소진(이번 실행에서 제외된 키) 여부
                 key_list = QListWidget()
                 key_list.setObjectName('apiKeyList')
-                key_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-                key_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                key_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
                 key_list.setProperty(ui_codes.LATE, True)
                 key_list.setToolTip(api_key_status.HELP_TEXT)
+                key_list.itemDoubleClicked.connect(lambda _item, t=target_int: self.rename_key(t))
                 sl.addWidget(key_list, 1)
                 self.api_key_lists[target_int] = key_list
+                # 키 순서 바꾸기·이름 붙이기 (키 내용은 여전히 보이지 않는다)
+                krow = create_layout('h', spacing=4)
+                for text, slot in (('▲', lambda _=False, t=target_int: self.move_key(t, -1)),
+                                   ('▼', lambda _=False, t=target_int: self.move_key(t, 1)),
+                                   ('이름', lambda _=False, t=target_int: self.rename_key(t))):
+                    b = create_button(text, slot, h=28, w=48 if text == '이름' else 34)
+                    b.setProperty(ui_codes.LATE, True)
+                    krow.addWidget(b)
+                krow.addStretch(1)
+                sl.addLayout(krow)
             else:
                 sl.addStretch(1)
 
@@ -596,7 +606,9 @@ class SettingsPanel(QTabWidget):
             rows = api_key_status.key_rows(int(target))
         except Exception:
             rows = []
+        keep = key_list.currentRow()   # 주기적으로 다시 그려도 고른 키를 잃지 않게
         key_list.clear()
+        key_list._rows = rows
         if not rows:
             key_list.addItem(QListWidgetItem('등록된 키가 없습니다.'))
             return rows
@@ -609,8 +621,56 @@ class SettingsPanel(QTabWidget):
                 font.setBold(True)
                 item.setFont(font)
             key_list.addItem(item)
+        if 0 <= keep < len(rows):
+            key_list.setCurrentRow(keep)
         key_list.setToolTip(api_key_status.summary_text(rows) + '\n' + api_key_status.HELP_TEXT)
         return rows
+
+    def _selected_key_row(self, target):
+        key_list = self.api_key_lists.get(int(target))
+        if key_list is None:
+            return None
+        row = key_list.currentRow()
+        rows = getattr(key_list, '_rows', None) or []
+        return row if 0 <= row < len(rows) else None
+
+    def move_key(self, target, delta):
+        """고른 키를 위(-1)·아래(+1)로 옮긴다. 지금 쓰는 키와 사용량 소진 기록은 그대로다."""
+        idx = self._selected_key_row(target)
+        if idx is None:
+            QMessageBox.information(self, '알림', '순서를 바꿀 키를 목록에서 먼저 고르세요.')
+            return
+        try:
+            new_idx = api_key_status.move_key(int(target), idx, delta)
+        except OSError as e:
+            QMessageBox.warning(self, '오류', f'키 순서를 저장하지 못했습니다: {e}')
+            return
+        if new_idx is None:
+            return  # 맨 위·맨 아래
+        self.api_key_lists[int(target)].setCurrentRow(new_idx)   # 다시 그릴 때 옮긴 키를 계속 고른 채로
+        rows = api_key_status.key_rows(int(target))
+        act = next((r['idx'] for r in rows if r['active']), 0)
+        self.update_api_status_display(target, len(rows), act)   # 목록과 위 라벨(활성 번호)을 함께 갱신
+
+    def rename_key(self, target):
+        """고른 키에 이름을 붙인다 (빈칸이면 이름을 지운다). Gemini 키는 키만으로 AI Studio의 이름을 받아올 수 없다."""
+        idx = self._selected_key_row(target)
+        if idx is None:
+            QMessageBox.information(self, '알림', '이름을 붙일 키를 목록에서 먼저 고르세요.')
+            return
+        row = self.api_key_lists[int(target)]._rows[idx]
+        name, ok = QInputDialog.getText(
+            self, '키 이름', f"[{idx}] {row['name']} 키의 이름 (빈칸이면 지움, 최대 {api_key_status.MAX_NAME_LEN}자):",
+            text=row.get('label', ''))
+        if not ok:
+            return
+        try:
+            api_key_status.set_key_name(int(target), idx, name)
+        except OSError as e:
+            QMessageBox.warning(self, '오류', f'키 이름을 저장하지 못했습니다: {e}')
+            return
+        self.refresh_key_list(target)
+        self.api_key_lists[int(target)].setCurrentRow(idx)
 
     def _refresh_visible_key_list(self):
         if not self.api_page.isVisible():
