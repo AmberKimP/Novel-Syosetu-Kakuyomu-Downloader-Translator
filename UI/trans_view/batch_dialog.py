@@ -3,10 +3,12 @@
 - 각 작품 옆에 몇 화까지 받았는지(다운로드), 몇 화까지 번역했는지(번역)를 보여 준다.
 - 보기(기본: '추가 번역 가능'): 받은 화가 번역한 화보다 많은 작품만 / '번역 완료': 받은 화까지 다 번역한 작품만 /
   '전체': 모든 작품.
+- '번역 오류': 번역할 때 실패로 남은 청크 수 (범위 폴더별 failed.json 합계). 같은 파일을 다시 번역하면 그 청크만 재번역한다.
 - '체크 항목 번역' / '전체 번역'(보이는 작품 중 추가 번역 가능한 것): 번역창에 파일을 넣는다.
   번역 시작은 번역창에서 모델·설정을 확인하고 누른다(유료 API 비용이 나가므로).
 """
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox,
     QPushButton, QRadioButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
@@ -14,7 +16,21 @@ from PySide6.QtWidgets import (
 
 from system import progress
 
-COL_CHECK, COL_TITLE, COL_DOWN, COL_TRANS, COL_STATE = range(5)
+COL_CHECK, COL_TITLE, COL_DOWN, COL_TRANS, COL_STATE, COL_ERROR = range(6)
+HEADERS = ["", "제목", "다운로드", "번역", "상태", "번역 오류"]
+ERROR_COLOR = "#d9534f"
+
+
+def error_text(row):
+    """'번역 오류' 칸 글자와 툴팁: 실패 청크가 없으면 ('-', '')."""
+    total = int(row.get("failed") or 0)
+    if total <= 0:
+        return "-", ""
+    lines = [f"번역할 때 실패로 남은 청크 {total}개"]
+    for folder, count, when in row.get("failed_detail") or []:
+        lines.append(f"- {folder}: {count}개" + (f" ({when})" if when else ""))
+    lines.append("같은 파일을 번역창에서 다시 번역하면 실패한 청크만 다시 번역합니다.")
+    return f"실패 청크 {total}개", "\n".join(lines)
 
 # 보기 종류: (키, 글자). 첫 번째가 기본 보기다.
 VIEW_PENDING, VIEW_DONE, VIEW_ALL = 'pending', 'done', 'all'
@@ -58,14 +74,14 @@ class BatchTranslateDialog(QDialog):
         top.addWidget(self.refresh_btn)
         layout.addLayout(top)
 
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["", "제목", "다운로드", "번역", "상태"])
+        self.table = QTableWidget(0, len(HEADERS))
+        self.table.setHorizontalHeaderLabels(HEADERS)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(COL_TITLE, QHeaderView.ResizeMode.Stretch)
-        for col in (COL_CHECK, COL_DOWN, COL_TRANS, COL_STATE):
+        for col in (COL_CHECK, COL_DOWN, COL_TRANS, COL_STATE, COL_ERROR):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         layout.addWidget(self.table, 1)
 
@@ -113,6 +129,12 @@ class BatchTranslateDialog(QDialog):
             else:
                 state = "받은 화 없음"
             self.table.setItem(i, COL_STATE, QTableWidgetItem(state))
+            text, tip = error_text(r)
+            err = self._num_item(text)
+            if tip:
+                err.setToolTip(tip)
+                err.setForeground(QBrush(QColor(ERROR_COLOR)))
+            self.table.setItem(i, COL_ERROR, err)
         self._apply_filter()
 
     @staticmethod
@@ -139,8 +161,10 @@ class BatchTranslateDialog(QDialog):
             shown += 0 if hide else 1
         pending = sum(1 for r in self._rows if row_visible(r, VIEW_PENDING))
         done = sum(1 for r in self._rows if row_visible(r, VIEW_DONE))
+        errors = sum(1 for r in self._rows if r.get("failed"))
         self.summary_lbl.setText(
-            f"작품 {len(self._rows)}개 · 추가 번역 가능 {pending}개 · 번역 완료 {done}개 · 표시 {shown}개")
+            f"작품 {len(self._rows)}개 · 추가 번역 가능 {pending}개 · 번역 완료 {done}개"
+            + (f" · 번역 오류 {errors}개" if errors else "") + f" · 표시 {shown}개")
 
     def _set_visible_checks(self, on):
         state = Qt.CheckState.Checked if on else Qt.CheckState.Unchecked

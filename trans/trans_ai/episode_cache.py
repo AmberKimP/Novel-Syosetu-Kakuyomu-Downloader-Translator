@@ -109,16 +109,26 @@ def _write_atomic(path, text):
             time.sleep(0.05)
 
 
-def _usable_translation(text):
-    """화 캐시에 넣어도 되는 번역인가: 실패 표시·일본어가 그대로 남은 결과는 넣지 않는다
-    (넣으면 다른 범위를 번역할 때 그 화가 다시 번역되지 않는다)."""
-    if not (text or '').strip() or '[번역 실패' in text or 'error 청크 next' in text:
-        return False
+def _unusable_reason(text):
+    """화 캐시에 넣으면 안 되는 이유('' = 넣어도 됨): 실패 표시·일본어가 남은 결과는 넣지 않는다
+    (넣으면 다른 범위를 번역할 때 그 화가 다시 번역되지 않는다). 일본어 기준은 번역 검증 상한과 같은 3%."""
+    from .chunk_utils import is_failure_text, MAX_KEEP_JP_RATIO
+    if not (text or '').strip():
+        return '번역 없음'
+    if is_failure_text(text):
+        return '번역 실패 표시'
     try:
         from trans.trans_ai_utils import get_japanese_ratio
-        return get_japanese_ratio(text) < 0.1
+        ratio = get_japanese_ratio(text)
     except Exception:
-        return True
+        return ''
+    if ratio >= MAX_KEEP_JP_RATIO:
+        return f'일본어 {ratio:.1f}% 남음, 기준 {MAX_KEEP_JP_RATIO:g}% 미만'
+    return ''
+
+
+def _usable_translation(text):
+    return not _unusable_reason(text)
 
 
 def _read(path):
@@ -188,23 +198,45 @@ class WorkCache:
         return False
 
     def harvest(self, meta, text):
-        """번역된 청크 하나를 화 캐시에 나눠 저장한다. 화 경계가 원문과 맞지 않으면 저장하지 않는다(False)."""
+        """번역된 청크 하나를 화 캐시에 나눠 저장한다. 모두 저장했으면 True (이유는 harvest_check)."""
+        return self.harvest_check(meta, text) == ''
+
+    def harvest_check(self, meta, text):
+        """harvest와 같지만 저장하지 못한 이유를 돌려준다 ('' = 모두 저장).
+
+        긴 화의 조각('part')은 조각이 다 모일 때까지 '조각 대기'를 돌려준다 (오류가 아니다)."""
         if not meta or not (text or '').strip():
-            return False
+            return '번역 없음'
         if 'part' in meta:
-            return self._put_part(meta['part'], text)
+            if self._put_part(meta['part'], text):
+                return ''
+            return _unusable_reason(text) or '조각 대기'
         eps = meta.get('eps') or []
         if not eps:
-            return False
+            return '화 정보 없음'
         if len(eps) == 1:
-            return self.put(eps[0]['k'], text)
+            return '' if self.put(eps[0]['k'], text) else (_unusable_reason(_normalize(text, self.raw)) or '저장 실패')
         segs = _segments(text, self.raw)
-        if len(segs) != len(eps) or _has_marker(segs[0], self.raw) != bool(eps[0].get('m')):
-            return False
-        ok = True
+        if len(segs) != len(eps):
+            return f'화 경계가 원문과 다름 (원문 {len(eps)}화, 번역 {len(segs)}화)'
+        if _has_marker(segs[0], self.raw) != bool(eps[0].get('m')):
+            return '화 경계가 원문과 다름 (첫 화 구분선 위치)'
+        bad = []
         for e, seg in zip(eps, segs):
-            ok = self.put(e['k'], seg) and ok
-        return ok
+            if not self.put(e['k'], seg):
+                bad.append(_unusable_reason(_normalize(seg, self.raw)) or '저장 실패')
+        if bad:
+            return f'{len(eps)}화 중 {len(bad)}화 제외 ({bad[0]})'
+        return ''
+
+    def has_all(self, meta):
+        """이 청크의 화가 모두 화 캐시에 있는가 (이미 저장된 청크를 다시 저장하지 않으려고)."""
+        if not meta:
+            return False
+        if 'part' in meta:
+            return self.get(meta['part']['k']) is not None
+        eps = meta.get('eps') or []
+        return bool(eps) and all(self.get(e['k']) is not None for e in eps)
 
     # ---------- 화 번호 표 ----------
     def _index_path(self):

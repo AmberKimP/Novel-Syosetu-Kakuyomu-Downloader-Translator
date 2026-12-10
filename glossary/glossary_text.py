@@ -98,10 +98,10 @@ async def _rotate_on_key_error(err, target, failed_key, route, session_id, log_c
 
     if route.is_auth_error(err, target=target):
         permanent = route.is_permanent_auth_error(err, target=target)
-        trans_config.block_key(target, failed_key, None if permanent else trans_config.PERMISSION_BLOCK_SEC)
+        trans_config.block_key(target, failed_key, None if permanent else trans_config.PERMISSION_BLOCK_SEC, '인증 실패')
         reason = f"인증 실패: {err}"
     elif route.is_rate_limit_error(err, target=target) and route.is_daily_quota_error(err, target=target):
-        trans_config.block_key(target, failed_key, trans_config.DAILY_QUOTA_BLOCK_SEC)
+        trans_config.block_key(target, failed_key, trans_config.daily_quota_block_sec(), '일일 할당량 소진')
         reason = "일일 할당량 소진"
     else:
         return None

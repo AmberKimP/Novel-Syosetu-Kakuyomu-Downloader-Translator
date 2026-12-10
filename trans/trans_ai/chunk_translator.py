@@ -28,6 +28,7 @@ from trans.prompt_sanitizer import (
     check_statrt_stain
 )
 from trans.trans_ai_utils import (
+    JP_PATTERN,
     get_japanese_ratio,
     build_dynamic_glossary,
     restore_img_placeholders,
@@ -62,11 +63,23 @@ def _err_text(e):
     return f'{type(e).__name__}: {text}' if text else type(e).__name__
 
 
+def _reply_preview(text, limit=80):
+    """실패한 응답을 로그에 남길 짧은 문구: 길이와 앞부분 (한글 0%·일어 0% 응답의 실제 내용을 알 수 있게)."""
+    t = ' '.join(str(text or '').split())
+    return f'[응답 {len(str(text or ""))}자: "{t[:limit]}{"…" if len(t) > limit else ""}"]'
+
+
 def _halt(ai_target, reason):
     """이 AI의 남은 요청을 모두 멈춘다(다른 AI가 있으면 그쪽이 이어 받는다). 처음 멈춘 호출이면 True."""
     run = ai_usage.current_run()
     return run.halt(ai_target, reason) if run is not None else True
 
+
+# 분할 한계에서도 번역하지 못한 조각은 번역 실패로 남긴다. 다만 일본어가 이만큼 이하인 짧은 조각(노래 가사·이름 몇 줄 등)은
+# 원문 그대로 두고 넘어간다: 실패로 남기면 그 조각 하나 때문에 청크 전체가 실행할 때마다 실패한다.
+# 검증의 남은 일본어 글자 수 허용치(validator.LENIENT_MAX_JP_CHARS)와 같은 크기다.
+KEEP_ORIGINAL_MAX_JP_CHARS = 80
+UNTRANSLATED_MAX_KO = 5.0     # 한글이 이보다 적은 응답(원문을 그대로 돌려줌·빈 내용)은 같은 크기로 다시 보내지 않고 바로 나눈다
 
 BLOCK_SPLIT_MAX_DEPTH = 3     # 검열(빈 응답) 때문에 나누는 최대 깊이: 더 잘게(1/16) 나누면 조각마다 붙는 고정 프롬프트가 원문보다 커진다
 TIMEOUT_SPLIT_MAX_DEPTH = 2   # 응답 시간 초과로 나누는 최대 깊이: 그 뒤에도 시간 초과면 서버가 멈춘 것으로 보고 이 AI를 멈춘다
@@ -314,6 +327,7 @@ async def _translate_chunk_core(
     last_exc = None        # 마지막 실패가 예외(응답 없음)였는가: 분할 한계에서 원문 대신 번역 실패로 남긴다
     split_for_length = False
     split_for_block = False   # 검열(빈 응답)로 나누는가: 깊이를 BLOCK_SPLIT_MAX_DEPTH로 제한한다
+    split_for_untranslated = False  # 번역되지 않은 응답(한글 거의 없음)이라 바로 나누는가
     delim_split_at = None     # '+---+' 개수가 틀리면 같은 크기로 다시 보내지 않고 이 줄에서 나눈다
     got_response = True    # 직전 회차에 실제 응답을 받았는가(세분화 검열 시도 횟수는 응답이 있을 때만 센다)
     cur_thinking_budget = thinking_budget
@@ -324,8 +338,10 @@ async def _translate_chunk_core(
                 log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 중지: 다음 API 요청을 실행하지 않습니다.')
             return None, 0, True
 
+        # 다른 청크가 서버 혼잡으로 걸어 둔 이 AI 공용 대기도 따른다
+        overload_wait = max(overload_wait, config.get_overload_pause_remaining(ai_target))
         if overload_wait:
-            # 동시 작업 슬롯(semaphore)을 잡지 않은 채 기다린다: 다른 청크는 그동안 계속 진행할 수 있다
+            # 동시 작업 슬롯(semaphore)을 잡지 않은 채, 중지를 확인하며 기다린다
             if not await _sleep_unless_stopped(overload_wait, check, check_i):
                 return None, 0, True
             overload_wait = 0.0
@@ -415,7 +431,7 @@ async def _translate_chunk_core(
                         # 이 키만 이번 세션에서 빼고, 남은 키가 없을 때 이 AI의 요청을 모두 멈춘다.
                         has_key, new_idx = False, None
                         if needs_key:
-                            config.block_key(ai_target, cur_used_key, None)
+                            config.block_key(ai_target, cur_used_key, None, '크레딧·지출 한도 소진')
                             has_key, new_idx = await config.switch_away_from_key(cur_used_key, target=ai_target)
                         if has_key:
                             if log_callback and not (check_i and check_i()):
@@ -430,7 +446,7 @@ async def _translate_chunk_core(
                         return None, 0, True
                     if needs_key and config.ai_route.is_auth_error(api_err, target=ai_target):
                         permanent = config.ai_route.is_permanent_auth_error(api_err, target=ai_target)
-                        config.block_key(ai_target, cur_used_key, None if permanent else config.PERMISSION_BLOCK_SEC)
+                        config.block_key(ai_target, cur_used_key, None if permanent else config.PERMISSION_BLOCK_SEC, '인증 실패')
                         has_key, new_idx = await config.switch_away_from_key(cur_used_key, target=ai_target)
                         if not has_key:
                             if _halt(ai_target, '유효한 API 키 없음') and log_callback and not (check_i and check_i()):
@@ -442,14 +458,15 @@ async def _translate_chunk_core(
                         continue
                     if needs_key and config.ai_route.is_rate_limit_error(api_err, target=ai_target) and config.ai_route.is_daily_quota_error(api_err, target=ai_target):
                         rl = rate_limit_detail(api_err, ai_target, cur_used_key)
-                        config.block_key(ai_target, cur_used_key, config.DAILY_QUOTA_BLOCK_SEC)
+                        block_sec = config.daily_quota_block_sec()
+                        config.block_key(ai_target, cur_used_key, block_sec, '일일 할당량 소진')
                         has_key, new_idx = await config.switch_away_from_key(cur_used_key, target=ai_target)
                         if not has_key:
                             if _halt(ai_target, '일일 할당량 소진') and log_callback and not (check_i and check_i()):
                                 log_callback(f'{prefix_log} 에러: 유효한 API 키 없음 (모든 키 일일 할당량 소진){rl} -> 이 AI로는 남은 청크를 요청하지 않습니다(다른 AI가 있으면 그쪽이 이어서 처리)')
                             return None, 0, True
                         if log_callback and not (check_i and check_i()):
-                            log_callback(f'{prefix_log} 경고: 일일 할당량 소진(또는 이 모델의 할당량 0){rl} -> 해당 키를 {int(config.DAILY_QUOTA_BLOCK_SEC // 60)}분간 제외하고 [{new_idx}]번 키로 재시도')
+                            log_callback(f'{prefix_log} 경고: 일일 할당량 소진(또는 이 모델의 할당량 0){rl} -> 해당 키를 다음 리셋(태평양 시간 자정)까지 약 {block_sec / 3600:.1f}시간 제외하고 [{new_idx}]번 키로 재시도')
                         continue
                     if config.ai_route.is_fatal_error(api_err, target=ai_target):
                         if _halt(ai_target, '복구 불가 오류') and log_callback and not (check_i and check_i()):
@@ -536,6 +553,8 @@ async def _translate_chunk_core(
                             raise ServerOverloadError(
                                 f'서버 혼잡이 계속되어 {OVERLOAD_MAX_RETRIES}번 기다린 뒤 포기 ({api_err})')
                         overload_wait = overload_delay(overload_hits)
+                        # 이 AI 공용 대기: 다른 청크도 그동안 요청하지 않는다 (혼잡한 서버에 계속 보내 503만 늘리지 않게)
+                        config.set_overload_pause(overload_wait, ai_target)
                         if log_callback and not (check_i and check_i()):
                             log_callback(
                                 f'{prefix_log} 경고: 서버 혼잡/일시 장애 ({api_err}) -> {int(overload_wait)}초 후 재시도 '
@@ -647,11 +666,19 @@ async def _translate_chunk_core(
                             log_callback(f'{prefix_log} -> 성공: 완료')
                     return res_text, len(lines), False
 
+                # 한글이 거의 없는 응답(원문을 그대로 돌려줌·빈 내용)은 같은 입력으로 다시 보내도 같은 결과가 나온다:
+                # 나눌 수 있으면 바로 나눈다 (세분화 검열 중에는 검열 재시도 규칙을 따른다)
+                untranslated = (ko_ratio < UNTRANSLATED_MAX_KO and len(lines) > 2 and depth < max_split_depth
+                                and not (is_censored and config.USE_ADVANCED_CENSOR))
                 if log_callback and not (check_i and check_i()):
                     log_callback(
                         f'{prefix_log} 경고: 번역 조건 미달 '
-                        f'(한글: {ko_ratio:.2f}% [기준 {min_ko_ratio}%], 일어: {jp_ratio:.2f}% [기준 <{max_jp_ratio}%]) -> 재시도'
+                        f'(한글: {ko_ratio:.2f}% [기준 {min_ko_ratio}%], 일어: {jp_ratio:.2f}% [기준 <{max_jp_ratio}%]) '
+                        f'{_reply_preview(res_text)} -> {"번역되지 않은 응답이라 바로 청크 분할" if untranslated else "재시도"}'
                     )
+                if untranslated:
+                    split_for_untranslated = True
+                    break
 
                 current_chunk, is_censored, censor_data, attempt = reset_or_retry_censor(masked_chunk, is_censored, attempt)
 
@@ -756,15 +783,20 @@ async def _translate_chunk_core(
             log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 오류: 재시도·분할로도 실패 ({_err_text(last_exc)}) -> 번역 실패로 남깁니다')
         raise ChunkFailedError(f'청크 번역 실패: {_err_text(last_exc)}')
 
-    if len(lines) <= 2 or depth >= max_split_depth:
+    at_limit = len(lines) <= 2 or depth >= max_split_depth
+    block_limit = split_for_block and depth >= BLOCK_SPLIT_MAX_DEPTH
+    if at_limit or block_limit:
+        # 일본어 원문을 성공처럼 돌려주지 않는다: 청크 파일에 '완료'로 저장되면 다시 실행해도 재번역되지 않는다
+        why = (f'나눠도 검열 차단이 계속됨 (차단 분할 한계 {BLOCK_SPLIT_MAX_DEPTH}단계)' if block_limit and not at_limit
+               else f'분할 한계 도달 ({len(lines)}줄, {depth}단계)')
+        jp_chars = len(JP_PATTERN.findall(chunk))
+        if jp_chars <= KEEP_ORIGINAL_MAX_JP_CHARS:
+            if log_callback and not (check_i and check_i()):
+                log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 경고: {why} -> 짧은 조각(일본어 {jp_chars}자)이라 원문 유지. 남은 일본어는 일본어 검사로 고칠 수 있습니다')
+            return chunk, len(lines), False
         if log_callback and not (check_i and check_i()):
-            log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 오류: [최대초과] 분할 한계 도달 -> 원문 유지')
-        return chunk, len(lines), False
-
-    if split_for_block and depth >= BLOCK_SPLIT_MAX_DEPTH:
-        if log_callback and not (check_i and check_i()):
-            log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 오류: 나눠도 검열 차단이 계속됨 -> 더 나누지 않고 원문 유지 (차단 분할 한계 {BLOCK_SPLIT_MAX_DEPTH}단계)')
-        return chunk, len(lines), False
+            log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 오류: {why} -> 번역 실패로 남깁니다 (원문 유지 안 함, 다시 실행하면 이 청크를 재번역)')
+        raise ChunkFailedError(f'청크 번역 실패: {why}')
 
     if delim_split_at is not None:
         mid = delim_split_at
@@ -777,8 +809,14 @@ async def _translate_chunk_core(
             split_type = f"[강제분할: 남은단계 {br_start}]"
         elif delim_split_at is not None:
             split_type = "[구분자 불일치: 회차 경계 분할]"
+        elif split_for_length:
+            split_type = "[길이 초과: 분할]"
+        elif split_for_block:
+            split_type = "[검열 차단: 분할]"
+        elif split_for_untranslated:
+            split_type = "[번역되지 않은 응답: 분할]"
         else:
-            split_type = "[검열실패/최대초과: 분할]"
+            split_type = "[검증 실패: 분할]"
         log_callback(
             f'[{chunk_idx} - {model_name}] [{depth}] {split_type} '
             f'청크 분할 처리 (전반부 {mid}줄, 후반부 {len(lines)-mid}줄)'

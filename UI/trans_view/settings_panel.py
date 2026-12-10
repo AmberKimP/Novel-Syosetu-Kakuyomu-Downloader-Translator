@@ -2,9 +2,11 @@ from app_state import state
 
 import os
 from typing import Optional
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QTimer
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
-    QTabWidget, QWidget, QLineEdit, QComboBox, QSizePolicy, QFileDialog, QMessageBox, QScrollArea, QFrame, QCheckBox
+    QTabWidget, QWidget, QLineEdit, QComboBox, QSizePolicy, QFileDialog, QMessageBox, QScrollArea, QFrame, QCheckBox,
+    QListWidget, QListWidgetItem, QAbstractItemView
 )
 from ai import AiRoute, AiTarget
 from UI import ui_codes
@@ -17,6 +19,7 @@ from .ui_factory import (
     create_layout, create_label, create_button, create_combo, set_combo_value
 )
 from .api_dialog import ApiManagerDialog
+from . import api_key_status
 from .api_dialog_playground import PlaygroundLoginThread
 from UI import ui_codes
 
@@ -34,6 +37,7 @@ class SettingsPanel(QTabWidget):
 
         self.api_edits = {}
         self.api_status_lbls = {}
+        self.api_key_lists = {}  # target -> 키 목록(앞 3글자·활성·사용량 소진)
         self.api_sub_tab_indices = {}
         self.pg_login_btn = None
         self.pg_relogin_btn = None
@@ -340,7 +344,18 @@ class SettingsPanel(QTabWidget):
 
             status_lbl = create_label('', 'secondaryInfo')
             sl.addWidget(status_lbl)
-            sl.addStretch(1)
+            if AiRoute.requires_key(target_int) and not is_local and not is_playground:
+                # 키 내용은 숨기고 목록만: 앞 3글자, 활성 여부, 사용량 소진(이번 실행에서 제외된 키) 여부
+                key_list = QListWidget()
+                key_list.setObjectName('apiKeyList')
+                key_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+                key_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                key_list.setProperty(ui_codes.LATE, True)
+                key_list.setToolTip(api_key_status.HELP_TEXT)
+                sl.addWidget(key_list, 1)
+                self.api_key_lists[target_int] = key_list
+            else:
+                sl.addStretch(1)
 
             if is_vertex:
                 api_edit.setPlaceholderText("JSON 키 파일 경로 (.json) 또는 Project ID")
@@ -370,6 +385,11 @@ class SettingsPanel(QTabWidget):
             self.api_sub_tab_indices[target_int] = tab_idx
 
         tl.addWidget(self.api_sub_tabs)
+        # 번역 중 키가 소진·전환되면 목록에 반영한다 (탭이 보일 때만 다시 그린다)
+        self._key_list_timer = QTimer(self)
+        self._key_list_timer.setInterval(3000)
+        self._key_list_timer.timeout.connect(self._refresh_visible_key_list)
+        self._key_list_timer.start()
 
         tab, tl = self._tab('검사', 'no_back-tabInspect')
         tl.setContentsMargins(8, 10, 8, 8)
@@ -564,7 +584,39 @@ class SettingsPanel(QTabWidget):
             self.model_panel.load_models(target_idx=target, manual=False)
 
 
+    def refresh_key_list(self, target: int):
+        """API 설정 탭의 키 목록을 다시 그린다 (키 내용 없이 앞 3글자·활성·사용량 소진)."""
+        key_list = self.api_key_lists.get(int(target))
+        if key_list is None:
+            return
+        try:
+            rows = api_key_status.key_rows(int(target))
+        except Exception:
+            rows = []
+        key_list.clear()
+        if not rows:
+            key_list.addItem(QListWidgetItem('등록된 키가 없습니다.'))
+            return
+        for r in rows:
+            item = QListWidgetItem(api_key_status.row_text(r))
+            if r['exhausted']:
+                item.setForeground(QBrush(QColor('#d9534f')))
+            elif r['active']:
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
+            key_list.addItem(item)
+        key_list.setToolTip(api_key_status.summary_text(rows) + '\n' + api_key_status.HELP_TEXT)
+
+    def _refresh_visible_key_list(self):
+        if not self.api_page.isVisible():
+            return
+        for target, idx in self.api_sub_tab_indices.items():
+            if idx == self.api_sub_tabs.currentIndex():
+                self.refresh_key_list(target)
+
     def update_api_status_display(self, target: int, total_count: int, active_idx: int):
+        self.refresh_key_list(target)
         lbl = self.api_status_lbls.get(int(target))
         if not lbl:
             return

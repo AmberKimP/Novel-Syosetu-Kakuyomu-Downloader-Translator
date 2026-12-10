@@ -27,10 +27,28 @@ from PySide6.QtWidgets import (
 )
 from system.BasicUi import SmoothScrollArea
 from system.data import return_theme
-from .ui_factory import create_button, create_label, create_layout
+from .ui_factory import create_button, create_combo, create_label, create_layout
 from UI import ui_codes
 
 CARD_LOG_LINES = 100  # 청크 카드 로그 창 최대 줄 수
+
+# 청크 카드 보기 필터 (작업 현황 카드 목록)
+CHUNK_FILTER_ALL = "전체"
+CHUNK_FILTER_NOT_DONE = "완료 제외"
+CHUNK_FILTER_RUNNING = "진행 중"
+CHUNK_FILTER_ERROR = "에러 발생"
+CHUNK_FILTERS = (CHUNK_FILTER_ALL, CHUNK_FILTER_NOT_DONE, CHUNK_FILTER_RUNNING, CHUNK_FILTER_ERROR)
+
+
+def chunk_status_visible(status: str, filter_text: str) -> bool:
+    """카드 상태(대기중/진행중/완료/오류)가 보기 필터에 맞는지."""
+    if filter_text == CHUNK_FILTER_NOT_DONE:
+        return status != "완료"
+    if filter_text == CHUNK_FILTER_RUNNING:
+        return status == "진행중"
+    if filter_text == CHUNK_FILTER_ERROR:
+        return status == "오류"
+    return True
 
 
 def persist_chunk_result(session_context: Dict[str, Any], idx: int, new_text: str, source_text: str = ""):
@@ -427,6 +445,7 @@ class ChunkCompareDialog(QDialog):
 class ChunkCardWidget(QFrame):
     compare_requested = Signal(int)
     retry_requested = Signal(int)
+    status_changed = Signal(int, str)
 
     def __init__(self, idx: int, source_text: str = "", status: str = "대기중", result_text: str = "", kind: str = "번역", label: str = "", parent=None):
         super().__init__(parent)
@@ -540,6 +559,7 @@ class ChunkCardWidget(QFrame):
         fg = color_map.get(status, "#e0e0e0")
         self.status_lbl.setText(status)
         self.status_lbl.setStyleSheet(f"color: {fg}; font-size: 11.5px; font-weight: 600;")
+        self.status_changed.emit(self.idx, status)
 
     def append_log(self, formatted_html: str):
         self._logs.append(formatted_html)
@@ -586,7 +606,18 @@ class ChunkSessionWidget(QWidget):
         self.count_lbl = create_label("0 / 0 완료", "new_and_now")
         self.count_lbl.setStyleSheet("font-size: 11px;")
         bar_layout.addWidget(self.count_lbl)
+
+        self.filter_combo = create_combo(list(CHUNK_FILTERS), h=30)
+        self.filter_combo.setFixedWidth(100)
+        self.filter_combo.setToolTip("보이는 청크 카드 거르기")
+        self.filter_combo.currentTextChanged.connect(self.apply_filter)
+        bar_layout.addWidget(self.filter_combo)
         root.addWidget(session_bar)
+
+        self.filter_empty_lbl = create_label("조건에 맞는 청크가 없습니다.", "secondaryInfo")
+        self.filter_empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.filter_empty_lbl.hide()
+        root.addWidget(self.filter_empty_lbl)
 
         self.scroll = SmoothScrollArea()
         self.scroll.setObjectName("no_back-chunkScroll")
@@ -633,7 +664,36 @@ class ChunkSessionWidget(QWidget):
         )
         card.compare_requested.connect(self.open_compare_dialog)
         card.retry_requested.connect(self.retry_chunk_direct)
+        card.status_changed.connect(self._on_card_status_changed)
+        card.setVisible(chunk_status_visible(card.status, self.current_filter()))
         return card
+
+    def current_filter(self) -> str:
+        combo = getattr(self, "filter_combo", None)
+        return combo.currentText() if combo is not None else CHUNK_FILTER_ALL
+
+    def set_filter(self, filter_text: str):
+        if filter_text in CHUNK_FILTERS:
+            self.filter_combo.setCurrentText(filter_text)
+
+    def visible_chunk_indices(self) -> List[int]:
+        return [i for i, c in sorted(self.cards.items()) if not c.isHidden()]
+
+    def apply_filter(self, *_):
+        f = self.current_filter()
+        for card in self.cards.values():
+            card.setVisible(chunk_status_visible(card.status, f))
+        self._update_filter_empty()
+
+    def _update_filter_empty(self):
+        empty = bool(self.cards) and not any(not c.isHidden() for c in self.cards.values())
+        self.filter_empty_lbl.setVisible(empty)
+
+    def _on_card_status_changed(self, idx: int, status: str):
+        card = self.cards.get(idx)
+        if card is not None:
+            card.setVisible(chunk_status_visible(status, self.current_filter()))
+        self._update_filter_empty()
 
     def set_chunks(self, chunks: List[Dict[str, Any]]):
         while self.cards_layout.count() > 1:
@@ -665,6 +725,7 @@ class ChunkSessionWidget(QWidget):
 
         self.session_context["chunk_metas"] = chunk_metas
         self._refresh_counts()
+        self._update_filter_empty()
 
     def update_chunk(self, idx: int, status: str, result_text: Optional[str] = None, source_text: Optional[str] = None, label: str = ""):
         card = self.cards.get(idx)
@@ -683,6 +744,7 @@ class ChunkSessionWidget(QWidget):
                 card.source_text = source_text
             card.set_status(status, result_text)
         self._refresh_counts()
+        self._update_filter_empty()
 
     def append_chunk_log(self, idx: int, formatted_html: str):
         card = self.cards.get(idx)
@@ -699,7 +761,11 @@ class ChunkSessionWidget(QWidget):
         done = sum(1 for c in self.cards.values() if c.status == "완료")
         running = sum(1 for c in self.cards.values() if c.status == "진행중")
         waiting = sum(1 for c in self.cards.values() if c.status == "대기중")
-        self.count_lbl.setText(f"완료 {done} · 진행중 {running} · 대기중 {waiting} / 총 {total}")
+        failed = sum(1 for c in self.cards.values() if c.status == "오류")
+        text = f"완료 {done} · 진행중 {running} · 대기중 {waiting}"
+        if failed:
+            text += f" · 오류 {failed}"
+        self.count_lbl.setText(text + f" / 총 {total}")
 
     def _persist_chunk_result(self, idx: int, new_text: str):
         card = self.cards.get(idx)

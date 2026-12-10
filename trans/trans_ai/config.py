@@ -37,11 +37,13 @@ _SAVE_LOCK = SAVE_LOCK  # 스레드마다 이벤트 루프가 달라 asyncio 락
 # 그 외 타깃의 키는 _TARGET_POOLS[target] = {'keys': [...], 'index': int}
 _TARGET_POOLS = {}
 _cooldown_until = {}
+_overload_until = {}  # target -> 서버 혼잡 공용 대기 끝 시각
 _switch_state = {}  # target -> [switches_in_cycle, last_switch_time]
 _key_blocks = {}  # target -> {key: blocked_until}. inf = 세션 동안 제외(무효 키)
+_key_block_reasons = {}  # target -> {key: 제외 사유} (API 설정 탭의 키 목록이 보여 준다)
 _dirty_targets = set()  # 로테이션으로 인덱스가 바뀌었지만 아직 저장하지 않은 타깃
 
-DAILY_QUOTA_BLOCK_SEC = 3600.0
+DAILY_QUOTA_BLOCK_SEC = 3600.0  # 일일 할당량 소진 키를 빼 두는 최소 시간 (실제로는 다음 리셋 시각까지, daily_quota_block_sec)
 PERMISSION_BLOCK_SEC = 600.0  # 403: 키 외 원인(지역/프로젝트 설정)일 수 있어 세션 전체가 아니라 잠시만 제외
 
 ai_route = AiRoute(ai_target=AI_TARGET, api=API)
@@ -71,22 +73,73 @@ def _reset_switch_state(target=None):
     """사용자가 키/인덱스를 직접 바꿨을 때: 쿨다운·전환 횟수·제외 목록을 초기화한다."""
     t = _tkey(target)
     _cooldown_until.pop(t, None)
+    _overload_until.pop(t, None)
     _switch_state.pop(t, None)
     _key_blocks.pop(t, None)
+    _key_block_reasons.pop(t, None)
     _dirty_targets.discard(t)
 
 
 def _unblock_key(target, key):
     _key_blocks.get(_tkey(target), {}).pop(key, None)
+    _key_block_reasons.get(_tkey(target), {}).pop(key, None)
 
 
-def block_key(target, key, seconds=None):
-    """키를 제외한다. seconds=None이면 세션 동안(무효 키), 아니면 그 시간 동안(일일 할당량 소진)."""
+def _us_pacific_offset_hours(utc_dt):
+    """미국 태평양 시간의 UTC 오프셋(-7 서머타임 / -8). zoneinfo는 Windows에 시간대 DB가 없을 수 있어 직접 계산한다.
+
+    서머타임: 3월 둘째 일요일 02:00(PST) ~ 11월 첫째 일요일 02:00(PDT)."""
+    import datetime as _dt
+    y = utc_dt.year
+
+    def nth_sunday(month, n):
+        d = _dt.datetime(y, month, 1)
+        d += _dt.timedelta(days=(6 - d.weekday()) % 7)
+        return d + _dt.timedelta(weeks=n - 1)
+
+    start = nth_sunday(3, 2) + _dt.timedelta(hours=2 + 8)   # 02:00 PST = 10:00 UTC
+    end = nth_sunday(11, 1) + _dt.timedelta(hours=2 + 7)    # 02:00 PDT = 09:00 UTC
+    naive = utc_dt.replace(tzinfo=None)
+    return -7 if start <= naive < end else -8
+
+
+def daily_quota_block_sec(now=None) -> float:
+    """일일 할당량 소진 키를 빼 둘 시간(초): 다음 리셋(Gemini: 태평양 시간 자정)까지, 최소 DAILY_QUOTA_BLOCK_SEC.
+
+    1시간만 빼 두면 하루 한도가 그대로인 키를 한 시간마다 다시 시도해 요청을 낭비한다."""
+    import datetime as _dt
+    now = time.time() if now is None else float(now)
+    utc = _dt.datetime.fromtimestamp(now, _dt.timezone.utc)
+    off = _dt.timedelta(hours=_us_pacific_offset_hours(utc))
+    local = utc + off
+    next_midnight = (local + _dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    reset_utc = next_midnight - off
+    # 자정 직전에 서머타임이 바뀌는 날은 없다 (전환은 02:00): 오프셋은 그대로 써도 된다
+    left = (reset_utc - utc).total_seconds() + 60  # 리셋 직후 바로 다시 막히지 않게 1분 여유
+    return max(DAILY_QUOTA_BLOCK_SEC, left)
+
+
+def block_key(target, key, seconds=None, reason=''):
+    """키를 제외한다. seconds=None이면 세션 동안(무효 키), 아니면 그 시간 동안(일일 할당량 소진).
+
+    reason: 제외 사유 (API 설정 탭 키 목록에 보인다). 더 늦게 풀리는 차단의 사유를 남긴다."""
     if not key:
         return
     until = float('inf') if seconds is None else time.time() + float(seconds)
-    blocks = _key_blocks.setdefault(_tkey(target), {})
-    blocks[key] = max(blocks.get(key, 0.0), until)
+    t = _tkey(target)
+    blocks = _key_blocks.setdefault(t, {})
+    if until >= blocks.get(key, 0.0):
+        blocks[key] = until
+        if reason:
+            _key_block_reasons.setdefault(t, {})[key] = reason
+
+
+def key_block_info(target, key):
+    """지금 제외된 키면 (사유, 풀리는 시각 epoch 또는 inf), 아니면 None."""
+    until = _key_blocks.get(_tkey(target), {}).get(key, 0.0)
+    if not key or until <= time.time():
+        return None
+    return _key_block_reasons.get(_tkey(target), {}).get(key, '') or '사용 불가', until
 
 
 def is_key_usable(target, key) -> bool:
@@ -108,6 +161,17 @@ def get_usable_keys(target=None):
 def set_cooldown(seconds: float, target=None):
     t = _tkey(target)
     _cooldown_until[t] = max(_cooldown_until.get(t, 0.0), time.time() + float(seconds))
+
+
+def set_overload_pause(seconds: float, target=None):
+    """서버 혼잡(503 등)으로 이 AI의 요청을 잠시 멈춘다. 청크 번역기가 요청 전에 중지를 확인하며 기다린다
+    (rate limit 쿨다운과 따로 둔다: 그쪽은 중지를 확인하지 않고 기다려서 긴 혼잡 대기에 쓰면 중지가 늦어진다)."""
+    t = _tkey(target)
+    _overload_until[t] = max(_overload_until.get(t, 0.0), time.time() + float(seconds))
+
+
+def get_overload_pause_remaining(target=None) -> float:
+    return max(0.0, _overload_until.get(_tkey(target), 0.0) - time.time())
 
 
 def get_cooldown_remaining(target=None) -> float:

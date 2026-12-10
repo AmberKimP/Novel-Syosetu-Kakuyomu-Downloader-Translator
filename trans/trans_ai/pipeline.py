@@ -9,7 +9,7 @@ from . import config
 from .config import ForceStopException
 from .chunk_utils import (
     _is_stopped, prepare_output_paths, read_chunk_cache, write_chunk_cache, emit_translation_output,
-    attach_last_success, previous_failed, update_failed, is_failure_text,
+    attach_last_success, previous_failed, update_failed, is_failure_text, too_much_japanese,
 )
 from .chunk_translator import translate_chunk_safe_async, ChunkFailedError
 from .episode_cache import emit_volumes, clear_plan
@@ -98,17 +98,38 @@ class _Handoff:
         return True
 
 
-def _harvest(work, item, text, log_callback, check_i, label=''):
-    """끝난 청크를 작품 화 캐시에 나눠 저장한다 (다른 범위를 번역할 때 이 화들은 건너뛴다)."""
+def _harvest(work, item, text, log_callback, check_i, label='', skip_cached=False):
+    """끝난 청크를 작품 화 캐시에 나눠 저장한다 (다른 범위를 번역할 때 이 화들은 건너뛴다).
+
+    skip_cached: 화가 모두 이미 캐시에 있으면 다시 저장하지 않는다 (디스크에서 건너뛴 청크: 실행마다 같은 로그가 반복되지 않게)."""
     meta = getattr(item, 'ep_meta', None)
     if work is None or not meta:
         return
     try:
-        if not work.harvest(meta, text) and 'eps' in meta and log_callback and not (check_i and check_i()):
-            log_callback(f'{label}[{item.idx}번 청크] 화 경계가 원문과 달라 화 캐시에 저장하지 않았습니다 (다음 번역 때 이 화들은 다시 번역)')
+        if skip_cached and work.has_all(meta):
+            return
+        why = work.harvest_check(meta, text)
+        if why and 'eps' in meta and log_callback and not (check_i and check_i()):
+            log_callback(f'{label}[{item.idx}번 청크] 화 캐시에 저장하지 않음: {why} (다음 번역 때 이 화들은 다시 번역)')
     except Exception as e:
         if log_callback and not (check_i and check_i()):
             log_callback(f'{label}[{item.idx}번 청크] 화 캐시 저장 실패: {e}')
+
+
+def _stale_untranslated(saved_text, item, prefix, log_callback, check_i):
+    """저장된 청크 파일에 일본어가 많이 남았는가 (이전 버전이 분할 한계에서 원문을 그대로 저장한 파일).
+
+    True면 건너뛰지 않고 다시 번역한다. 원문 자체에 일본어가 거의 없는 청크(번역 생략)는 해당하지 않는다."""
+    if not too_much_japanese(saved_text) or not too_much_japanese(item.source_text or item.orig_text or ''):
+        return False
+    if log_callback and not (check_i and check_i()):
+        try:
+            from trans.trans_ai_utils import get_japanese_ratio
+            ratio = f' ({get_japanese_ratio(saved_text):.1f}%)'
+        except Exception:
+            ratio = ''
+        log_callback(f'{prefix}저장된 파일에 일본어가 많이 남음{ratio} → 다시 번역')
+    return True
 
 
 def _write_plan(work, ai_dir, items, log_callback, check_i, label=''):
@@ -294,13 +315,14 @@ async def run_translation_batch(
             try:
                 saved_text = strip_new_terms_block(read_chunk_cache(
                     file_path, item.source_text or item.orig_text, strict=bool(item.ep_meta)))
-                if saved_text and not is_failure_text(saved_text):
+                if saved_text and not is_failure_text(saved_text) and not _stale_untranslated(
+                        saved_text, item, f'[{item.idx}/{total_items}] [{worker.model_name}] ', log_callback, check_i):
                     skip_msg = f'[{item.idx}/{total_items}] [{worker.model_name}] 이미 저장된 파일 존재 → 건너뜀'
                     if log_callback and not (check_i and check_i()):
                         log_callback(skip_msg)
                     if chunk_callback:
                         chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}', 'idx': item.idx, 'status': '완료', 'result': saved_text})
-                    _harvest(work, item, saved_text, log_callback, check_i)
+                    _harvest(work, item, saved_text, log_callback, check_i, skip_cached=True)
                     async with lock:
                         ok_now.add(item.idx)
                         translated_parts[pos] = saved_text
@@ -768,13 +790,14 @@ async def run_multi_translation_batch(
             try:
                 saved_text = strip_new_terms_block(read_chunk_cache(
                     file_path, item.source_text or item.orig_text, strict=bool(getattr(item, 'ep_meta', None))))
-                if saved_text and not is_failure_text(saved_text):
+                if saved_text and not is_failure_text(saved_text) and not _stale_untranslated(
+                        saved_text, item, f'[{job.title}] [{g_idx} - {worker.model_name}] ', log_callback, check_i):
                     if log_callback and not (check_i and check_i()):
                         log_callback(f'[{job.title}] [{g_idx} - {worker.model_name}] 이미 저장된 파일 존재 → 건너뜀')
                     if chunk_callback:
                         chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx, 'status': '완료', 'result': saved_text})
                     should_finalize = False
-                    _harvest(job.work, item, saved_text, log_callback, check_i, label=f'[{job.title}] ')
+                    _harvest(job.work, item, saved_text, log_callback, check_i, label=f'[{job.title}] ', skip_cached=True)
                     async with lock:
                         job.ok_now.add(item.idx)
                         job.translated_parts[pos] = saved_text

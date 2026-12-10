@@ -50,6 +50,17 @@ def _no_model_list_fetch(monkeypatch):
     monkeypatch.setattr(model_panel, "ModelLoadThread", _NoNetworkModelLoad)
 
 
+@pytest.fixture(autouse=True)
+def _clear_overload_pause():
+    # 서버 혼잡 공용 대기는 모듈 전역이다: 앞 테스트가 건 대기 때문에 다음 테스트가 실제로 기다리지 않게 지운다.
+    yield
+    try:
+        from trans.trans_ai import config as trans_config
+        trans_config._overload_until.clear()
+    except Exception:
+        pass
+
+
 def pytest_unconfigure(config):
     # 인터프리터 종료 단계(atexit)까지 미루면 Qt 정리 중 프로세스가 먼저 끝나 폴더가 남는다.
     # 테스트 중 debug_log.install() 이 연 로그·crash.log 파일이 열려 있으면 Windows 에서 지워지지 않는다.

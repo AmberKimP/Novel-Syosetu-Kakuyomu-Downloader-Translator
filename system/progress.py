@@ -123,6 +123,61 @@ def record_translation(key, last_episode, count, title="", when=None):
     return True
 
 
+def record_translation_failures(key, folder, count, when=None):
+    """작품의 청크 폴더(번역 범위) 하나에 남은 실패 청크 수를 기록한다. 0이면 그 폴더 기록을 지운다.
+
+    번역이 끝날 때와 청크 탭에서 실패 청크를 고쳤을 때 청크 폴더의 failed.json 과 함께 갱신된다."""
+    if not key or not folder:
+        return False
+    count = max(0, _int(count))
+
+    def _apply(works):
+        w = works.get(key)
+        if w is None:
+            if not count:
+                return False
+            w = works.setdefault(key, {})
+        failed = w.get("failed_chunks") if isinstance(w.get("failed_chunks"), dict) else {}
+        old = failed.get(folder)
+        if not count:
+            if old is None:
+                return False
+            failed.pop(folder, None)
+        else:
+            if isinstance(old, dict) and _int(old.get("count")) == count:
+                return False
+            failed[folder] = {"count": count, "time": when or _now()}
+        if failed:
+            w["failed_chunks"] = failed
+        else:
+            w.pop("failed_chunks", None)
+
+    _update(_apply)
+    return True
+
+
+def failures_of(w):
+    """작품 기록의 실패 청크: (합계, [(청크 폴더, 개수, 시각), ...] 최근 순)."""
+    failed = w.get("failed_chunks") if isinstance(w, dict) else None
+    if not isinstance(failed, dict):
+        return 0, []
+    detail = [(folder, _int(v.get("count")), str(v.get("time") or ""))
+              for folder, v in failed.items() if isinstance(v, dict) and _int(v.get("count")) > 0]
+    detail.sort(key=lambda d: d[2], reverse=True)
+    return sum(d[1] for d in detail), detail
+
+
+def work_key_of_dir(work_dir):
+    """화 캐시 폴더(trs/works/<작품>)의 작품 ID. 모르면 ''."""
+    try:
+        with open(os.path.join(work_dir, "index.json"), "r", encoding="utf-8") as f:
+            index = json.load(f)
+    except (OSError, ValueError):
+        return ""
+    key = str(index.get("work_key") or "") if isinstance(index, dict) else ""
+    return key if key.startswith("work:") else ""
+
+
 # ---------- 번역할 파일 고르기 ----------
 _FILE_RANGE_RE = re.compile(r'_\s*(\d+)\s*[~〜～\-]\s*(\d+)\s*$')
 _FILE_SINGLE_RE = re.compile(r'\s_\s+(\d+)\s*$')
@@ -309,7 +364,8 @@ def sync_all(list_data=None, outfolder=None):
 def rows(works=None, list_data=None):
     """배치 창에 보여 줄 목록: 작품 목록에 있는 작품만, 제목 순.
 
-    각 항목: key, title, src, original_title, downloaded, translated, translated_count, pending(추가 번역 가능)
+    각 항목: key, title, src, original_title, downloaded, translated, translated_count, pending(추가 번역 가능),
+    failed(남은 실패 청크 합계), failed_detail([(청크 폴더, 개수, 시각)])
     """
     works = load_works() if works is None else works
     if list_data is None:
@@ -327,12 +383,14 @@ def rows(works=None, list_data=None):
         w = works.get(key, {})
         downloaded = _int(w.get("downloaded"))
         translated = _int(w.get("translated"))
+        failed, detail = failures_of(w)
         out.append({
             "key": key, "title": title, "src": item.get("src", ""),
             "original_title": item.get("original_title", ""),
             "downloaded": downloaded, "translated": translated,
             "translated_count": _int(w.get("translated_count")),
             "pending": downloaded > translated,
+            "failed": failed, "failed_detail": detail,
         })
     # 목록에서 지운 작품도 기록이 있으면 보여 준다
     for key, w in works.items():
@@ -340,11 +398,13 @@ def rows(works=None, list_data=None):
             continue
         downloaded = _int(w.get("downloaded"))
         translated = _int(w.get("translated"))
+        failed, detail = failures_of(w)
         out.append({
             "key": key, "title": w.get("title") or key, "src": w.get("src", ""),
             "original_title": "", "downloaded": downloaded, "translated": translated,
             "translated_count": _int(w.get("translated_count")),
             "pending": downloaded > translated,
+            "failed": failed, "failed_detail": detail,
         })
     out.sort(key=lambda r: r["title"])
     return out

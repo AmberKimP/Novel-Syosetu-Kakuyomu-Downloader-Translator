@@ -134,7 +134,7 @@ def test_ac4_all_keys_invalid_stops(pools, monkeypatch):
     assert config.prepare_target_keys([AiTarget.CLAUDE]) == "Claude"
 
 
-def test_ac4_daily_quota_blocks_for_an_hour(pools, monkeypatch):
+def test_ac4_daily_quota_blocks_until_reset(pools, monkeypatch):
     sent = []
     async def fake_send(message, setting=None):
         sent.append(setting["api_key"])
@@ -147,7 +147,9 @@ def test_ac4_daily_quota_blocks_for_an_hour(pools, monkeypatch):
     assert sent[:2] == ["g1", "g2"]
     until = config._key_blocks[int(AiTarget.GEMINI)]["g1"]
     import time
-    assert 3500 < until - time.time() <= 3600
+    # 다음 리셋(태평양 시간 자정)까지, 최소 1시간
+    assert abs((until - time.time()) - config.daily_quota_block_sec()) < 5
+    assert config.DAILY_QUOTA_BLOCK_SEC - 5 < until - time.time() <= 25 * 3600
 
 
 def test_changed_keys_clear_blocks_same_keys_keep_them(pools):

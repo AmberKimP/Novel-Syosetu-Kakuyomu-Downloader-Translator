@@ -59,6 +59,21 @@ FAILED_FILE = 'failed.json'
 FAILED_KEY = 'failed_chunks'
 
 
+# 번역본으로 인정하는 남은 일본어 비율 상한(%, get_japanese_ratio와 같은 0~100 단위).
+# 번역 검증이 통과시키는 상한(validator.LENIENT_MAX_JP)과 같게 둔다: 검증을 통과한 번역은 화 캐시·JSON 복원·
+# 청크 파일 재사용에서도 번역본으로 보고, 원문이 그대로 남은 결과(일본어 90% 이상)는 다시 번역한다.
+MAX_KEEP_JP_RATIO = 3.0
+
+
+def too_much_japanese(text):
+    """일본어가 MAX_KEEP_JP_RATIO% 이상 남아 번역본으로 볼 수 없는가. 계산에 실패하면 False."""
+    try:
+        from trans.trans_ai_utils import get_japanese_ratio
+        return get_japanese_ratio(text or '') >= MAX_KEEP_JP_RATIO
+    except Exception:
+        return False
+
+
 def is_failure_text(text):
     """번역 실패 표시가 든 결과인가 (실패 청크 자리에 넣는 '[번역 실패: N번째 청크]' 묶음)."""
     t = str(text or '')
@@ -85,11 +100,29 @@ def _write_failed(ai_dir, failed):
             os.remove(path)
         except OSError:
             pass
-        return
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump({'failed': {str(k): v for k, v in sorted(failed.items())}}, f, ensure_ascii=False)
-    os.replace(tmp, path)
+    else:
+        tmp = path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump({'failed': {str(k): v for k, v in sorted(failed.items())}}, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    _record_work_failures(ai_dir, len(failed))
+
+
+def _record_work_failures(ai_dir, count):
+    """이 청크 폴더의 남은 실패 청크 수를 작품 진행 기록에 남긴다 (배치 번역 창 '번역 오류' 열이 읽는다).
+
+    작품 화 캐시로 번역한 폴더만: 계획(work.json)의 화 캐시 폴더에서 작품 ID를 찾는다. 기록 실패는 무시한다."""
+    try:
+        from .episode_cache import load_plan
+        from system import progress
+        plan = load_plan(ai_dir)
+        if not plan or not plan.get('work_dir'):
+            return
+        key = progress.work_key_of_dir(plan['work_dir'])
+        if key:
+            progress.record_translation_failures(key, os.path.basename(os.path.normpath(ai_dir)), count)
+    except Exception:
+        pass
 
 
 def update_failed(ai_dir, failed_now, ok_now):
@@ -153,7 +186,7 @@ def load_last_success(json_path):
         if not str(k).isdigit() or not isinstance(v, str) or not v.strip():
             continue
         idx = int(k) + 1
-        if idx in bad or is_failure_text(v):
+        if idx in bad or is_failure_text(v) or too_much_japanese(v):  # 원문 그대로 남은 것은 성공본이 아니다
             continue
         orig = data.get(f'{k}-j')
         if isinstance(orig, str):
@@ -178,20 +211,14 @@ def attach_last_success(items, json_path):
 def classify_json_chunk(trans_text, chunk_no, failed):
     """JSON 복원: (다시 번역할지, 마지막 성공본 또는 None).
 
-    다시 번역: 실패 목록(failed_chunks)에 있음 / 번역 없음 / 실패 표시 / 일본어 10% 이상.
+    다시 번역: 실패 목록(failed_chunks)에 있음 / 번역 없음 / 실패 표시 / 일본어 MAX_KEEP_JP_RATIO(3)% 이상.
     마지막 성공본: 실패 표시가 아닌 기존 번역 (다시 번역하다 또 실패하면 이것을 그대로 둔다).
     """
-    from trans.trans_ai_utils import get_japanese_ratio
     text = str(trans_text) if trans_text else ''
     if not text.strip() or is_failure_text(text):
         return True, None
-    if chunk_no in failed:
+    if chunk_no in failed or too_much_japanese(text):
         return True, text
-    try:
-        if get_japanese_ratio(text) >= 0.1:
-            return True, text
-    except Exception:
-        pass
     return False, None
 
 

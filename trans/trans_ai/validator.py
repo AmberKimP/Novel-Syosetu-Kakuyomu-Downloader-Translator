@@ -26,6 +26,12 @@ def get_ratio_thresholds(text_len):
 LENIENT_MIN_KO = 95.0
 LENIENT_MAX_JP = 3.0
 LENIENT_MAX_JP_CHARS = 80   # 긴 청크에서 문단째 빠진 번역까지 받지 않도록 남은 일본어 글자 수도 제한한다
+LENIENT_JP_CHARS_PER_LEN = 0.015  # 긴 청크는 원문 길이의 1.5%까지 허용한다 (10000자 청크 = 150자): 고정 80자면 1% 남짓만 남아도 다시 요청했다
+
+
+def lenient_max_jp_chars(text_len):
+    """거의 다 번역된 응답에 남아도 되는 일본어 글자 수: 80자 또는 원문 길이의 1.5% 중 큰 쪽."""
+    return max(LENIENT_MAX_JP_CHARS, int(text_len * LENIENT_JP_CHARS_PER_LEN))
 
 
 def validate_translation_ratios(masked_chunk, check_text, raw):
@@ -43,7 +49,7 @@ def validate_translation_ratios(masked_chunk, check_text, raw):
 
     strict = jp_ratio < max_jp_ratio and ko_ratio >= min_ko_ratio
     lenient = (jp_ratio < max(max_jp_ratio, LENIENT_MAX_JP) and ko_ratio >= max(min_ko_ratio, LENIENT_MIN_KO)
-               and len(JP_PATTERN.findall(check_text or '')) <= LENIENT_MAX_JP_CHARS)
+               and len(JP_PATTERN.findall(check_text or '')) <= lenient_max_jp_chars(text_len))
     success = line_ok and (strict or lenient)
 
     return success, jp_ratio, ko_ratio, min_ko_ratio, max_jp_ratio, line_ratio

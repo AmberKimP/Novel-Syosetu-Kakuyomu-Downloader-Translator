@@ -167,3 +167,58 @@ def test_unreadable_progress_file_not_overwritten(pfile):
     progress.record_download(KAKU, "작품", 3)
     assert open(pfile, encoding="utf-8").read() == "{깨짐"
     assert progress.load_works() == {}
+
+
+# ---- 번역 오류 열 ----
+def test_record_translation_failures_per_folder(pfile):
+    key = "work:syosetu:n1234ab"
+    progress.record_translation_failures(key, "ai_a_1 ~ 100", 3, when="2026-12-10 10:00:00")
+    progress.record_translation_failures(key, "ai_a_101 ~ 200", 2, when="2026-12-10 11:00:00")
+    total, detail = progress.failures_of(progress.load_works()[key])
+    assert total == 5 and detail[0] == ("ai_a_101 ~ 200", 2, "2026-12-10 11:00:00")  # 최근 순
+    progress.record_translation_failures(key, "ai_a_1 ~ 100", 0)          # 고치면 그 폴더 기록만 지운다
+    assert progress.failures_of(progress.load_works()[key])[0] == 2
+    progress.record_translation_failures(key, "ai_a_101 ~ 200", 0)
+    assert "failed_chunks" not in progress.load_works()[key]
+    progress.record_translation_failures("work:kakuyomu:999", "x", 0)     # 기록 없는 작품의 0은 만들지 않는다
+    assert "work:kakuyomu:999" not in progress.load_works()
+
+
+def test_failed_json_updates_work_record(pfile, tmp_path):
+    """청크 폴더의 failed.json 이 바뀌면(번역 끝·청크 탭 수정) 작품 기록의 실패 청크 수도 같이 바뀐다."""
+    from trans.trans_ai import chunk_utils
+    from trans.trans_ai.episode_cache import PLAN_FILE
+    work_dir = _cache(tmp_path, "w1", "work:syosetu:n1234ab", [1], [1])
+    ai_dir = tmp_path / "ai_dir_1 ~ 3"
+    ai_dir.mkdir()
+    (ai_dir / PLAN_FILE).write_text(json.dumps({"work_dir": work_dir, "chunks": {}}), encoding="utf-8")
+    chunk_utils.update_failed(str(ai_dir), {2: "원문2", 3: "원문3"}, set())
+    w = progress.load_works()["work:syosetu:n1234ab"]
+    assert progress.failures_of(w)[0] == 2
+    chunk_utils.clear_failed_chunk(str(ai_dir), 2)
+    assert progress.failures_of(progress.load_works()["work:syosetu:n1234ab"])[0] == 1
+    chunk_utils.update_failed(str(ai_dir), {}, {3})
+    assert progress.failures_of(progress.load_works()["work:syosetu:n1234ab"])[0] == 0
+    # 화 캐시 없이 번역한 폴더(계획 없음)는 기록하지 않는다
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    chunk_utils.update_failed(str(plain), {1: "x"}, set())
+
+
+def test_batch_dialog_error_column(pfile, tmp_path, monkeypatch):
+    from UI.trans_view import batch_dialog
+    lst = {"카쿠 작품": {"src": KAKU, "down": "30"}, "나로우 작품": {"src": NAROU, "down": "8"}}
+    progress.sync_all(lst, str(tmp_path))
+    progress.record_translation_failures("work:kakuyomu:111", "ai_카쿠_1 ~ 30", 4, when="2026-12-10 12:00:00")
+    monkeypatch.setattr(progress, "sync_all", lambda *a, **k: progress.load_works())
+    monkeypatch.setattr(progress, "rows", lambda works=None, list_data=None, _r=progress.rows: _r(works, lst))
+    d = batch_dialog.BatchTranslateDialog()
+    try:
+        assert d.table.horizontalHeaderItem(batch_dialog.COL_ERROR).text() == "번역 오류"
+        kaku = d.table.item(1, batch_dialog.COL_ERROR)
+        assert kaku.text() == "실패 청크 4개"
+        assert "ai_카쿠_1 ~ 30: 4개" in kaku.toolTip() and "2026-12-10 12:00:00" in kaku.toolTip()
+        assert d.table.item(0, batch_dialog.COL_ERROR).text() == "-"
+        assert "번역 오류 1개" in d.summary_lbl.text()
+    finally:
+        d.deleteLater()
