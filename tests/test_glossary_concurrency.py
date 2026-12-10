@@ -26,14 +26,10 @@ def _route():
 
 
 def _run(fake, **kw):
-    async def passthrough(terms_to_check, **_):
-        return dict(terms_to_check)
-
     args = dict(all_text=TEXT, paserent=100, chunk=CHUNK, RPM=100000, max_retries=0)
     args.update(kw)
     with mock.patch.object(gt, "_get_route", return_value=_route()), \
-         mock.patch.object(gt, "_call_chunk_api_once", side_effect=fake), \
-         mock.patch.object(gt, "_filter_system_and_terms_async", side_effect=passthrough):
+         mock.patch.object(gt, "_call_chunk_api_once", side_effect=fake):
         return asyncio.run(gt._extract_glossary_async(**args))
 
 
@@ -87,11 +83,8 @@ def test_cancel_stops_new_calls():
         return True, {"勇者": ("용사", "이름")}, False
 
     async def run():
-        async def passthrough(terms_to_check, **_):
-            return dict(terms_to_check)
         with mock.patch.object(gt, "_get_route", return_value=_route()), \
-             mock.patch.object(gt, "_call_chunk_api_once", side_effect=fake), \
-             mock.patch.object(gt, "_filter_system_and_terms_async", side_effect=passthrough):
+             mock.patch.object(gt, "_call_chunk_api_once", side_effect=fake):
             return await gt._extract_glossary_async(
                 TEXT, 100, CHUNK, RPM=100000, concurrency=2, check=lambda: state["cancel"])
     asyncio.run(run())
@@ -122,3 +115,18 @@ def test_dialog_estimate_and_defaults():
     assert big.get_values()[0] == 3
     big.chunk_combo.setCurrentIndex(0)                       # 3000자
     assert "334청크" in big.estimate_label.text()
+
+
+def test_only_proper_nouns_kept():
+    """용어집에는 이름·고유명사만 넣는다. 호칭·제도·일반 단어와 고유명사로 잘못 분류된 단독 호칭은 버린다."""
+    async def fake(chunk_text, chunk_idx, **kw):
+        return True, {
+            "勇者": ("용사", "이름"),
+            "カープァ王国": ("카르파 왕국", "고유명사"),
+            "女王": ("여왕", "명칭"),
+            "伯爵": ("백작", "제도"),
+            "王": ("왕", "고유명사"),
+            "宝石": ("보석", "일반"),
+        }, False
+    result = _run(fake, max_chunks=1)
+    assert result == {"勇者": "용사", "カープァ王国": "카르파 왕국"}

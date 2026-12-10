@@ -7,7 +7,7 @@ from typing import Optional
 from ai import AiRoute, AiTarget
 from trans.prompt_sanitizer import get_safety_settings
 from glossary.glossary import extract_glossary_sample as _extract_glossary_sample
-from trans.prom import SYSTEM_PROMPT_EXTRACTION, FILTER_SYSTEM_PROMPT
+from trans.prom import SYSTEM_PROMPT_EXTRACTION
 
 get_japanese_ratio = None  # 참조용
 
@@ -25,6 +25,11 @@ _COMMON_GLOSSARY_STOPWORDS = {
     "道", "空", "海", "山", "森", "さん", "ちゃん", "くん", "さま", "様",
     "殿", "たち", "達", "こと", "もの", "ため", "よう", "わけ", "はず",
     "とき", "ところ",
+    # 호칭·작위·관직·직업: 고유명사가 아니므로 AI가 고유명사로 분류해도 넣지 않는다.
+    "王", "女王", "国王", "王様", "女王様", "王子", "王女", "姫", "姫様", "皇帝", "皇女", "皇子",
+    "陛下", "殿下", "閣下", "王妃", "王配", "公爵", "侯爵", "伯爵", "子爵", "男爵", "辺境伯",
+    "貴族", "騎士", "大臣", "宰相", "将軍", "領主", "侍女", "メイド", "執事",
+    "先生", "兵士", "冒険者",
 }
 
 _RE_COUNTER_ONLY = re.compile(r"^\d+[人つ個回階分秒時間年月日本枚匹頭冊本円歳番目度]+$")
@@ -429,107 +434,6 @@ async def _call_chunk_api_once(
             return False, None, False
 
 
-def _parse_filter_keywords(raw_text):
-    keywords = set()
-    for part in raw_text.replace("\n", ",").split(","):
-        item = part.strip()
-        if not item:
-            continue
-        item = re.sub(r"^\d+\.\s*", "", item)
-        item = item.lstrip("-•* ").strip().strip("\"'`")
-        if ":" in item:
-            item = item.split(":", 1)[0].strip()
-        if item:
-            keywords.add(item)
-    return keywords
-
-
-async def _filter_system_and_terms_async(
-    terms_to_check,
-    rate_limiter: AsyncRateLimiter,
-    log_callback=None,
-    model=None,
-    ai_target=None,
-    session_id=None,
-    check=None,
-):
-    if not terms_to_check or (check and check()):
-        return {}
-
-    if log_callback:
-        log_callback(f"[2차 검증] {len(terms_to_check)}개 항목 중 당연한 일반 어휘 필터링 시작...")
-
-    items = list(terms_to_check.items())
-    batch_size = 80
-    remove_keywords = set()
-    stop_filter = False
-
-    for start in range(0, len(items), batch_size):
-        if check and check():
-            break
-        batch = items[start:start + batch_size]
-        terms_list_str = "\n".join([f"{k}: {v}" for k, v in batch])
-
-        await rate_limiter.wait()
-        if check and check():
-            break
-        route, target, model_name = _get_route(model, ai_target)
-
-        while True:
-            api_key = _target_api_key(target)
-            setting = {
-                "ai_target": target,
-                "model_name": model_name,
-                "system_instruction": FILTER_SYSTEM_PROMPT,
-                "temperature": 0.0,
-                "top_p": 0.8,
-                "safety_settings": get_safety_settings(),
-                "session_id": session_id,
-                "api_key": api_key,
-            }
-
-            try:
-                response = await route.send_text(
-                    message=f"다음 목록 중 제외할 너무 당연한 일반 단어를 골라내십시오.\n\n{terms_list_str}",
-                    setting=setting
-                )
-
-                if _is_blocked_by_safety(response=response):
-                    if log_callback:
-                        log_callback("[2차 검증] 검열 차단됨 (해당 항목 원본 유지)")
-                    break
-
-                if not response or not response.text:
-                    break
-
-                raw_text = response.text.strip()
-                if raw_text:
-                    remove_keywords.update(_parse_filter_keywords(raw_text))
-                break
-
-            except Exception as e:
-                try:
-                    if await _rotate_on_key_error(e, target, api_key, route, session_id, log_callback, "[2차 검증]"):
-                        continue
-                except _NoUsableKey:
-                    stop_filter = True  # 더 호출할 수 없다. 남은 항목은 원본 유지
-                    break
-                if log_callback:
-                    log_callback(f"[2차 검증 오류] {e} (해당 항목 원본 유지)")
-                break
-
-        if stop_filter:
-            break
-
-    filtered = {k: v for k, v in terms_to_check.items() if k not in remove_keywords}
-    removed_count = len(terms_to_check) - len(filtered)
-
-    if log_callback:
-        log_callback(f"[2차 검증 완료] 불필요한 제도/명칭 단어 {removed_count}개 제외 완료")
-
-    return filtered
-
-
 def _select_best_category(categories):
     counts = Counter(categories)
     return max(
@@ -610,7 +514,7 @@ async def _extract_glossary_body(
             "chunks": [
                 {"idx": i, "source": c, "status": "대기중", "result": ""}
                 for i, c in enumerate(chunks, 1)
-            ] + [{"idx": total_chunks + 1, "label": "최종 검증", "source": "", "status": "대기중", "result": ""}],
+            ],
         })
     if log_callback:
         log_callback(f"용어집 분석 시작: 총 {total_chunks}개 청크 (타깃: {target}, 모델: {resolved_model}, RPM: {RPM})")
@@ -697,8 +601,8 @@ async def _extract_glossary_body(
     if pending_queue and log_callback:
         log_callback(f"[경고] 최종적으로 {len(pending_queue)}개 청크가 처리되지 못했습니다.")
 
-    safe_glossary = {}
-    check_glossary = {}
+    # 용어집에는 고유명사(이름·고유명사)만 넣는다. 호칭·관직·제도(명칭·제도)와 일반 단어는 버린다.
+    final_glossary = {}
     ignored_general = 0
     ignored_invalid = 0
 
@@ -720,44 +624,16 @@ async def _extract_glossary_body(
             ignored_invalid += 1
             continue
 
-        if best_category == "일반":
+        if best_category in ("이름", "고유명사"):
+            final_glossary[source] = best_target
+        else:
             ignored_general += 1
-            continue
-        elif best_category in ("이름", "고유명사"):
-            safe_glossary[source] = best_target
-        elif best_category in ("제도", "명칭"):
-            check_glossary[source] = best_target
 
     if log_callback:
         log_callback(
-            f"1차 분류 집계: 확정 보존 {len(safe_glossary)}개, "
-            f"검증 대상 {len(check_glossary)}개, "
-            f"자동 탈락 {ignored_general + ignored_invalid}개"
+            f"최종 용어집 확정: 총 {len(final_glossary)}개 "
+            f"(제외: 일반·호칭·제도 {ignored_general}개, 형식 오류 {ignored_invalid}개)"
         )
-
-    if chunk_callback:
-        chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": total_chunks + 1, "status": "진행중"})
-
-    if no_key:
-        filtered_terms = dict(check_glossary)  # 키가 없어 2차 검증 불가: 모인 결과를 그대로 돌려준다
-    else:
-        filtered_terms = await _filter_system_and_terms_async(
-            terms_to_check=check_glossary,
-            rate_limiter=rate_limiter,
-            log_callback=log_callback,
-            model=resolved_model,
-            ai_target=target,
-            session_id=session_id,
-            check=check,
-        )
-
-    if chunk_callback:
-        chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": total_chunks + 1, "status": "완료", "result": ""})
-
-    final_glossary = {**safe_glossary, **filtered_terms}
-
-    if log_callback:
-        log_callback(f"최종 용어집 확정: 총 {len(final_glossary)}개 (확정 {len(safe_glossary)}개 + 검증 통과 {len(filtered_terms)}개)")
 
     return final_glossary
 

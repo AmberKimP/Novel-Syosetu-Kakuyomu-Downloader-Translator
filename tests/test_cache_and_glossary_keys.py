@@ -74,21 +74,15 @@ def key_state(monkeypatch):
 def _run(route, target=GEMINI, **kw):
     logs = []
 
-    async def passthrough(terms_to_check, **_):
-        return dict(terms_to_check)
-
     args = dict(all_text=TEXT, paserent=100, chunk=CHUNK, RPM=100000, max_retries=0,
                 log_callback=logs.append, ai_target=target, model="m")
     args.update(kw)
     orig_get_route = gt._get_route
     gt._get_route = lambda model=None, ai_target=None: (route, int(target), "m")
-    orig_filter = gt._filter_system_and_terms_async
-    gt._filter_system_and_terms_async = passthrough
     try:
         result = asyncio.run(gt._extract_glossary_async(**args))
     finally:
         gt._get_route = orig_get_route
-        gt._filter_system_and_terms_async = orig_filter
     return result, logs
 
 
@@ -162,27 +156,3 @@ def test_ollama_does_not_rotate(monkeypatch):
     assert blocked == []
     assert config.get_active_key(GEMINI) == "kA"
     assert not any("유효한 API 키 없음" in l for l in logs)
-
-
-def test_filter_step_rotates_key():
-    route = FakeRoute(dead={"kA"})
-    out = {}
-
-    async def go():
-        gt_get = gt._get_route
-        gt._get_route = lambda model=None, ai_target=None: (route, GEMINI, "m")
-        try:
-            async def fake_send(message, setting):
-                key = setting["api_key"]
-                if key == "kA":
-                    raise AuthErr("bad")
-                return types.SimpleNamespace(text="一般語", raw_response=None)
-            route.send_text = fake_send
-            out["r"] = await gt._filter_system_and_terms_async(
-                {"一般語": "일반어", "固有": "고유"}, gt.AsyncRateLimiter(100000), model="m", ai_target=GEMINI)
-        finally:
-            gt._get_route = gt_get
-
-    asyncio.run(go())
-    assert out["r"] == {"固有": "고유"}
-    assert config.get_active_key(GEMINI) == "kB"
