@@ -1,0 +1,175 @@
+"""[18] 배치 번역: 작품 진행 기록(DATA/progress.json)을 보여 주고, 고른 작품의 다운로드 파일을 번역창(10)에 넣는다.
+
+- 각 작품 옆에 몇 화까지 받았는지(다운로드), 몇 화까지 번역했는지(번역)를 보여 준다.
+- '추가 번역 가능한 것만': 받은 화가 번역한 화보다 많은 작품만.
+- '체크 항목 번역' / '전체 번역'(보이는 작품 중 추가 번역 가능한 것): 번역창에 파일을 넣는다.
+  번역 시작은 번역창에서 모델·설정을 확인하고 누른다(유료 API 비용이 나가므로).
+"""
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QAbstractItemView, QCheckBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox,
+    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+)
+
+from system import progress
+
+COL_CHECK, COL_TITLE, COL_DOWN, COL_TRANS, COL_STATE = range(5)
+
+
+class BatchTranslateDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("배치 번역")
+        self.resize(820, 560)
+        self.main_window = parent
+        self._rows = []
+
+        layout = QVBoxLayout(self)
+
+        top = QHBoxLayout()
+        self.pending_only = QCheckBox("추가 번역 가능한 것만")
+        self.pending_only.toggled.connect(self._apply_filter)
+        self.refresh_btn = QPushButton("새로고침")
+        self.refresh_btn.clicked.connect(self.reload)
+        self.summary_lbl = QLabel("")
+        top.addWidget(self.pending_only)
+        top.addStretch()
+        top.addWidget(self.summary_lbl)
+        top.addWidget(self.refresh_btn)
+        layout.addLayout(top)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["", "제목", "다운로드", "번역", "상태"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(COL_TITLE, QHeaderView.ResizeMode.Stretch)
+        for col in (COL_CHECK, COL_DOWN, COL_TRANS, COL_STATE):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self.table, 1)
+
+        bottom = QHBoxLayout()
+        self.check_all_btn = QPushButton("보이는 항목 모두 체크")
+        self.check_all_btn.clicked.connect(lambda: self._set_visible_checks(True))
+        self.uncheck_btn = QPushButton("체크 해제")
+        self.uncheck_btn.clicked.connect(lambda: self._set_visible_checks(False))
+        self.trans_checked_btn = QPushButton("체크 항목 번역")
+        self.trans_checked_btn.clicked.connect(self.translate_checked)
+        self.trans_all_btn = QPushButton("전체 번역")
+        self.trans_all_btn.clicked.connect(self.translate_all)
+        bottom.addWidget(self.check_all_btn)
+        bottom.addWidget(self.uncheck_btn)
+        bottom.addStretch()
+        bottom.addWidget(self.trans_checked_btn)
+        bottom.addWidget(self.trans_all_btn)
+        layout.addLayout(bottom)
+
+        self.reload()
+
+    # ---------- 목록 ----------
+    def reload(self):
+        try:
+            works = progress.sync_all()
+        except Exception:
+            works = progress.load_works()
+        self._rows = progress.rows(works)
+        self.table.setRowCount(len(self._rows))
+        for i, r in enumerate(self._rows):
+            check = QTableWidgetItem()
+            check.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            check.setCheckState(Qt.CheckState.Unchecked)
+            self.table.setItem(i, COL_CHECK, check)
+            self.table.setItem(i, COL_TITLE, QTableWidgetItem(r["title"]))
+            self.table.setItem(i, COL_DOWN, self._num_item(f'{r["downloaded"]}화' if r["downloaded"] else "-"))
+            trans = f'{r["translated"]}화' if r["translated"] else "-"
+            if r["translated_count"] > r["translated"]:
+                trans += f' (총 {r["translated_count"]}개)'  # 뒤쪽에도 번역된 화가 있지만 사이에 빠진 화가 있다
+            self.table.setItem(i, COL_TRANS, self._num_item(trans))
+            if r["pending"]:
+                state = f'추가 번역 가능 (+{r["downloaded"] - r["translated"]}화)'
+            elif r["downloaded"]:
+                state = "번역 완료"
+            else:
+                state = "받은 화 없음"
+            self.table.setItem(i, COL_STATE, QTableWidgetItem(state))
+        self._apply_filter()
+
+    @staticmethod
+    def _num_item(text):
+        item = QTableWidgetItem(text)
+        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        return item
+
+    def _apply_filter(self):
+        only = self.pending_only.isChecked()
+        shown = 0
+        for i, r in enumerate(self._rows):
+            hide = only and not r["pending"]
+            self.table.setRowHidden(i, hide)
+            shown += 0 if hide else 1
+        pending = sum(1 for r in self._rows if r["pending"])
+        self.summary_lbl.setText(f"작품 {len(self._rows)}개 · 추가 번역 가능 {pending}개 · 표시 {shown}개")
+
+    def _set_visible_checks(self, on):
+        state = Qt.CheckState.Checked if on else Qt.CheckState.Unchecked
+        for i in range(len(self._rows)):
+            if not self.table.isRowHidden(i):
+                self.table.item(i, COL_CHECK).setCheckState(state)
+
+    def checked_rows(self):
+        return [r for i, r in enumerate(self._rows)  # 필터로 숨은 행은 넣지 않는다
+                if not self.table.isRowHidden(i)
+                and self.table.item(i, COL_CHECK).checkState() == Qt.CheckState.Checked]
+
+    def visible_pending_rows(self):
+        return [r for i, r in enumerate(self._rows) if r["pending"] and not self.table.isRowHidden(i)]
+
+    # ---------- 번역 ----------
+    def translate_checked(self):
+        rows = self.checked_rows()
+        if not rows:
+            QMessageBox.information(self, "알림", "체크한 작품이 없습니다.")
+            return
+        self._send(rows)
+
+    def translate_all(self):
+        rows = self.visible_pending_rows()
+        if not rows:
+            QMessageBox.information(self, "알림", "추가로 번역할 작품이 없습니다.")
+            return
+        self._send(rows)
+
+    def files_for(self, row):
+        """이 작품에서 번역창에 넣을 다운로드 파일들."""
+        from UI.home.row_widget import find_downloaded_txts
+        paths = find_downloaded_txts(row["title"], row.get("original_title", ""))
+        return progress.pick_files(paths, row["translated"], row["downloaded"])
+
+    def _send(self, rows):
+        paths, missing, done = [], [], []
+        for r in rows:
+            if not r["pending"]:
+                done.append(r["title"])  # 받은 화까지 이미 번역됨
+                continue
+            files = self.files_for(r)
+            if not files:
+                missing.append(r["title"])
+                continue
+            for p in files:
+                try:  # 이 파일도 작품 ID의 용어집·화 캐시를 쓰게 한다
+                    from glossary.glossary_key import record_download
+                    record_download(p, r["src"], r["title"])
+                except Exception:
+                    pass
+                if p not in paths:
+                    paths.append(p)
+        if missing:
+            names = "\n".join(f"- {t}" for t in missing[:15]) + ("\n…" if len(missing) > 15 else "")
+            QMessageBox.information(self, "알림", f"다운로드 파일을 찾지 못한 작품 {len(missing)}개는 건너뜁니다:\n{names}")
+        if done and not paths:
+            QMessageBox.information(self, "알림", f"체크한 작품 {len(done)}개는 받은 화까지 이미 번역되어 있습니다.")
+        if not paths:
+            return
+        from UI import trans_view
+        trans_view.open_translate_dialog(self.main_window, paths)

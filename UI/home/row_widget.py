@@ -18,10 +18,16 @@ from UI import ui_codes
 
 def find_downloaded_txt(title_text, raw_title, site_url=None, outfolder=None):
     """다운로드로 생성된 병합 txt 중 해당 작품의 가장 최근 파일 경로를 반환 (없으면 None)."""
+    paths = find_downloaded_txts(title_text, raw_title, outfolder)
+    return max(paths, key=os.path.getmtime) if paths else None
+
+
+def find_downloaded_txts(title_text, raw_title, outfolder=None):
+    """다운로드로 생성된 병합 txt 중 해당 작품의 파일 경로 전부 ('제목 _ 범위.txt')."""
     from site_web.down.utils import clean_raw_title
     outfolder = outfolder or state.get("minedown_setting_src", "./out/")
     if not os.path.isdir(outfolder):
-        return None
+        return []
 
     def sanitize(s):
         return re.sub(r'[\\/:*?"<>|]', '_', s).strip()
@@ -36,16 +42,14 @@ def find_downloaded_txt(title_text, raw_title, site_url=None, outfolder=None):
             except Exception:
                 pass
 
-    best, best_mtime = None, -1.0
+    found = []
     for name in os.listdir(outfolder):
         full = os.path.join(outfolder, name)
         if not name.lower().endswith(".txt") or not os.path.isfile(full):
             continue
         if any(name.startswith(p) for p in prefixes):
-            mtime = os.path.getmtime(full)
-            if mtime > best_mtime:
-                best, best_mtime = full, mtime
-    return best
+            found.append(full)
+    return found
 
 
 class AddressRowWidget(QWidget):

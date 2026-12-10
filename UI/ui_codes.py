@@ -56,6 +56,7 @@ WINDOW_CODES = {
     "PresetLoadDialog": ("15", "프리셋 불러오기"),
     "JapaneseCheckDialog": ("16", "일본어 검사"),
     "JapaneseGlossaryDialog": ("17", "단어집 및 일괄 치환"),
+    "BatchTranslateDialog": ("18", "배치 번역"),
     # 2x 용어집
     "DictionaryDialog": ("20", "용어집 설정"),
     "GlossaryAiDialog": ("21", "AI 용어집 추가"),

@@ -27,6 +27,7 @@ Ctrl+D 로 디버그 모드를 켜면:
 | 15 | 프리셋 불러오기 | PresetLoadDialog | trans/preset.py |
 | 16 | 일본어 검사 | JapaneseCheckDialog | trans/trans_check_jp/check_dialog.py |
 | 17 | 단어집 및 일괄 치환 | JapaneseGlossaryDialog | trans/trans_check_jp/glossary_dialog.py |
+| 18 | 배치 번역 | BatchTranslateDialog | UI/trans_view/batch_dialog.py |
 | 20 | 용어집 설정 | DictionaryDialog | glossary/trans_glossary.py |
 | 21 | AI 용어집 추가 | GlossaryAiDialog | glossary/trans_glossary.py |
 | 22 | 용어집 관리 | GlossaryManagerDialog | glossary/glossary_manager.py |

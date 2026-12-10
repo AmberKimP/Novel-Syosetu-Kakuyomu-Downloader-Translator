@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt, Signal
 import find.site_list as sl
 import find.findsyou as findsyou
 from .custom_widgets import MarqueeLabel
+from UI import ui_codes
 
 class HomeHeaderBar(QWidget):
     reco_clicked = Signal()
@@ -16,6 +17,7 @@ class HomeHeaderBar(QWidget):
     trans_clicked = Signal()
     qr_clicked = Signal()
     setting_clicked = Signal()
+    batch_clicked = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -62,6 +64,12 @@ class HomeHeaderBar(QWidget):
         self.qr_btn.setObjectName("secondaryBtn")
         self.qr_btn.clicked.connect(self.qr_clicked.emit)
         layout.addWidget(self.qr_btn)
+
+        self.batch_btn = QPushButton("배치 번역")
+        self.batch_btn.setObjectName("secondaryBtn")
+        self.batch_btn.setProperty(ui_codes.LAST, True)  # 뒤에 추가한 버튼: 기존 UI 코드 번호를 밀지 않는다
+        self.batch_btn.clicked.connect(self.batch_clicked.emit)
+        layout.addWidget(self.batch_btn)
 
         layout.addWidget(make_spacer())
 

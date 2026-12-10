@@ -1,10 +1,8 @@
-import os
 import re
 from collections import deque
 from datetime import datetime
 from PySide6.QtWidgets import QMessageBox
-import down.down as down
-from system.data import open_folder, save_data, load_data
+from system.data import save_data, load_data
 import main.thread_pyqt as thread_pyqt
 from .custom_widgets import ThreadProgressBridge
 
@@ -16,8 +14,6 @@ class DownloadManager:
         self.current_task = None
         self.current_thread = None
         self.progress_bridge = None
-        # 성공한 다운로드의 저장 폴더. 대기열이 모두 끝난 뒤 한 번만 연다(중복 제거, 순서 유지).
-        self._folders_to_open = []
 
     def add_task(self, task):
         row_widget = task.get("row_widget")
@@ -32,7 +28,6 @@ class DownloadManager:
         if not self.queue:
             self.current_task = None
             self.bottom_bar.hide()
-            self._open_finished_folders()
             return
 
         self.current_task = self.queue.popleft()
@@ -80,8 +75,6 @@ class DownloadManager:
 
         try:
             if success:
-                self._remember_folder(down.downin.base_data.OUTFOLDER)
-
                 nums = [int(v) for v in [start, end] if str(v).isdigit()]
                 now_time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -95,24 +88,20 @@ class DownloadManager:
 
                 if row_widget:
                     row_widget.update_download_info(end, now_time_str)
+
+                if nums:
+                    # 작품 고유 ID로 몇 화까지 받았는지 남긴다 (배치 번역 창이 읽는다)
+                    try:
+                        from system import progress
+                        progress.record_download(task.get("site_url", ""), title_text, max(nums), now_time_str)
+                    except Exception:
+                        pass
             else:
                 QMessageBox.critical(self.window, "오류", f"[{title_text}] 다운로드 실패:\n{err_msg}")
         finally:
-            # 기록 저장이 실패해도 대기열이 멈추지 않고, 마지막에 폴더도 열리게 한다.
+            # 기록 저장이 실패해도 대기열이 멈추지 않게 한다.
             self.current_task = None
             self.process_next()
-
-    def _remember_folder(self, folder):
-        if not (folder.endswith("\\") or folder.endswith("/")):
-            folder += "/"
-        key = os.path.normcase(os.path.abspath(folder))
-        if all(os.path.normcase(os.path.abspath(f)) != key for f in self._folders_to_open):
-            self._folders_to_open.append(folder)
-
-    def _open_finished_folders(self):
-        folders, self._folders_to_open = self._folders_to_open, []
-        for folder in folders:
-            open_folder(folder)
 
     def remove_tasks_by_widget(self, row_widget):
         self.queue = deque([t for t in self.queue if t.get("row_widget") != row_widget])

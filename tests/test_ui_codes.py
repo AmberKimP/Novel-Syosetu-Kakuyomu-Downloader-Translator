@@ -427,6 +427,8 @@ def test_pin_main_window(app):
     try:
         assert w.windowTitle().startswith("[01] MINE DOWNLOADER")
         assert _describe(w) == PIN_MAIN
+        # 나중에 넣은 '배치 번역'은 LAST: 기존 번호(작품 행 포함)를 밀지 않고 맨 뒤에 온다
+        assert ui_codes.button_code(w.header_bar.batch_btn) == f"01-{len(ui_codes.buttons_of(w)):02d}"
     finally:
         w.click_watcher.stop()
         w.hide(); w.deleteLater()

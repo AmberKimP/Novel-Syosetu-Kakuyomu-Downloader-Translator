@@ -57,6 +57,7 @@ class MainWindow(QMainWindow):
         self.header_bar.epub_clicked.connect(lambda: convert_txt_to_epub_flow(self, self.header_bar.epub_btn))
         self.header_bar.trans_clicked.connect(lambda: trans_view.open_translate_dialog(self))
         self.header_bar.qr_clicked.connect(lambda: qr_view.QRViewDialog(self).show())
+        self.header_bar.batch_clicked.connect(self.open_batch_dialog)
         self.header_bar.setting_clicked.connect(lambda: handle_settings_dialog(self))
         self.main_layout.addWidget(self.header_bar)
 
@@ -120,6 +121,20 @@ class MainWindow(QMainWindow):
         init_system_config()
         self.load_widgets_from_json()
         check_app_version(self)
+
+    def open_batch_dialog(self):
+        from UI.trans_view.batch_dialog import BatchTranslateDialog
+        dlg = getattr(self, '_batch_dialog', None)
+        try:
+            if dlg is not None and dlg.isVisible():
+                dlg.reload()
+                dlg.raise_()
+                dlg.activateWindow()
+                return
+        except RuntimeError:  # 이미 삭제된 창
+            pass
+        self._batch_dialog = BatchTranslateDialog(self)
+        self._batch_dialog.show()
 
     def add_download_task(self, task):
         self.download_manager.add_task(task)

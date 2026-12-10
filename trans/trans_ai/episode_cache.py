@@ -420,6 +420,11 @@ def emit_volumes(ai_dir, log_callback=None):
         return None
     cache = cache_from_plan(plan)
     harvest_ai_dir(ai_dir, plan, cache)
+    try:  # 작품 고유 ID로 몇 화까지 번역됐는지 남긴다 (배치 번역 창이 읽는다)
+        from system import progress
+        progress.record_translation_from_cache(cache.dir)
+    except Exception:
+        pass
 
     numbers = {}
     for meta in plan['chunks'].values():
