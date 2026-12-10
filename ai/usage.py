@@ -139,6 +139,7 @@ def normalize_usage(model: str, usage: Any) -> Dict[str, int]:
             "cache_creation_input_tokens": 0,
             "cache_read_input_tokens": cached,
             "output_tokens": _u(usage, "candidates_token_count") + _u(usage, "thoughts_token_count"),
+            "thoughts_tokens": _u(usage, "thoughts_token_count"),  # 출력 중 추론 몫(로그용)
             "prompt_total": prompt,
         }
     return {
@@ -215,6 +216,7 @@ class CostRun:
         self.requests = 0
         self.input_tokens = 0
         self.output_tokens = 0
+        self.thoughts_tokens = 0  # 출력 중 추론 몫(Gemini가 알려 줄 때만)
         self._budget_notified = False
         self.capped_targets = {int(t) for t in (capped_targets if capped_targets is not None else (AiTarget.CLAUDE,))}
         self.halted: Dict[int, str] = {}  # AI -> 중지 사유 (크레딧 소진처럼 더 요청해도 소용없는 오류)
@@ -232,6 +234,7 @@ class CostRun:
             self.input_tokens += (_u(usage, "input_tokens") + _u(usage, "cache_creation_input_tokens")
                                   + _u(usage, "cache_read_input_tokens"))
             self.output_tokens += _u(usage, "output_tokens")
+            self.thoughts_tokens += _u(usage, "thoughts_tokens")
 
     @property
     def batch(self) -> bool:
@@ -308,7 +311,9 @@ class CostRun:
     def summary(self) -> str:
         parts = " · ".join(f"{target_label(t)} ${c:.2f}" for t, c in sorted(self.cost_by_target.items()))
         text = (f"AI 사용량: 요청 {self.requests}건 · 입력 {self.input_tokens:,} · "
-                f"출력 {self.output_tokens:,} 토큰 · 약 ${self.cost:.2f}")
+                f"출력 {self.output_tokens:,}"
+                + (f"(추론 {self.thoughts_tokens:,})" if self.thoughts_tokens else "")
+                + f" 토큰 · 약 ${self.cost:.2f}")
         if len(self.cost_by_target) > 1:
             text += f" ({parts})"
         if self.batch_targets:
@@ -353,11 +358,12 @@ def record(model: str, usage: Any, batch: bool = False, target: Optional[int] = 
     with _total_lock:
         _process_total += cost
         total = _process_total
+    think = f" (추론 {tokens['thoughts_tokens']})" if tokens.get("thoughts_tokens") else ""
     _log.info(
-        "%s 요청 model=%s%s in=%d cache_w=%d cache_r=%d out=%d 비용≈$%.4f 실행누적≈%s 프로세스누적≈$%.2f",
+        "%s 요청 model=%s%s in=%d cache_w=%d cache_r=%d out=%d%s 비용≈$%.4f 실행누적≈%s 프로세스누적≈$%.2f",
         target_label(target), model, " [batch]" if batch else "",
         tokens["input_tokens"], tokens["cache_creation_input_tokens"],
-        tokens["cache_read_input_tokens"], tokens["output_tokens"],
+        tokens["cache_read_input_tokens"], tokens["output_tokens"], think,
         cost, f"${run.cost:.2f}" if run is not None else "-", total,
     )
     return cost

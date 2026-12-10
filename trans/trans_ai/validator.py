@@ -2,7 +2,8 @@ from trans.prompt_sanitizer import make_statrt_stain
 from trans.trans_ai_utils import (
     get_japanese_ratio,
     get_korean_ratio,
-    get_linebreak_preservation_ratio
+    get_linebreak_preservation_ratio,
+    JP_PATTERN
 )
 from . import config
 
@@ -20,6 +21,13 @@ def get_ratio_thresholds(text_len):
         return 80.0, 1.1, 90.0
 
 
+# 거의 다 번역된 응답(한글 95% 이상, 일본어 3% 미만)은 일본어 기준을 살짝 넘어도 받는다.
+# 다시 요청하면 출력 토큰 전체가 다시 청구되는데, 남은 일본어는 대개 고유명사·짧은 구절이라 일본어 검사로 고칠 수 있다.
+LENIENT_MIN_KO = 95.0
+LENIENT_MAX_JP = 3.0
+LENIENT_MAX_JP_CHARS = 80   # 긴 청크에서 문단째 빠진 번역까지 받지 않도록 남은 일본어 글자 수도 제한한다
+
+
 def validate_translation_ratios(masked_chunk, check_text, raw):
     jp_ratio = get_japanese_ratio(check_text)
     ko_ratio = get_korean_ratio(check_text)
@@ -28,10 +36,15 @@ def validate_translation_ratios(masked_chunk, check_text, raw):
 
     if raw:
         line_ratio = get_linebreak_preservation_ratio(masked_chunk, check_text)
-        success = jp_ratio < max_jp_ratio and ko_ratio >= min_ko_ratio and line_ratio >= min_line_ratio
+        line_ok = line_ratio >= min_line_ratio
     else:
         line_ratio = 100.0
-        success = jp_ratio < max_jp_ratio and ko_ratio >= min_ko_ratio
+        line_ok = True
+
+    strict = jp_ratio < max_jp_ratio and ko_ratio >= min_ko_ratio
+    lenient = (jp_ratio < max(max_jp_ratio, LENIENT_MAX_JP) and ko_ratio >= max(min_ko_ratio, LENIENT_MIN_KO)
+               and len(JP_PATTERN.findall(check_text or '')) <= LENIENT_MAX_JP_CHARS)
+    success = line_ok and (strict or lenient)
 
     return success, jp_ratio, ko_ratio, min_ko_ratio, max_jp_ratio, line_ratio
 

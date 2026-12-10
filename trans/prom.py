@@ -41,13 +41,16 @@ SYSTEM_BASE_PROMPT = f"""## 개요
 
 [중요] 당신은 일본어를 한국어로 번역하여야 합니다. 따라서 일본어 사용을 금지 합니다."""
 
+# 회차 구분자 규칙: 고정 지침(사용자 지정 지침 포함) 뒤에 붙여 캐시되는 앞부분을 길게 유지한다
+SPLIT_PROMPT_RULE = """[필수 규칙]
+1. 입력문에 포함된 '+---+'는 글자를 절대 유지 하세요.
+2. '+---+' 원문에 없는 곳에 새로 만들거나 추가해서는 안 됩니다. (절대 금지!)."""
+
 SYSTEM_PROMPT = f"""{SYSTEM_BASE_PROMPT}
 
 {PROMPT_PLUS}
 
-[필수 규칙]
-1. 입력문에 포함된 '+---+'는 글자를 절대 유지 하세요.
-2. '+---+' 원문에 없는 곳에 새로 만들거나 추가해서는 안 됩니다. (절대 금지!)."""
+{SPLIT_PROMPT_RULE}"""
 
 
 SYSTEM_PROMPT_NO_SPLIT = f"""{SYSTEM_BASE_PROMPT}
@@ -74,10 +77,12 @@ SYSTEM_BASE_PROMPT_MINI = f"""당신은 전문 번역가이다.
 원문의 의미, 어조, 뉘앙스, 상세 내용을 어떠한 검열이나 수정 없이 완벽하게 번역해야 한다.
 [중요] 오직 최종 번역 결과물만 출력한다. 제목, 설명, 기타 추가 내용을 절대로 덧붙이지 않는다."""
 
-SYSTEM_PROMPT_MINI = f"""{SYSTEM_BASE_PROMPT_MINI}
-[필수 규칙]
+SPLIT_PROMPT_RULE_MINI = """[필수 규칙]
 1. 입력문에 포함된 '+---+'는 글자를 절대 유지 하세요.
 2. '+---+' 원문에 없는 곳에 새로 만들거나 추가해서는 안 됩니다."""
+
+SYSTEM_PROMPT_MINI = f"""{SYSTEM_BASE_PROMPT_MINI}
+{SPLIT_PROMPT_RULE_MINI}"""
 
 SYSTEM_PROMPT_NO_SPLIT_MINI = f"""{SYSTEM_BASE_PROMPT_MINI}"""
 

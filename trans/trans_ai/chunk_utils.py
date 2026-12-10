@@ -164,6 +164,38 @@ def repair_chunk_boundaries(chunks, raw=False):
     return chunks
 
 
+def peel_edge_delimiters(chunk):
+    """청크 맨 앞·맨 뒤의 '+---+' 줄(사이의 빈 줄 포함)을 떼어 (head, core, tail)로 돌려준다.
+
+    화 단위 청크는 '+---+'로 시작하는데, 모델이 이 줄을 빠뜨려 응답 전체를 버리는 일이 많다.
+    앞뒤 구분자는 번역할 내용이 아니므로 보내지 않고, 번역 뒤 그대로 다시 붙인다.
+    구분자가 없는 쪽은 아무것도 떼지 않는다(빈 줄만 있으면 그대로 둔다).
+    """
+    lines = chunk.splitlines(keepends=True)
+    i = 0
+    while i < len(lines) and lines[i].strip() in ('', '+---+'):
+        i += 1
+    if not any(l.strip() == '+---+' for l in lines[:i]):
+        i = 0
+    j = len(lines)
+    while j > i and lines[j - 1].strip() in ('', '+---+'):
+        j -= 1
+    if not any(l.strip() == '+---+' for l in lines[j:]):
+        j = len(lines)
+    return ''.join(lines[:i]), ''.join(lines[i:j]), ''.join(lines[j:])
+
+
+def delimiter_split_index(lines):
+    """가운데에 가장 가까운 '+---+' 줄 번호(1 이상). 없으면 None.
+
+    그 줄 앞에서 나누면 뒷조각은 '+---+'로 시작하므로, 다음 단계에서 떼어져 구분자 없이 번역된다."""
+    marks = [i for i, l in enumerate(lines) if i > 0 and l.strip() == '+---+']
+    if not marks:
+        return None
+    half = len(lines) / 2
+    return min(marks, key=lambda i: abs(i - half))
+
+
 def adjust_split_mid(lines, mid, raw):
     n = len(lines)
     if n < 2:

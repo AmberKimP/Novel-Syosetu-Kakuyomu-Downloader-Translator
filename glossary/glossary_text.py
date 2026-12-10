@@ -328,6 +328,16 @@ def _is_blocked_by_safety(response=None, exception=None) -> bool:
         err_msg = str(exception).lower()
         return "safety" in err_msg or "blocked" in err_msg
 
+    # 입력 자체가 막힌 경우(prompt_feedback.block_reason, 후보 없음)나 생성 중 검열로 멈춘 경우:
+    # 같은 본문을 다시 보내도 또 막히므로 재시도하지 않는다
+    reason = str(getattr(response, "reason", "") or "")
+    if reason.startswith(("입력 차단:", "Claude 출력 필터 차단", "Claude 거절")):
+        return True
+    if reason.startswith("출력 중단: "):
+        finish = reason.split(": ", 1)[1].split(" ")[0]
+        if finish in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY"):  # RECITATION은 다시 보내면 통과할 때가 많다
+            return True
+
     raw = getattr(response, "raw_response", response)
     if raw is not None:
         try:

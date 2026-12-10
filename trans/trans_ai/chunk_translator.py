@@ -7,10 +7,10 @@ import re
 from ai import AiRoute, AiTarget
 from ai import usage as ai_usage
 from trans.prom import (
-    SYSTEM_PROMPT,
+    SPLIT_PROMPT_RULE,
+    SPLIT_PROMPT_RULE_MINI,
     SYSTEM_PROMPT_NO_SPLIT,
     SYSTEM_PROMPT_RAW,
-    SYSTEM_PROMPT_MINI,
     SYSTEM_PROMPT_NO_SPLIT_MINI,
     SYSTEM_PROMPT_RAW_MINI,
     GLOSSARY_CONTEXT_MINI,
@@ -37,7 +37,7 @@ from trans.trans_ai_utils import (
 )
 from . import config
 from .config import ForceStopException
-from .chunk_utils import _is_stopped, adjust_split_mid
+from .chunk_utils import _is_stopped, adjust_split_mid, peel_edge_delimiters, delimiter_split_index
 
 # 서버 혼잡(503 등): 시도 횟수에 넣지 않고 점점 길게 기다린다. 청크를 나눠도 풀리지 않으므로 나누지 않는다.
 OVERLOAD_BASE_WAIT = 10.0      # 첫 대기(초), 이후 2배씩
@@ -68,6 +68,7 @@ def _halt(ai_target, reason):
     return run.halt(ai_target, reason) if run is not None else True
 
 
+BLOCK_SPLIT_MAX_DEPTH = 3     # 검열(빈 응답) 때문에 나누는 최대 깊이: 더 잘게(1/16) 나누면 조각마다 붙는 고정 프롬프트가 원문보다 커진다
 TIMEOUT_SPLIT_MAX_DEPTH = 2   # 응답 시간 초과로 나누는 최대 깊이: 그 뒤에도 시간 초과면 서버가 멈춘 것으로 보고 이 AI를 멈춘다
 CONN_BASE_WAIT = 2.0          # 연결 오류 대기: 2·4·8·16·32초(합계 약 1분)로 늘려 짧은 Wi-Fi 끊김 정도는 버틴다
 CONN_MAX_WAIT = 60.0
@@ -171,16 +172,29 @@ async def _wait_budget(ai_target, prefix_log, log_callback, check, check_i):
 
 
 def _build_chunk_system_prompt(current_chunk, masked_chunk, raw, expected_img_count, is_censored, dicts, log_callback, prefix_log, check_i, term_collector=None):
+    """청크 번역용 시스템 프롬프트.
+
+    순서: 고정 지침 -> 사용자 지정 지침 -> 조건부 규칙 -> 용어집(청크마다 바뀜).
+    요청마다 같은 앞부분이 길수록 Gemini 암시적 캐시가 잘 맞으므로, 바뀌는 부분은 뒤로 보낸다.
+    """
     data = state.get("minedown_setting_miniprom", "False") == "True"
     if term_collector is not None:
         dicts = term_collector.snapshot()  # 다른 청크가 추가한 새 용어까지 반영한 복사본
     if raw:
         system_prompt = SYSTEM_PROMPT_RAW_MINI if data else SYSTEM_PROMPT_RAW
     else:
-        if '+---+' in current_chunk:
-            system_prompt = SYSTEM_PROMPT_MINI if data else SYSTEM_PROMPT
-        else:
-            system_prompt = SYSTEM_PROMPT_NO_SPLIT_MINI if data else SYSTEM_PROMPT_NO_SPLIT
+        system_prompt = SYSTEM_PROMPT_NO_SPLIT_MINI if data else SYSTEM_PROMPT_NO_SPLIT
+
+    if config.CUSTOM_AI_PROMPT != '':
+        system_prompt += f"""\n\n[사용자 지정 추가 지침]
+{config.CUSTOM_AI_PROMPT}
+[end]"""
+
+    if not raw and '+---+' in current_chunk:
+        system_prompt += '\n\n' + (SPLIT_PROMPT_RULE_MINI if data else SPLIT_PROMPT_RULE)
+
+    if term_collector is not None and config.AUTO_NEW_TERMS and not is_censored:
+        system_prompt += '\n\n' + NEW_TERMS_PROMPT_RULE
 
     if expected_img_count > 0:
         system_prompt += f"\n{IMG_PROMPT_RULE}\n"
@@ -190,12 +204,6 @@ def _build_chunk_system_prompt(current_chunk, masked_chunk, raw, expected_img_co
 
     if is_censored and config.USE_ADVANCED_CENSOR:
         system_prompt += f"\n{CENSOR_PROMPT_RULE}\n"
-
-    if config.CUSTOM_AI_PROMPT != '':
-        system_prompt += f"""\n\n[사용자 지정 추가 지침]
-{config.CUSTOM_AI_PROMPT}
-[end]\n\n
-"""
 
     if dicts:
         glossary_value = build_dynamic_glossary(masked_chunk, dicts)
@@ -207,13 +215,27 @@ def _build_chunk_system_prompt(current_chunk, masked_chunk, raw, expected_img_co
             if log_callback and not (check_i and check_i()):
                 log_callback(f'{prefix_log} 용어집 사용: {glossary_log}')
 
-    if term_collector is not None and config.AUTO_NEW_TERMS and not is_censored:
-        system_prompt += '\n\n' + NEW_TERMS_PROMPT_RULE
-
     return system_prompt
 
 
-async def translate_chunk_safe_async(
+async def translate_chunk_safe_async(chunk, *args, raw=False, **kwargs):
+    """청크 하나를 번역한다. 앞뒤 '+---+' 줄은 떼고 보낸 뒤 다시 붙인다(모델이 빠뜨려 버려지는 응답을 막는다)."""
+    if raw:
+        return await _translate_chunk_core(chunk, *args, raw=raw, **kwargs)
+    head, core, tail = peel_edge_delimiters(chunk)
+    if not head and not tail:
+        return await _translate_chunk_core(chunk, *args, raw=raw, **kwargs)
+    n_lines = len(chunk.splitlines())
+    if not core.strip():
+        return chunk, n_lines, False
+    text, _, ignore = await _translate_chunk_core(core, *args, raw=raw, **kwargs)
+    if text is None or ignore:
+        return text, 0, ignore
+    # 원문 유지로 돌아온 core는 끝에 줄바꿈이 있다: 빈 줄이 늘지 않게 떼고 붙인다
+    return (head + text.rstrip('\n') + ('\n' + tail if tail else '')).strip(), n_lines, False
+
+
+async def _translate_chunk_core(
     chunk,
     model_name,
     safety_settings,
@@ -276,6 +298,11 @@ async def translate_chunk_safe_async(
     else:
         expected_delimiter_count = masked_chunk.count('+---+')
 
+    try:
+        max_split_depth = max(0, min(8, int(config.MAX_SPLIT_DEPTH)))
+    except (ValueError, TypeError):
+        max_split_depth = 4
+
     attempt = 1
     censor_attempt = 0
     max_censor_attempts = 3
@@ -286,6 +313,8 @@ async def translate_chunk_safe_async(
     rl_waits = 0
     last_exc = None        # 마지막 실패가 예외(응답 없음)였는가: 분할 한계에서 원문 대신 번역 실패로 남긴다
     split_for_length = False
+    split_for_block = False   # 검열(빈 응답)로 나누는가: 깊이를 BLOCK_SPLIT_MAX_DEPTH로 제한한다
+    delim_split_at = None     # '+---+' 개수가 틀리면 같은 크기로 다시 보내지 않고 이 줄에서 나눈다
     got_response = True    # 직전 회차에 실제 응답을 받았는가(세분화 검열 시도 횟수는 응답이 있을 때만 센다)
     cur_thinking_budget = thinking_budget
 
@@ -556,9 +585,20 @@ async def translate_chunk_safe_async(
                         current_chunk, is_censored, censor_data, attempt = reset_or_retry_censor(masked_chunk, is_censored, attempt)
                         continue
 
-                if not raw and '+---+' in masked_chunk:
+                # 기대 0개(앞뒤 구분자를 뗀 한 화)인데 응답에 생긴 경우도 잡는다: 장면 전환 줄을 구분자로 바꾸면 화가 늘어난다
+                if not raw and (expected_delimiter_count or '+---+' in res_text):
                     actual_delimiter_count = res_text.count('+---+')
                     if actual_delimiter_count != expected_delimiter_count:
+                        split_at = delimiter_split_index(lines) if depth < max_split_depth and len(lines) > 2 else None
+                        if split_at is not None:
+                            # 같은 크기로 다시 보내도 회복률이 낮다(출력 토큰만 다시 청구됨): 회차 경계에서 바로 나눈다
+                            if log_callback and not (check_i and check_i()):
+                                log_callback(
+                                    f"{prefix_log} 경고: '+---+' 개수 불일치 "
+                                    f'(기대: {expected_delimiter_count}, 결과: {actual_delimiter_count}) -> 회차 경계에서 분할'
+                                )
+                            delim_split_at = split_at
+                            break
                         if log_callback and not (check_i and check_i()):
                             log_callback(
                                 f"{prefix_log} 경고: '+---+' 개수 불일치 "
@@ -584,6 +624,10 @@ async def translate_chunk_safe_async(
 
                 if success:
                     _is_stopped(check, check_i)
+                    if jp_ratio >= max_jp_ratio and log_callback and not (check_i and check_i()):
+                        log_callback(
+                            f'{prefix_log} 알림: 일본어가 조금 남았지만 허용 (한글: {ko_ratio:.2f}%, 일어: {jp_ratio:.2f}%) '
+                            f'-> 다시 요청하지 않음. 남은 일본어는 일본어 검사로 고칠 수 있습니다')
                     if is_censored and config.USE_ADVANCED_CENSOR and censor_data:
                         res_text = assemble_final_text(res_text, censor_data, use_translated=config.CENSOR_PAPAGO)
 
@@ -619,17 +663,20 @@ async def translate_chunk_safe_async(
                 if isno_x:
                     if log_callback and not (check_i and check_i()):
                         log_callback(f'{prefix_log} 경고: API 응답이 비어있음{why} -> 검열 우회 설정으로 즉시 분할 실행')
+                    split_for_block = True
                     break
 
                 if is_censored:
                     if config.USE_ADVANCED_CENSOR:
                         if log_callback and not (check_i and check_i()):
                             log_callback(f'{prefix_log} 경고: 세분화 검열 중에도 응답 비어있음{why} -> 청크 분할')
+                        split_for_block = True
                         break
                     else:
                         if log_callback and not (check_i and check_i()):
                             log_callback(f'{prefix_log} 경고: 검열 후에도 응답 비어있음{why} -> 청크 분할')
                         attempt += 1
+                        split_for_block = True
                         break
 
                 if config.USE_ADVANCED_CENSOR:
@@ -703,10 +750,6 @@ async def translate_chunk_safe_async(
             log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 중지: 분할 작업을 실행하지 않습니다.')
         return None, 0, True
 
-    try:
-        max_split_depth = max(0, min(8, int(config.MAX_SPLIT_DEPTH)))
-    except (ValueError, TypeError):
-        max_split_depth = 4
     if last_exc is not None and (len(lines) <= 2 or depth >= max_split_depth or (depth >= 1 and not split_for_length)):
         # 응답 없이 예외로만 실패: 일본어 원문을 성공처럼 돌려주지 않는다. (원인 모를 예외는 한 번만 나눠 본다)
         if log_callback and not (check_i and check_i()):
@@ -718,11 +761,24 @@ async def translate_chunk_safe_async(
             log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 오류: [최대초과] 분할 한계 도달 -> 원문 유지')
         return chunk, len(lines), False
 
-    mid = len(lines) // 2
-    mid = adjust_split_mid(lines, mid, raw)
+    if split_for_block and depth >= BLOCK_SPLIT_MAX_DEPTH:
+        if log_callback and not (check_i and check_i()):
+            log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 오류: 나눠도 검열 차단이 계속됨 -> 더 나누지 않고 원문 유지 (차단 분할 한계 {BLOCK_SPLIT_MAX_DEPTH}단계)')
+        return chunk, len(lines), False
+
+    if delim_split_at is not None:
+        mid = delim_split_at
+    else:
+        mid = len(lines) // 2
+        mid = adjust_split_mid(lines, mid, raw)
 
     if log_callback and not (check_i and check_i()):
-        split_type = f"[강제분할: 남은단계 {br_start}]" if force_split else "[검열실패/최대초과: 분할]"
+        if force_split:
+            split_type = f"[강제분할: 남은단계 {br_start}]"
+        elif delim_split_at is not None:
+            split_type = "[구분자 불일치: 회차 경계 분할]"
+        else:
+            split_type = "[검열실패/최대초과: 분할]"
         log_callback(
             f'[{chunk_idx} - {model_name}] [{depth}] {split_type} '
             f'청크 분할 처리 (전반부 {mid}줄, 후반부 {len(lines)-mid}줄)'
