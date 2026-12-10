@@ -350,9 +350,7 @@ class AddressRowWidget(QWidget):
             pass
         from UI import trans_view
         main_win = self.main_window if self.main_window else self.window()
-        dialog = trans_view.TranslateDialog(main_win)
-        dialog.preselect_files([path])
-        dialog.show()
+        trans_view.open_translate_dialog(main_win, [path])
 
     def open_backup_folder(self):
         from site_web.down.utils import clean_raw_title

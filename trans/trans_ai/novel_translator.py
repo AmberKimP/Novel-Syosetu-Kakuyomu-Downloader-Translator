@@ -419,7 +419,7 @@ async def _TransAi_Multi_async(
     jobs = []
     used_titles = set()
 
-    for idx, entry in enumerate(file_entries):
+    def _add_job(idx, entry):
         fpath = entry['path']
         dict_title = entry.get('title', '')
         job_dicts = dict(dicts_by_title.get(dict_title, {}))
@@ -427,10 +427,8 @@ async def _TransAi_Multi_async(
 
         if fpath.lower().endswith('.json'):
             if not os.path.exists(fpath):
-                if log_callback:
-                    log_callback(f'에러: JSON 파일을 찾을 수 없습니다 | {fpath}')
-                continue
-            with open(fpath, 'r', encoding='utf-8') as f:
+                raise FileNotFoundError('JSON 파일을 찾을 수 없습니다')
+            with open(fpath, 'r', encoding='utf-8-sig') as f:
                 data = _json.load(f)
 
             j_title = data.get('name', 'restored')
@@ -524,7 +522,7 @@ async def _TransAi_Multi_async(
                 glossary_title=dict_title
             ))
         else:
-            with open(fpath, 'r', encoding='utf-8') as f:
+            with open(fpath, 'r', encoding='utf-8-sig') as f:
                 txt = f.read()
 
             first_line = txt.splitlines()[0].strip() if txt.splitlines() else ''
@@ -625,6 +623,16 @@ async def _TransAi_Multi_async(
                     glossary_title=dict_title,
                     work=work
                 ))
+
+    # 파일 하나를 못 읽어도(삭제·이동, UTF-8 아님, 깨진 JSON) 나머지 파일은 번역한다
+    for idx, entry in enumerate(file_entries):
+        try:
+            _add_job(idx, entry)
+        except ForceStopException:
+            raise
+        except Exception as e:
+            if log_callback:
+                log_callback(f'건너뜀: 파일을 읽지 못했습니다 | {entry.get("path", "")} ({type(e).__name__}: {e})')
 
     if not jobs:
         return []

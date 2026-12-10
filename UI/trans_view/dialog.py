@@ -41,7 +41,7 @@ class TranslateDialog(QDialog):
         self.dictionary_names = {}  # 용어집 키 -> 화면 표시 이름
         self.file_key = ''
         self.dict_dialogs = {}
-        self.thread = None
+        self.translate_thread = None  # 이름이 thread 면 QObject.thread() 를 가린다
         self.current_run_id = None
 
         self.setWindowTitle('AI 번역')
@@ -113,9 +113,7 @@ class TranslateDialog(QDialog):
         self.file_panel.files_selected.connect(self.on_files_selected)
         self.settings_panel.params_changed.connect(self.model_panel.update_active_model)
 
-        default_edit = self.settings_panel.api_edits.get(trans_ai.AI_TARGET)
-        if default_edit:
-            default_edit.textChanged.connect(lambda v: trans_ai.set_api_key(v) if v else None)
+        # API 키는 입력 중에 저장하지 않는다: 시작·닫기·'설정 전체 저장' 때 save_app_settings가 타깃별로 반영한다
 
         self.settings_panel.dictionary_btn.clicked.connect(self.open_dictionary_dialog)
         self.settings_panel.preset_save_btn.clicked.connect(self.save_preset)
@@ -124,7 +122,14 @@ class TranslateDialog(QDialog):
         get_retry_key_notifier().keys_persisted.connect(self._sync_api_widgets)
         self.model_panel.log_requested.connect(self.log_panel.add_log)
         self.settings_panel.log_requested.connect(self.log_panel.add_log)
-        self.model_panel.status_requested.connect(self.status_label.setText)
+        self.model_panel.status_requested.connect(self._on_model_status)
+
+    def _on_model_status(self, text):
+        # 번역 중에는 상태 줄이 진행 상황을 보여 주므로 모델 조회 상태는 로그로만 남긴다
+        if self.is_trans:
+            self.log_panel.add_log(text)
+        else:
+            self.status_label.setText(text)
 
     def apply_ui_style(self):
         self.setAutoFillBackground(False)
@@ -154,7 +159,7 @@ class TranslateDialog(QDialog):
         if urls:
             paths = [u.toLocalFile() for u in urls if u.toLocalFile().lower().endswith(('.txt', '.json'))]
             if paths:
-                self.file_panel.set_files(paths)
+                self.file_panel.add_files(paths)  # [파일 찾기]와 같이 목록에 더한다 (비우기는 [목록 비우기])
 
     def set_file(self, path):
         self.file_panel.set_file(path)
@@ -370,6 +375,14 @@ class TranslateDialog(QDialog):
         if not self.save_settings():
             return
 
+        missing = trans_ai.config.prepare_target_keys([x.get('ai_target', 0) for x in model_configs])
+        if missing:
+            target = model_configs[0].get('ai_target', 0)
+            self.settings_panel.setCurrentWidget(self.settings_panel.api_sub_tabs.parentWidget())
+            self.settings_panel.focus_api_sub_tab(target)
+            QMessageBox.warning(self, '알림', f'{missing} API 키가 설정되지 않았습니다.\n[API 설정] 탭에서 키를 입력하세요.')
+            return
+
         model_names = ','.join(x['model'] for x in model_configs)
         rpms = tuple(x['rpm'] for x in model_configs)
         temperatures = tuple(x['temperature'] for x in model_configs)
@@ -447,7 +460,7 @@ class TranslateDialog(QDialog):
         }
 
         try:
-            self.thread = TranslateThread(
+            self.translate_thread = TranslateThread(
                 target_arg,
                 model_names,
                 rpms,
@@ -457,16 +470,24 @@ class TranslateDialog(QDialog):
                 ai_target=ai_targets,
                 **thread_kwargs
             )
-            self.thread.progress_changed.connect(self.update_progress)
-            self.thread.log_changed.connect(self.log_panel.add_log)
-            self.thread.chunk_changed.connect(self.log_panel.handle_chunk_event)
-            self.thread.finished_signal.connect(self.on_finished)
-            self.thread.start()
-        except NameError:
-            self.log_panel.add_log('TranslateThread 실행 실패: 모듈을 찾을 수 없습니다.')
+            self.translate_thread.progress_changed.connect(self.update_progress)
+            self.translate_thread.log_changed.connect(self.log_panel.add_log)
+            self.translate_thread.chunk_changed.connect(self.log_panel.handle_chunk_event)
+            self.translate_thread.finished_signal.connect(self.on_finished)
+            self.translate_thread.start()
+        except Exception as e:
+            # 상태를 먼저 '번역 중'으로 바꿨으므로, 스레드를 못 띄우면 되돌려야 화면이 고착되지 않는다
+            self.log_panel.add_log(f'번역 스레드 실행 실패: {e}')
             new_terms.unregister_session(self.current_run_id)
+            self.translate_thread = None
+            self.current_run_id = None
             self.is_trans = False
+            self.is_stop = False
+            self.is_stop_i = False
+            self.start_btn.setEnabled(True)
             self.start_btn.setText('번역 시작')
+            self.status_label.setText('번역 시작 실패')
+            QMessageBox.critical(self, '번역 오류', f'번역을 시작하지 못했습니다.\n{e}')
 
     def stop_trans(self):
         if not self.is_trans:
@@ -530,7 +551,9 @@ class TranslateDialog(QDialog):
         except Exception as e:
             self.log_panel.add_log(f'용어집 표시 갱신 실패: {e}')
 
-    def on_finished(self, success, message, output_dir):
+    def on_finished(self, success, message, output_dir, status=None):
+        if status is None:
+            status = 'done' if success else 'error'
         self._sync_api_widgets()
         self.start_btn.setEnabled(True)
         self.start_btn.setText('번역 시작')
@@ -545,35 +568,104 @@ class TranslateDialog(QDialog):
         self._refresh_dictionaries()
 
         if success:
-            self.progress_bar.setValue(100)
-            self.percent_label.setText('100%')
-            self.status_label.setText(message)
-            self.log_panel.add_log('번역이 정상적으로 완료되었습니다.')
-            QMessageBox.information(self, '번역 완료', message)
+            if status == 'partial':
+                self.status_label.setText('번역 일부 미완료')
+                self.log_panel.add_log('번역이 끝났지만 일부가 완료되지 않았습니다.')
+                QMessageBox.warning(self, '번역 일부 미완료', message)
+            else:
+                self.progress_bar.setValue(100)
+                self.percent_label.setText('100%')
+                self.status_label.setText(message)
+                self.log_panel.add_log('번역이 정상적으로 완료되었습니다.')
+                QMessageBox.information(self, '번역 완료', message)
 
             if output_dir:
                 try:
                     open_folder(output_dir)
                 except Exception:
                     pass
+        elif status == 'stopped':
+            self.status_label.setText('번역 중지됨')
+            self.log_panel.add_log(message)
+            QMessageBox.information(self, '번역 중지', message)
         else:
             self.status_label.setText('번역 실패')
             self.log_panel.add_log(f"번역 실패: {message}")
             QMessageBox.critical(self, '번역 오류', message)
 
+    def _refuse_close(self):
+        QMessageBox.critical(
+            self,
+            '종료 거부',
+            '현재 번역 작업 중 입니다.\n종료를 거부 합니다. 번역 중지 혹은 번역 완료 후 종료 해 주세요.'
+        )
+
     def closeEvent(self, event):
+        # X 버튼: QDialog.closeEvent가 reject()를 부르므로 정리는 reject()에서 한 번만 한다
         if self.is_trans:
-            QMessageBox.critical(
-                self,
-                '종료 거부',
-                '현재 번역 작업 중 입니다.\n종료를 거부 합니다. 번역 중지 혹은 번역 완료 후 종료 해 주세요.'
-            )
+            self._refuse_close()
             event.ignore()
-        else:
-            run_id = self.current_run_id
-            self.current_run_id = None
-            if run_id:
-                threading.Thread(target=PlaygroundModel.close_session, args=(run_id,), daemon=True).start()
-            threading.Thread(target=PlaygroundModel.close_session, args=('shared',), daemon=True).start()
-            self.save_settings()
-            super().closeEvent(event)
+            return
+        super().closeEvent(event)
+
+    def reject(self):
+        # Esc 키는 closeEvent를 거치지 않고 reject()로 바로 온다 (Qt 6.3+)
+        if self.is_trans:
+            self._refuse_close()
+            return
+        run_id = self.current_run_id
+        self.current_run_id = None
+        if run_id:
+            threading.Thread(target=PlaygroundModel.close_session, args=(run_id,), daemon=True).start()
+        threading.Thread(target=PlaygroundModel.close_session, args=('shared',), daemon=True).start()
+        # 닫을 때는 경고 창 없이 저장한다 (모델이 없어도 API 키 등 나머지는 저장되고, 결과는 로그에 남는다)
+        save_app_settings(self.settings_panel, self.model_panel, self.log_panel.add_log)
+        super().reject()
+
+    def stop_for_exit(self, timeout_ms=20000):
+        """프로그램 종료 전: 진행 중인 번역을 강제 중지하고 스레드가 끝나기를 기다린다.
+
+        스레드가 끝나야 새 용어 저장(term_collector.finish)과 청크 캐시 쓰기가 마무리된다.
+        반환값: 제한 시간 안에 끝났으면 True.
+        """
+        if not self.is_trans:
+            return True
+        self.is_stop = True
+        if not self.is_stop_i:
+            self.stop_trans_i()
+        thread = self.translate_thread
+        if thread is None:
+            return True
+        return bool(thread.wait(timeout_ms))
+
+
+def open_translate_dialog(parent, paths=None):
+    """번역창은 메인창마다 하나만 띄운다. 이미 있으면 그 창을 앞으로 가져온다.
+
+    창이 여러 개면 같은 파일을 동시에 번역해 캐시·용어집을 함께 쓰고 비용이 두 배로 나갈 수 있다.
+    """
+    dlg = getattr(parent, '_translate_dialog', None) if parent is not None else None
+    if dlg is not None:
+        try:
+            dlg.isVisible()
+        except RuntimeError:  # C++ 객체가 이미 삭제됨
+            dlg = None
+
+    if dlg is None:
+        dlg = TranslateDialog(parent)
+        if parent is not None:
+            parent._translate_dialog = dlg
+    elif dlg.is_trans:
+        if paths:
+            QMessageBox.information(
+                dlg, '알림', '번역이 진행 중입니다.\n현재 번역이 끝나거나 중지한 뒤 다시 시도하세요.')
+            paths = None
+    elif not dlg.isVisible():
+        dlg._sync_api_widgets()  # 창을 닫아 둔 사이 바뀐 키를 반영
+
+    if paths:
+        dlg.preselect_files(list(paths))
+    dlg.show()
+    dlg.raise_()
+    dlg.activateWindow()
+    return dlg

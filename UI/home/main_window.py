@@ -55,7 +55,7 @@ class MainWindow(QMainWindow):
         self.header_bar.reco_clicked.connect(lambda: recommend.NovelRecommendDialog(self).show())
         self.header_bar.gloss_clicked.connect(lambda: glossary_manager.GlossaryManagerDialog(self).show())
         self.header_bar.epub_clicked.connect(lambda: convert_txt_to_epub_flow(self, self.header_bar.epub_btn))
-        self.header_bar.trans_clicked.connect(lambda: trans_view.TranslateDialog(self).show())
+        self.header_bar.trans_clicked.connect(lambda: trans_view.open_translate_dialog(self))
         self.header_bar.qr_clicked.connect(lambda: qr_view.QRViewDialog(self).show())
         self.header_bar.setting_clicked.connect(lambda: handle_settings_dialog(self))
         self.main_layout.addWidget(self.header_bar)
@@ -249,6 +249,9 @@ class MainWindow(QMainWindow):
         self.check_all_fetched()
 
     def closeEvent(self, event):
+        if not self._confirm_stop_translation():
+            event.ignore()
+            return
         thread_pyqt.STOP_CLICK = True
         self.click_watcher.stop()
         try:
@@ -258,3 +261,29 @@ class MainWindow(QMainWindow):
             pass
         super().closeEvent(event)
         QApplication.quit()
+
+    def _confirm_stop_translation(self):
+        """번역 중이면 종료 여부를 묻고, 종료하면 번역 스레드가 정리될 때까지 기다린다."""
+        dlg = getattr(self, '_translate_dialog', None)
+        try:
+            translating = dlg is not None and dlg.is_trans
+        except RuntimeError:
+            translating = False
+        if not translating:
+            return True
+
+        ans = QMessageBox.question(
+            self, '종료 확인',
+            '번역이 진행 중입니다.\n번역을 중지하고 프로그램을 종료할까요?\n'
+            '(완료된 청크는 저장되어, 다시 실행하면 이어서 번역합니다)',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if ans != QMessageBox.StandardButton.Yes:
+            return False
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            dlg.stop_for_exit()
+        finally:
+            QApplication.restoreOverrideCursor()
+        return True

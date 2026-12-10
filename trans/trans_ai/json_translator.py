@@ -90,7 +90,7 @@ async def _TransAi_From_Json_async(
             log_callback(msg)
         return ''
 
-    with open(json_path, 'r', encoding='utf-8') as f:
+    with open(json_path, 'r', encoding='utf-8-sig') as f:
         data = json.load(f)
 
     title = data.get('name', 'restored')

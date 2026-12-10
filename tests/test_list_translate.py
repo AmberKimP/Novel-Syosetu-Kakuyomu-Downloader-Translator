@@ -77,7 +77,7 @@ def test_row_button_with_file(out, monkeypatch):
     class Spy(tv.TranslateDialog):
         def show(self):
             opened.append(self)
-    monkeypatch.setattr(tv, "TranslateDialog", Spy)
+    monkeypatch.setattr(tv.dialog, "TranslateDialog", Spy)  # open_translate_dialog 가 만드는 클래스
     row = rw.AddressRowWidget("http://x/", title_text="테스트 작품")
     row.trans_btn.click()
     assert len(opened) == 1 and opened[0].file_path == p

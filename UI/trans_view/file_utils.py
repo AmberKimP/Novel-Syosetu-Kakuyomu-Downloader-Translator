@@ -15,7 +15,7 @@ def extract_title(path):
             return first_line
 
         if path.lower().endswith('.json'):
-            with open(path, 'r', encoding='utf-8') as f:
+            with open(path, 'r', encoding='utf-8-sig') as f:
                 data = json.load(f)
 
             if isinstance(data, dict):

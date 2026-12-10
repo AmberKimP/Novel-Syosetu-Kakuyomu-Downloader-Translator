@@ -32,6 +32,7 @@ class _NoNetworkModelLoad:
             def connect(self, *a, **k):
                 pass
 
+        self.models_loaded = _Signal()
         self.finished = _Signal()
 
     def start(self):

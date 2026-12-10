@@ -525,11 +525,15 @@ class ModelPanel(QWidget):
         self.status_requested.emit(f'{name} 모델 목록을 자동으로 조회하는 중...')
 
         try:
-            self.model_load_thread = ModelLoadThread(api_key, target_idx)
-            self.model_load_thread.finished.connect(
+            thread = ModelLoadThread(api_key, target_idx)
+            self.model_load_thread = thread
+            thread.models_loaded.connect(
                 lambda names, err: self.on_models_loaded(names, err, target_idx, manual)
             )
-            self.model_load_thread.start()
+            # 다음 조회는 스레드가 실제로 끝난 뒤(QThread.finished) 시작한다: run() 안에서 보낸 결과 신호
+            # 시점에는 isRunning() 이 아직 True 라 대기열이 멈출 수 있다
+            thread.finished.connect(lambda t=thread: self._on_load_thread_done(t))
+            thread.start()
         except Exception as e:
             if manual:
                 self.log_requested.emit(f"모델 조회 실패: {e}")
@@ -580,5 +584,8 @@ class ModelPanel(QWidget):
             self.rebuild_model_list()
             self.log_requested.emit(f"모델 목록 조회 완료 ({len(model_names)}개 모델)")
 
-        self.model_load_thread = None
+    def _on_load_thread_done(self, thread):
+        if self.model_load_thread is thread:
+            self.model_load_thread = None
+        thread.deleteLater()
         self._process_next_load()

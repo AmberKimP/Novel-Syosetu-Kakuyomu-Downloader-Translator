@@ -342,7 +342,7 @@ class RecommendControlPanel(QWidget):
         self.model_load_thread = ModelLoadThread(
             api_key, ai_target=target
         )
-        self.model_load_thread.finished.connect(lambda m, e, t=target: self.on_models_fetched(m, e, t))
+        self.model_load_thread.models_loaded.connect(lambda m, e, t=target: self.on_models_fetched(m, e, t))
         self.model_load_thread.start()
 
     def on_models_fetched(self, models: List[str], err_msg: str, target_idx: Optional[int] = None):

@@ -115,7 +115,8 @@ class TranslateThread(QThread):
     progress_changed = Signal(int, int, str)
     log_changed = Signal(str)
     chunk_changed = Signal(dict)
-    finished_signal = Signal(bool, str, str)
+    # success, message, output_dir, status ('done' | 'partial' | 'incomplete' | 'stopped' | 'error')
+    finished_signal = Signal(bool, str, str, str)
 
     def __init__(
         self,
@@ -158,7 +159,8 @@ class TranslateThread(QThread):
             return False
         self.log_changed.emit(f"일본어 잔존 자동 검사 및 수정 시작: {os.path.basename(json_path)}")
         result = inspect_json_japanese(json_path, ratio_threshold=0.0, char_count_threshold=1)
-        is_change = JapaneseCheckCode(result, self.log_changed.emit)
+        is_change = JapaneseCheckCode(result, self.log_changed.emit,
+                                      check=lambda: bool(self.check() or self.check_i()))
         if is_change:
             try:
                 import json as _json
@@ -179,8 +181,19 @@ class TranslateThread(QThread):
     def run(self):
         try:
             def progress(done, total, message):
-                self.progress_changed.emit(done, total, message)
-                self.log_changed.emit(message)
+                self.progress_changed.emit(done, total, message)  # 로그에는 청크별 완료 줄이 따로 남는다
+
+            # 최종 실패한 청크 (번역기는 실패 청크를 '[번역 실패]' 표시나 원문으로 채우고 결과를 만든다)
+            failed_chunks = set()
+
+            def on_chunk(event):
+                if isinstance(event, dict) and event.get("type") == "status":
+                    key = (event.get("session_id"), event.get("idx"))
+                    if event.get("status") == "오류":
+                        failed_chunks.add(key)
+                    elif event.get("status") == "완료":
+                        failed_chunks.discard(key)
+                self.chunk_changed.emit(event)
 
             is_multi = isinstance(self.file_path, (list, tuple))
             self.log_changed.emit("=" * 60)
@@ -231,7 +244,7 @@ class TranslateThread(QThread):
                     thinking_budget=self.thinking_budget,
                     ai_target=self.ai_target,
                     session_id=self.session_id,
-                    chunk_callback=self.chunk_changed.emit,
+                    chunk_callback=on_chunk,
                     on_file_completed=_on_multi_file_done
                 )
             elif self.file_path.lower().endswith(".json"):
@@ -253,13 +266,13 @@ class TranslateThread(QThread):
                     thinking_budget=self.thinking_budget,
                     ai_target=self.ai_target,
                     session_id=self.session_id,
-                    chunk_callback=self.chunk_changed.emit
+                    chunk_callback=on_chunk
                 )
 
             else:
                 self.log_changed.emit("TXT 파일 감지 → 전체 번역 모드")
 
-                with open(self.file_path, "r", encoding="utf-8") as f:
+                with open(self.file_path, "r", encoding="utf-8-sig") as f:  # BOM 제거 (작품명·머리줄 감지)
                     text = f.read()
 
                 first_line = text.splitlines()[0].strip() if text.splitlines() else ""
@@ -291,7 +304,7 @@ class TranslateThread(QThread):
                     thinking_budget=self.thinking_budget,
                     ai_target=self.ai_target,
                     session_id=self.session_id,
-                    chunk_callback=self.chunk_changed.emit,
+                    chunk_callback=on_chunk,
                     work_key=self.work_key
                 )
 
@@ -304,7 +317,8 @@ class TranslateThread(QThread):
                 self.log_changed.emit("같은 설정으로 다시 실행하면 완료된 청크는 건너뛰고 이어서 번역합니다.")
                 self.log_changed.emit("=" * 60)
                 self.finished_signal.emit(
-                    False, "번역이 끝나지 않았습니다. 로그에서 중지 원인(크레딧 소진·비용 상한·오류)을 확인한 뒤 다시 실행하세요.", "")
+                    False, "번역이 끝나지 않았습니다. 로그에서 원인(API 키·파일 읽기 오류·크레딧 소진·비용 상한 등)을 확인한 뒤 다시 실행하세요.",
+                    "", "incomplete")
             elif not self.check():
                 if not is_multi and json != "":
                     if self._run_auto_check_for_json(json):
@@ -312,17 +326,36 @@ class TranslateThread(QThread):
                         self.log_changed.emit("일본어 자동 수정 후 EPUB 재생성 완료")
 
                 output_dir = os.path.join(DOWN.downin.base_data.OUTFOLDER, "epub")
+                problems = []
+                if failed_chunks:
+                    problems.append(f"실패한 청크 {len(failed_chunks)}개")
+                if is_multi:
+                    unfinished = len(file_entries) - len(set(multi_saved))
+                    if unfinished > 0:
+                        problems.append(f"끝나지 않은 파일 {unfinished}개 / 전체 {len(file_entries)}개")
                 self.log_changed.emit("=" * 60)
-                self.log_changed.emit("번역 완료")
-                self.log_changed.emit(f"출력 폴더: {output_dir}")
-                self.log_changed.emit("=" * 60)
-                self.finished_signal.emit(True, "번역이 완료되었습니다.", output_dir)
-                    
+                if problems:
+                    summary = ", ".join(problems)
+                    self.log_changed.emit(f"번역 일부 미완료: {summary}")
+                    self.log_changed.emit(f"출력 폴더: {output_dir}")
+                    self.log_changed.emit("=" * 60)
+                    self.finished_signal.emit(
+                        True,
+                        f"번역이 끝났지만 일부가 완료되지 않았습니다 ({summary}).\n"
+                        "결과물에 '[번역 실패]' 표시나 원문이 남아 있을 수 있습니다.\n"
+                        "로그에서 원인을 확인한 뒤 같은 설정으로 다시 실행하면 남은 부분을 다시 번역합니다.",
+                        output_dir, "partial")
+                else:
+                    self.log_changed.emit("번역 완료")
+                    self.log_changed.emit(f"출력 폴더: {output_dir}")
+                    self.log_changed.emit("=" * 60)
+                    self.finished_signal.emit(True, "번역이 완료되었습니다.", output_dir, "done")
+
             else:
                 self.log_changed.emit("=" * 60)
                 self.log_changed.emit("번역 중지")
                 self.log_changed.emit("=" * 60)
-                self.finished_signal.emit(False, "번역이 중지 되었습니다.", "")
+                self.finished_signal.emit(False, "번역이 중지 되었습니다.", "", "stopped")
 
         except Exception as e:
             import traceback
@@ -331,11 +364,12 @@ class TranslateThread(QThread):
             self.log_changed.emit("번역 중 오류 발생")
             self.log_changed.emit(error_text)
             self.log_changed.emit("=" * 60)
-            self.finished_signal.emit(False, str(e), "")
+            self.finished_signal.emit(False, str(e), "", "error")
 
 
 class ModelLoadThread(QThread):
-    finished = Signal(list, str)
+    # QThread.finished 를 가리지 않도록 다른 이름을 쓴다 (스레드 종료 감지는 기본 finished 로)
+    models_loaded = Signal(list, str)
 
     def __init__(self, api_key: str, ai_target: Optional[int] = None):
         super().__init__()
@@ -345,9 +379,9 @@ class ModelLoadThread(QThread):
     def run(self):
         try:
             model_names = AiRoute.fetch_models(api_key=self.api_key, target=self.ai_target)
-            self.finished.emit(model_names, "")
+            self.models_loaded.emit(model_names, "")
         except Exception as e:
-            self.finished.emit([], str(e))
+            self.models_loaded.emit([], str(e))
 
 
 class GlossaryExtractThread(QThread):

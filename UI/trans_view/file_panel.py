@@ -5,6 +5,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QWidget, QLineEdit, QFileDialog, QMessageBox
 from .ui_factory import create_layout, create_label, create_button
 from .file_utils import extract_title
+from UI import ui_codes
 
 
 class FilePanel(QWidget):
@@ -34,6 +35,9 @@ class FilePanel(QWidget):
         self.file_edit.setMinimumHeight(35)
         file_row.addWidget(self.file_edit, 1)
         file_row.addWidget(create_button('파일 찾기', self.browse_file, w=90))
+        clear_btn = create_button('목록 비우기', self.clear_files, w=90)
+        clear_btn.setProperty(ui_codes.LAST, True)  # 뒤에 추가한 버튼: 기존 UI 코드 번호를 밀지 않는다
+        file_row.addWidget(clear_btn)
         layout.addLayout(file_row)
 
     def browse_file(self):

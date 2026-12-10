@@ -1,9 +1,14 @@
 from .text_cleaner import has_japanese
 from .workers import JapaneseTranslateWorker
 from trans.trans_ai_utils import apply_japanese_corrections
-from PySide6.QtCore import QEventLoop
+from PySide6.QtCore import QEventLoop, QTimer
 
-def JapaneseCheckCode(inspection_data: dict, log_data=None) -> bool:
+def JapaneseCheckCode(inspection_data: dict, log_data=None, check=None) -> bool:
+    """일본어가 남은 블록을 번역해 JSON에 반영한다.
+
+    반환: JSON이 실제로 바뀌었으면 True (검출 0건·중지·저장 실패는 False → EPUB 재생성 생략).
+    check: True를 돌려주면 중지한다 (번역창의 중지 버튼).
+    """
     if log_data is None:
         log_data = print
 
@@ -19,7 +24,11 @@ def JapaneseCheckCode(inspection_data: dict, log_data=None) -> bool:
 
     if not items:
         log_data("일본어가 검출된 항목 없음")
-        return True
+        return False
+
+    if check and check():
+        log_data("일본어 자동 수정: 중지됨")
+        return False
 
     log_data(f"총 {len(items)}개 항목에서 일본어가 검출")
 
@@ -44,9 +53,22 @@ def JapaneseCheckCode(inspection_data: dict, log_data=None) -> bool:
     worker.progress_changed.connect(on_progress_changed)
     worker.finished_signal.connect(loop.quit)
 
+    timer = None
+    if check:
+        timer = QTimer()
+        timer.setInterval(300)
+        timer.timeout.connect(lambda: worker.cancel() if check() else None)
+        timer.start()
+
     worker.start()
     loop.exec()
     worker.wait()
+    if timer is not None:
+        timer.stop()
+
+    if worker._is_cancelled:
+        log_data("일본어 자동 수정: 중지됨 (변경 사항을 적용하지 않음)")
+        return False
 
     log_data("전체 번역 완료")
 
