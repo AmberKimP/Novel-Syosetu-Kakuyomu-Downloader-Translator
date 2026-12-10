@@ -8,6 +8,7 @@ from tkinter import ttk
 
 GITHUB_RELEASE_URL = "https://api.github.com/repos/AmberKimP/Novel-Syosetu-Kakuyomu-Downloader-Translator/releases/latest"
 TARGET_EXE = "MineDownloader.exe"
+NET_CHECK_RETRIES = 1  # 연결 확인 재시도 횟수: 실패하면 업데이트 확인 없이 시작한다
 
 THEME_CONFIG = {
     "bg_color": "#263238",
@@ -356,12 +357,14 @@ def check_and_update(root, sub_label, callback, retry=0):
             get_latest_release_async(root, release_done)
             return
 
-        if retry >= 3:
-            update_status(root, sub_label, "인터넷 연결이 없습니다. 종료합니다.")
-            root.after(1500, root.destroy)
+        if retry >= NET_CHECK_RETRIES:
+            # 인터넷이 없어도(또는 확인용 주소가 막혀도) 업데이트 확인만 건너뛰고 실행한다.
+            # 로컬 번역(Ollama)·저장된 파일 작업은 오프라인에서도 쓸 수 있다.
+            update_status(root, sub_label, "인터넷 연결 없음: 업데이트 확인을 건너뛰고 시작합니다.")
+            root.after(700, lambda: callback(True))
             return
 
-        update_status(root, sub_label, f"네트워크 재시도 중... ({3 - retry})")
+        update_status(root, sub_label, f"네트워크 재시도 중... ({NET_CHECK_RETRIES - retry})")
         root.after(1000, lambda: check_and_update(root, sub_label, callback, retry + 1))
 
     check_internet_async(root, internet_done)
