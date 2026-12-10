@@ -257,6 +257,11 @@ def get_overload_pause_remaining(target=None) -> float:
     return max(0.0, _overload_until.get(_tkey(target), 0.0) - time.time())
 
 
+def get_overload_pause_until(target=None) -> float:
+    """공용 혼잡 대기가 끝나는 시각(time.time 기준). 걸린 적 없으면 0."""
+    return _overload_until.get(_tkey(target), 0.0)
+
+
 def get_cooldown_remaining(target=None) -> float:
     return max(0.0, _cooldown_until.get(_tkey(target), 0.0) - time.time())
 

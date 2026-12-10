@@ -189,4 +189,4 @@ def test_chunk_tag_shows_global_number():
     it = pipeline.TranslationItem(33, "x")
     assert pipeline._chunk_tag(it) == "33번 청크"
     it.global_idx = 281
-    assert pipeline._chunk_tag(it) == "33번 청크 / 전체 281"
+    assert pipeline._chunk_tag(it) == "33번 청크 (번역 로그 번호 281)"

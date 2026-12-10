@@ -402,6 +402,7 @@ async def _translate_chunk_core(
 
         # 다른 청크가 서버 혼잡으로 걸어 둔 이 AI 공용 대기도 따른다
         overload_wait = max(overload_wait, config.get_overload_pause_remaining(ai_target))
+        pause_seen = config.get_overload_pause_until(ai_target)  # 이 시각까지의 공용 대기는 이번에 따랐다
         if overload_wait:
             # 동시 작업 슬롯(semaphore)을 잡지 않은 채, 중지를 확인하며 기다린다
             if not await _sleep_unless_stopped(overload_wait, check, check_i):
@@ -431,6 +432,14 @@ async def _translate_chunk_core(
             sem_ctx = semaphore if semaphore is not None else _NullAsyncContext()
             async with sem_ctx:
                 await rate_limiter.wait()
+
+                # 슬롯·속도 제한을 기다리는 사이 다른 청크가 새 혼잡 대기를 걸었으면 보내지 않는다:
+                # 슬롯을 놓고 루프 맨 앞에서 기다린다(시도 횟수는 늘지 않고, 검열 시도는 got_response=False로 되돌린다)
+                if config.get_overload_pause_until(ai_target) > pause_seen:
+                    pause_left = config.get_overload_pause_remaining(ai_target)
+                    if pause_left > 0:
+                        overload_wait = pause_left
+                        continue
 
                 if _is_stopped(check, check_i):
                     if log_callback and not (check_i and check_i()):

@@ -118,9 +118,10 @@ def _harvest(work, item, text, log_callback, check_i, label='', skip_cached=Fals
 
 
 def _chunk_tag(item):
-    """로그용 청크 이름: 여러 파일을 한 번에 번역하면 번역기 로그의 전체 번호도 함께 적는다 (같은 청크를 찾을 수 있게)."""
+    """로그용 청크 이름: 여러 파일을 한 번에 번역하면 번역기 로그의 전체 번호도 함께 적는다 (같은 청크를 찾을 수 있게).
+    실패 요약·조각 폴더·failed.json은 파일 안 번호를 쓰므로 두 번호를 함께 적어야 서로 이어진다."""
     g = getattr(item, 'global_idx', None)
-    return f'{item.idx}번 청크' + (f' / 전체 {g}' if g is not None and g != item.idx else '')
+    return f'{item.idx}번 청크' + (f' (번역 로그 번호 {g})' if g is not None and g != item.idx else '')
 
 
 def _stale_untranslated(saved_text, item, prefix, log_callback, check_i):
@@ -904,7 +905,7 @@ async def run_multi_translation_batch(
                 write_chunk_cache(file_path, result_text, item.source_text or item.orig_text)
             except Exception as save_err:
                 if log_callback and not (check_i and check_i()):
-                    log_callback(f'[{job.title}] [{g_idx}번 청크] 파일 저장 실패: {save_err}')
+                    log_callback(f'[{job.title}] [{_chunk_tag(item)}] 파일 저장 실패: {save_err}')
             if item.pre_translated is None:
                 _harvest(job.work, item, result_text, log_callback, check_i, label=f'[{job.title}] ')
                 _drop_error_file(job.ai_dir, item.idx)
@@ -934,11 +935,11 @@ async def run_multi_translation_batch(
             if chunk_callback:
                 chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx, 'status': '오류', 'result': str(e)})
             if log_callback and not (check_i and check_i()):
-                log_callback(f'[{job.title}] └ [{g_idx}번 청크] [{worker.model_name}] 번역 최종 실패: {e}')
+                log_callback(f'[{job.title}] └ [{_chunk_tag(item)}] [{worker.model_name}] 번역 최종 실패: {e}')
 
             # 실패한 청크는 청크 파일(마지막 성공본이 있을 수 있음)을 덮어쓰지 않고 번호만 기억한다
             if getattr(item, 'prev_translation', None) and log_callback and not (check_i and check_i()):
-                log_callback(f'[{job.title}] └ [{g_idx}번 청크] 마지막으로 성공한 번역을 그대로 둡니다')
+                log_callback(f'[{job.title}] └ [{_chunk_tag(item)}] 마지막으로 성공한 번역을 그대로 둡니다')
             async with lock:
                 job.failed_now[item.idx] = item.source_text or item.orig_text or ''
                 job.fail_reasons[item.idx] = _fail_reason(e)

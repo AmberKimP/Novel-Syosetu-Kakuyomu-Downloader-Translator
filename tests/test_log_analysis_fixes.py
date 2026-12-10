@@ -211,3 +211,34 @@ def test_overload_pause_is_shared_and_respected(env, monkeypatch):
     assert 29 < config.get_overload_pause_remaining(AiTarget.GEMINI) <= 30
     (text, _, _), _, _ = _translate(monkeypatch, _jp_lines(2), _ko_of)
     assert waits and 29 <= waits[0] <= 30 and text
+
+
+def test_overload_pause_set_while_waiting_for_slot_is_respected(env, monkeypatch):
+    """슬롯·속도 제한을 기다리는 사이 다른 청크가 503 대기를 걸면, 보내지 않고 기다렸다가 같은 시도로 보낸다."""
+    waits, sent, logs = [], [], []
+
+    async def rec_sleep(seconds, check, check_i):
+        waits.append(round(seconds))
+        return True
+    monkeypatch.setattr(ct, "_sleep_unless_stopped", rec_sleep)
+
+    class PausingRL:
+        calls = 0
+
+        async def wait(self):
+            PausingRL.calls += 1
+            if PausingRL.calls == 1:
+                config.set_overload_pause(30, AiTarget.GEMINI)   # 기다리는 동안 다른 청크가 503을 맞음
+            else:
+                config._overload_until.clear()                    # 대기가 끝난 뒤
+
+    async def fake_send(message, setting=None):
+        sent.append(message)
+        return AiResponse(_ko_of(message.split("\n", 1)[1]))
+    monkeypatch.setattr(config.ai_route, "send_text", fake_send)
+    text, _, _ = asyncio.run(ct.translate_chunk_safe_async(
+        _jp_lines(2), "gemini-3.5-flash-lite", None, PausingRL(), max_retries=3,
+        ai_target=AiTarget.GEMINI, log_callback=logs.append))
+    assert text and len(sent) == 1
+    assert waits and 29 <= waits[0] <= 30
+    assert not any("시도 2/3" in l for l in logs)
