@@ -51,7 +51,8 @@ def _plan_items(text, max_chars, raw, work, log_callback=None, check_i=None, lab
             items.append(TranslationItem(idx=i, source_text=None, orig_text=src, pre_translated=pre,
                                          check_disk_cache=False, on_error='novel', ep_meta=meta))
     if log_callback and not (check_i and check_i()):
-        msg = f'{label}작품 화 캐시: 전체 {total}화 중 {cached}화는 이미 번역됨 → {total - cached}화만 번역'
+        msg = (f'{label}작품 화 캐시: 전체 {total}화 중 {cached}화는 이미 번역됨'
+               + (f' → 나머지 {total - cached}화는 저장된 청크를 확인해 필요한 것만 번역' if total > cached else ''))
         if work.numbered:
             msg += f' (EPUB은 {work.range[0]}~{work.range[1]}화가 속한 100화 단위 권으로 생성)'
         else:

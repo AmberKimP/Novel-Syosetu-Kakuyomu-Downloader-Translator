@@ -177,6 +177,30 @@ def _drop_error_file(ai_dir, idx):
         pass
 
 
+def _saved_chunk_usable(ai_dir, item):
+    """저장된 청크 파일을 그대로 쓸 수 있는가 (번역 단계의 '이미 저장된 파일 존재 → 건너뜀'과 같은 기준, 로그 없이)."""
+    path = f'{ai_dir}/{item.idx}.txt'
+    if not item.check_disk_cache or not os.path.exists(path):
+        return False
+    src = item.source_text or item.orig_text or ''
+    try:
+        text = strip_new_terms_block(read_chunk_cache(path, src, strict=bool(getattr(item, 'ep_meta', None))))
+    except Exception:
+        return False
+    return bool(text) and not is_failure_text(text) and not (too_much_japanese(text) and too_much_japanese(src))
+
+
+def _log_plan_summary(ai_dir, items, log_callback, check_i, label=''):
+    """실제로 번역을 요청할 청크 수를 알린다: 화 캐시만 보면 예전 버전으로 번역한 작품은 '전부 번역'처럼 보인다."""
+    if not log_callback or (check_i and check_i()) or not items:
+        return
+    cached = sum(1 for it in items if it.pre_translated is not None)
+    reuse = sum(1 for it in items if it.pre_translated is None and _saved_chunk_usable(ai_dir, it))
+    todo = len(items) - cached - reuse
+    log_callback(f'{label}번역 계획: 청크 {len(items)}개 = 화 캐시 {cached}개 + 저장된 청크 재사용 {reuse}개 '
+                 f'+ 실제 번역 {todo}개')
+
+
 def _log_previous_failed(ai_dir, items, log_callback, check_i, label=''):
     try:
         prev = previous_failed(ai_dir, items)
@@ -279,6 +303,7 @@ async def run_translation_batch(
     _write_plan(work, ai_dir, items, log_callback, check_i)
     attach_last_success(items, json_path)
     _log_previous_failed(ai_dir, items, log_callback, check_i)
+    _log_plan_summary(ai_dir, items, log_callback, check_i)
     failed_now = {}  # 이번에 실패한 청크 번호 -> 원문
     fail_reasons = {}  # 실패 사유 (검열 차단·서버 혼잡·번역 실패)
     fail_times = {}  # 실패한 시각 (그 뒤 청크 탭 다시하기로 파일이 생겼는지 본다)
@@ -644,6 +669,7 @@ async def run_multi_translation_batch(
         _write_plan(job.work, ai_dir, job.items, log_callback, check_i, label=f'[{job.title}] ')
         attach_last_success(job.items, job.json_path)
         _log_previous_failed(ai_dir, job.items, log_callback, check_i, label=f'[{job.title}] ')
+        _log_plan_summary(ai_dir, job.items, log_callback, check_i, label=f'[{job.title}] ')
         # 같은 작품명의 파일들은 수집기(작업 용어집)를 하나로 공유한다
         if job.glossary_title and job.glossary_title in collectors:
             job.term_collector = collectors[job.glossary_title]

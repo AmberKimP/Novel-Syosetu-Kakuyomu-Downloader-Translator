@@ -982,7 +982,8 @@ class ChunkBoardWidget(QWidget):
         for pattern in (
             r"^\[(?:용어집\s+)?(\d+)/\d+\]",
             r"^\[(\d+)\s*-",
-            r"\[(\d+)번\s*청크\]",
+            r"번역 로그 번호\s*(\d+)\)",   # 여러 파일 번역: '[27번 청크 (번역 로그 번호 72)]' → 카드 번호는 72
+            r"\[(\d+)번\s*청크[\]\s]",
         ):
             m = re.search(pattern, clean)
             if m:

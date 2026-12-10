@@ -524,6 +524,7 @@ async def _extract_glossary_body(
 
     glossary_raw_data = {}
     no_key = False
+    censored_chunks = []   # 안전 검열로 버린 청크 번호 (끝 요약에 알린다)
 
     for round_num in range(1, max_retries + 2):
         if not pending_queue or no_key or (check and check()):
@@ -566,6 +567,7 @@ async def _extract_glossary_body(
                     return None
 
                 if is_censored:
+                    censored_chunks.append(idx)
                     return None
 
                 if success and parsed_dict is not None:
@@ -633,6 +635,8 @@ async def _extract_glossary_body(
         log_callback(
             f"최종 용어집 확정: 총 {len(final_glossary)}개 "
             f"(제외: 일반·호칭·제도 {ignored_general}개, 형식 오류 {ignored_invalid}개)"
+            + (f" / 검열 차단으로 읽지 못한 청크 {len(censored_chunks)}개 ({', '.join(map(str, sorted(censored_chunks)))}번)"
+               f": 그 부분의 용어는 빠졌습니다" if censored_chunks else "")
         )
 
     return final_glossary

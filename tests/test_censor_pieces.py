@@ -99,8 +99,10 @@ def test_failed_reasons_count_streaks_and_cleanup(tmp_path):
     for n in (1, 2, 3):
         state = cu.update_failed(d, {2: "src2"}, set(), {2: cu.REASON_CENSOR})
         assert state[2] == (cu.REASON_CENSOR, n)
-    state = cu.update_failed(d, {2: "src2"}, set(), {2: cu.REASON_OVERLOAD})   # 사유가 바뀌면 처음부터
-    assert state[2] == (cu.REASON_OVERLOAD, 1)
+    state = cu.update_failed(d, {2: "src2"}, set(), {2: cu.REASON_OVERLOAD})   # 서버 혼잡은 검열 연속 횟수를 지우지 않는다
+    assert state[2] == (cu.REASON_CENSOR, 3)
+    state = cu.update_failed(d, {2: "src2"}, set(), {2: cu.REASON_OTHER})      # 다른 사유로 바뀌면 처음부터
+    assert state[2] == (cu.REASON_OTHER, 1)
     state = cu.update_failed(d, {2: "바뀐 원문"}, set(), {2: cu.REASON_OVERLOAD})  # 원문이 바뀌어도 처음부터
     assert state[2] == (cu.REASON_OVERLOAD, 1)
     assert cu.load_failed_reasons(d) == {2: (cu.REASON_OVERLOAD, 1)}

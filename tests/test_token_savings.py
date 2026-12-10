@@ -135,7 +135,10 @@ def test_block_split_stops_at_block_depth(gemini_keys, monkeypatch):
     chunk = "".join(f"これは{i}行目の文章です。\n" for i in range(64))
     text, _, ignore = _translate(chunk, logs)
     assert not ignore and text  # 원문 유지로 끝난다
-    split_depths = {int(l.split("] [")[1].split("]")[0]) for l in logs if "청크 분할 처리" in l}
+    split_depths = {int(l.split("] [")[1].split("]")[0].split("-")[0]) for l in logs if "청크 분할 처리" in l}
+    assert any("] [1-a] " in l for l in logs) and any("] [1-b] " in l for l in logs)   # 형제 조각을 로그에서 구분한다
+    # 분할 한계 단계에서는 '-> 청크 분할'이라고 쓰지 않는다
+    assert not any(f"] [{chunk_translator.BLOCK_SPLIT_MAX_DEPTH}-" in l and l.endswith("-> 청크 분할") for l in logs)
     assert max(split_depths) == chunk_translator.BLOCK_SPLIT_MAX_DEPTH - 1
     assert any("차단 분할 한계" in l for l in logs)
 

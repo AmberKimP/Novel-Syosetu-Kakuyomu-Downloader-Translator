@@ -242,3 +242,57 @@ def test_overload_pause_set_while_waiting_for_slot_is_respected(env, monkeypatch
     assert text and len(sent) == 1
     assert waits and 29 <= waits[0] <= 30
     assert not any("시도 2/3" in l for l in logs)
+
+
+# ---- 로그 정리 ----
+def test_reply_preview_shows_japanese_part():
+    text = "한국어로 시작하는 응답입니다 " * 10 + "これは翻訳されていない日本語の文章です。" * 3
+    p = ct._reply_preview(text)
+    assert "일본어:" in p and "これは" in p
+    assert "일본어:" not in ct._reply_preview("한국어만 있는 응답입니다 " * 10)
+
+
+def test_depth_tag():
+    assert ct._depth_tag(0) == "0" and ct._depth_tag(2, "ab") == "2-ab"
+
+
+def test_glossary_line_logged_once_across_retries(env, monkeypatch):
+    logs, sent = [], []
+
+    async def fake_send(message, setting=None):
+        sent.append(message)
+        src = message.split("\n", 1)[1]
+        # 첫 응답은 일본어 그대로(조건 미달 → 재시도), 다음부터 번역
+        bad = _ko_of(src) + "これは日本語の長い文章の行です。彼は静かに走り出した。\n" * 2   # 일부만 번역: 같은 조각으로 재시도
+        return AiResponse(bad if len(sent) == 1 else _ko_of(src))
+    monkeypatch.setattr(config.ai_route, "send_text", fake_send)
+    asyncio.run(ct.translate_chunk_safe_async(
+        _jp_lines(4), "gemini-3.5-flash-lite", None, _RL(), max_retries=3,
+        ai_target=AiTarget.GEMINI, log_callback=logs.append, dicts={"日本語": "일본어"}))
+    assert len(sent) == 2 and any("-> 재시도" in l for l in logs)
+    # 조각마다(같은 단계·같은 조각 표시) 한 번만: 재시도해도 다시 찍지 않는다
+    tags = [l.split("] [")[1].split("]")[0] for l in logs if "용어집 사용" in l]
+    assert tags and len(tags) == len(set(tags))
+
+
+def test_plan_summary_counts_reusable_chunks(tmp_path):
+    ai_dir = str(tmp_path)
+    src_ok, src_bad, src_new = "原文一。\n", "原文二。\n", "原文三。\n"
+    cu.write_chunk_cache(f"{ai_dir}/1.txt", "번역 하나", src_ok)
+    cu.write_chunk_cache(f"{ai_dir}/2.txt", "原文二のまま残った日本語です。", src_bad)
+    items = [pipeline.TranslationItem(idx=i, source_text=s, check_disk_cache=True)
+             for i, s in ((1, src_ok), (2, src_bad), (3, src_new))]
+    items.append(pipeline.TranslationItem(idx=4, orig_text="原文四。\n", pre_translated="캐시"))
+    logs = []
+    pipeline._log_plan_summary(ai_dir, items, logs.append, None)
+    assert logs == ["번역 계획: 청크 4개 = 화 캐시 1개 + 저장된 청크 재사용 1개 + 실제 번역 2개"]
+
+
+
+def test_chunk_log_ui_reads_new_chunk_tag():
+    """실패 줄의 청크 표시가 '[27번 청크 (번역 로그 번호 72)]'로 바뀌어도 청크 카드(전체 번호 72)를 찾는다."""
+    from UI.trans_view.chunk_log_ui import ChunkBoardWidget
+    ext = ChunkBoardWidget._extract_chunk_idx   # self를 쓰지 않는다
+    assert ext(None, "[작품] └ [27번 청크 (번역 로그 번호 72)] [m] 번역 최종 실패: x") == 72
+    assert ext(None, "[작품] └ [27번 청크] [m] 번역 최종 실패: x") == 27
+    assert ext(None, "[72 - m] [2-ab] [시도 1/3] -> 성공: 완료") == 72

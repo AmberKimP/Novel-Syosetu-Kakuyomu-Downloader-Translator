@@ -176,6 +176,11 @@ def update_failed(ai_dir, failed_now, ok_now, reasons_now=None):
         idx, sha = int(idx), _sha1(src)
         reason = reasons_now.get(idx, REASON_OTHER)
         prev = reasons.get(idx)
+        if (reason == REASON_OVERLOAD and prev is not None and prev[0] == REASON_CENSOR
+                and failed.get(idx) == sha):
+            # 검열로 막히던 청크가 이번엔 서버 혼잡으로 끝났다: 원문 문제는 그대로이니 검열 연속 횟수를 지운 채 1로 되돌리지 않는다
+            failed[idx] = sha
+            continue
         same = prev is not None and prev[0] == reason and failed.get(idx) == sha
         reasons[idx] = (reason, prev[1] + 1 if same else 1)
         failed[idx] = sha

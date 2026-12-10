@@ -112,7 +112,8 @@ def test_chunk_logs_empty_after_censor(gemini_keys, monkeypatch):
         AiResponse("", reason="입력 차단: PROHIBITED_CONTENT"),
         AiResponse("", reason="출력 중단: SAFETY"),
     ])
-    assert any("검열 후에도 응답 비어있음 (사유: 출력 중단: SAFETY) -> 청크 분할" in l for l in logs)
+    # 짧은 청크(2줄 이하)는 더 나눌 수 없다: '청크 분할'이라고 쓰지 않는다
+    assert any("검열 후에도 응답 비어있음 (사유: 출력 중단: SAFETY) -> 더 나눌 수 없음 (분할 한계)" in l for l in logs)
 
 
 def test_chunk_without_reason_logs_as_before(gemini_keys, monkeypatch):

@@ -86,10 +86,24 @@ def _short_err(e, limit=160):
     return text[:limit] + ('…' if len(text) > limit else '')
 
 
+_KANA_RUN = re.compile(r'[\u3040-\u30ff]{2,}')
+
+
 def _reply_preview(text, limit=80):
-    """실패한 응답을 로그에 남길 짧은 문구: 길이와 앞부분 (한글 0%·일어 0% 응답의 실제 내용을 알 수 있게)."""
+    """실패한 응답을 로그에 남길 짧은 문구: 길이와 앞부분, 앞부분 뒤에 일본어가 남았으면 그 부분도
+    (앞부분만 한국어라 '한글 4%'가 왜 나왔는지 로그로 알 수 없던 문제)."""
     t = ' '.join(str(text or '').split())
-    return f'[응답 {len(str(text or ""))}자: "{t[:limit]}{"…" if len(t) > limit else ""}"]'
+    out = f'[응답 {len(str(text or ""))}자: "{t[:limit]}{"…" if len(t) > limit else ""}"'
+    m = _KANA_RUN.search(t, limit)
+    if m and not _KANA_RUN.search(t[:limit]):
+        start = max(limit, m.start() - 10)
+        out += f' / {start}자째부터 일본어: "{t[start:start + 50]}…"'
+    return out + ']'
+
+
+def _depth_tag(depth, piece_path=''):
+    """로그의 분할 단계 표시: 나눈 조각이면 어느 쪽인지(a=앞, b=뒤)를 붙인다. 예: 2-ab = 앞 조각의 뒤 조각."""
+    return f'{depth}-{piece_path}' if piece_path else f'{depth}'
 
 
 _CENSOR_FINISH = ('SAFETY', 'RECITATION', 'PROHIBITED', 'BLOCKLIST', 'SPII')
@@ -153,7 +167,7 @@ async def _sleep_unless_stopped(seconds, check, check_i):
         if left <= 0:
             return True
         await asyncio.sleep(min(1.0, left))
-from .validator import validate_translation_ratios, reset_or_retry_censor
+from .validator import validate_translation_ratios, reset_or_retry_censor, LENIENT_MIN_KO, LENIENT_MAX_JP
 from .new_terms import split_new_terms
 
 _QUOTA_ID_RE = re.compile(r"""['"]quotaId['"]\s*:\s*['"]([^'"]+)['"]""")
@@ -226,7 +240,7 @@ async def _wait_budget(ai_target, prefix_log, log_callback, check, check_i):
         await asyncio.sleep(1.0)
 
 
-def _build_chunk_system_prompt(current_chunk, masked_chunk, raw, expected_img_count, is_censored, dicts, log_callback, prefix_log, check_i, term_collector=None):
+def _build_chunk_system_prompt(current_chunk, masked_chunk, raw, expected_img_count, is_censored, dicts, log_callback, prefix_log, check_i, term_collector=None, log_glossary=True):
     """청크 번역용 시스템 프롬프트.
 
     순서: 고정 지침 -> 사용자 지정 지침 -> 조건부 규칙 -> 용어집(청크마다 바뀜).
@@ -267,7 +281,7 @@ def _build_chunk_system_prompt(current_chunk, masked_chunk, raw, expected_img_co
             glossary_log = ', '.join(glossary_value.splitlines())
             if len(glossary_log) > 40:
                 glossary_log = glossary_log[:40] + '...'
-            if log_callback and not (check_i and check_i()):
+            if log_glossary and log_callback and not (check_i and check_i()):
                 log_callback(f'{prefix_log} 용어집 사용: {glossary_log}')
 
     return system_prompt
@@ -282,7 +296,8 @@ async def translate_chunk_safe_async(chunk, *args, raw=False, **kwargs):
         if cached is not None:
             log_callback, check_i = kwargs.get('log_callback'), kwargs.get('check_i')
             if log_callback and not (check_i and check_i()):
-                log_callback(f"[{kwargs.get('chunk_idx', 0)} - {kwargs.get('model_name', '')}] [{kwargs.get('depth')}] "
+                log_callback(f"[{kwargs.get('chunk_idx', 0)} - {kwargs.get('model_name', '')}] "
+                             f"[{_depth_tag(kwargs.get('depth'), kwargs.get('piece_path', ''))}] "
                              f'지난 실행에서 번역해 둔 조각 사용 ({len(chunk.splitlines())}줄, 다시 요청하지 않음)')
             return cached, len(chunk.splitlines()), False
     if raw:
@@ -322,12 +337,15 @@ async def _translate_chunk_core(
     concurrency=4,
     session_id=None,
     term_collector=None,
-    piece_dir=None
+    piece_dir=None,
+    piece_path=''
 ):
-    """piece_dir: 조각 저장소 폴더(chunk_utils.PIECES_DIR). 주면 지난 실행에서 성공한 조각과 나눈 위치를 다시 쓰고,
+    """piece_path: 나눈 조각의 위치(a=앞, b=뒤를 단계마다 이어 붙인 것). 로그에서 형제 조각을 구분한다.
+    piece_dir: 조각 저장소 폴더(chunk_utils.PIECES_DIR). 주면 지난 실행에서 성공한 조각과 나눈 위치를 다시 쓰고,
     이번에 청크가 실패하면 성공한 조각을 남긴다."""
     if dicts is None:
         dicts = {}
+    dtag = _depth_tag(depth, piece_path)
     if max_retries is None:
         try:
             max_retries = max(1, min(20, int(config.MAX_RETRIES)))
@@ -340,7 +358,7 @@ async def _translate_chunk_core(
 
     if _is_stopped(check, check_i):
         if log_callback and not (check_i and check_i()):
-            log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 중지: 번역 시작 전 작업 중지')
+            log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] 중지: 번역 시작 전 작업 중지')
         return None, 0, True
 
     force_split = br_start > 0
@@ -353,7 +371,7 @@ async def _translate_chunk_core(
 
     if not force_split and resume_mid is None and get_japanese_ratio(chunk) < 0.03:
         if log_callback and not (check_i and check_i()):
-            log_callback(f'[{chunk_idx} - {model_name}] [{depth}] [시도 0] 원문의 일본어 비율이 너무 낮아 번역 생략')
+            log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] [시도 0] 원문의 일본어 비율이 너무 낮아 번역 생략')
         return chunk, len(lines), False
 
     img_tags = config.IMG_TAG_PATTERN.findall(chunk)
@@ -393,11 +411,18 @@ async def _translate_chunk_core(
     got_response = True    # 직전 회차에 실제 응답을 받았는가(세분화 검열 시도 횟수는 응답이 있을 때만 센다)
     last_reply_empty = False  # 마지막 응답이 빈 응답(검열 차단)이었는가: 시도를 다 써서 실패해도 검열 차단으로 분류한다
     cur_thinking_budget = thinking_budget
+    glossary_logged = False
+
+    def _block_next():
+        """검열로 비어 온 응답 다음 동작 문구: 더 나눌 수 없으면 분할한다고 쓰지 않는다."""
+        if depth >= BLOCK_SPLIT_MAX_DEPTH or len(lines) <= 2 or depth >= max_split_depth:
+            return '더 나눌 수 없음 (분할 한계)'
+        return '청크 분할'
 
     while not force_split and resume_mid is None:
         if _is_stopped(check, check_i):
             if log_callback and not (check_i and check_i()):
-                log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 중지: 다음 API 요청을 실행하지 않습니다.')
+                log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] 중지: 다음 API 요청을 실행하지 않습니다.')
             return None, 0, True
 
         # 다른 청크가 서버 혼잡으로 걸어 둔 이 AI 공용 대기도 따른다
@@ -415,15 +440,15 @@ async def _translate_chunk_core(
         if is_censored and config.USE_ADVANCED_CENSOR:
             if censor_attempt >= max_censor_attempts:
                 if log_callback and not (check_i and check_i()):
-                    log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 세분화 검열 {max_censor_attempts}회 재시도 모두 실패 -> 분할 처리로 전환')
+                    log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] 세분화 검열 {max_censor_attempts}회 재시도 모두 실패 -> 분할 처리로 전환')
                 break
             censor_attempt += 1
-            prefix_log = f'[{chunk_idx} - {model_name} - 세분화검열] [{depth}] [검열 시도 {censor_attempt}/{max_censor_attempts}]'
+            prefix_log = f'[{chunk_idx} - {model_name} - 세분화검열] [{dtag}] [검열 시도 {censor_attempt}/{max_censor_attempts}]'
         else:
             if attempt > max_retries:
                 break
             censored_label = '검열' if is_censored else ''
-            prefix_log = f'[{chunk_idx} - {model_name}{(" - " + censored_label) if censored_label else ""}] [{depth}] [시도 {attempt}/{max_retries}]'
+            prefix_log = f'[{chunk_idx} - {model_name}{(" - " + censored_label) if censored_label else ""}] [{dtag}] [시도 {attempt}/{max_retries}]'
 
         cur_used_key = config.get_active_key(ai_target)
         response = None
@@ -453,8 +478,10 @@ async def _translate_chunk_core(
 
                 system_prompt = _build_chunk_system_prompt(
                     current_chunk, masked_chunk, raw, expected_img_count,
-                    is_censored, dicts, log_callback, prefix_log, check_i, term_collector
+                    is_censored, dicts, log_callback, prefix_log, check_i, term_collector,
+                    log_glossary=not glossary_logged,   # 재시도마다 같은 줄을 다시 찍지 않는다
                 )
+                glossary_logged = True
 
                 setting = {
                     "ai_target": ai_target,
@@ -745,7 +772,7 @@ async def _translate_chunk_core(
                 if log_callback and not (check_i and check_i()):
                     log_callback(
                         f'{prefix_log} 경고: 번역 조건 미달 '
-                        f'(한글: {ko_ratio:.2f}% [기준 {min_ko_ratio}%], 일어: {jp_ratio:.2f}% [기준 <{max_jp_ratio}%]) '
+                        f'(한글: {ko_ratio:.2f}% [기준 {min_ko_ratio}%], 일어: {jp_ratio:.2f}% [기준 <{max_jp_ratio}%, 한글 {LENIENT_MIN_KO:g}% 이상이면 <{LENIENT_MAX_JP:g}%]) '
                         f'{_reply_preview(res_text)} -> {"번역되지 않은 응답이라 바로 청크 분할" if untranslated else "재시도"}'
                     )
                 if untranslated:
@@ -762,19 +789,19 @@ async def _translate_chunk_core(
 
                 if isno_x:
                     if log_callback and not (check_i and check_i()):
-                        log_callback(f'{prefix_log} 경고: API 응답이 비어있음{why} -> 검열 우회 설정으로 즉시 분할 실행')
+                        log_callback(f'{prefix_log} 경고: API 응답이 비어있음{why} -> 검열 우회 설정: {_block_next()}')
                     split_for_block = True
                     break
 
                 if is_censored:
                     if config.USE_ADVANCED_CENSOR:
                         if log_callback and not (check_i and check_i()):
-                            log_callback(f'{prefix_log} 경고: 세분화 검열 중에도 응답 비어있음{why} -> 청크 분할')
+                            log_callback(f'{prefix_log} 경고: 세분화 검열 중에도 응답 비어있음{why} -> {_block_next()}')
                         split_for_block = True
                         break
                     else:
                         if log_callback and not (check_i and check_i()):
-                            log_callback(f'{prefix_log} 경고: 검열 후에도 응답 비어있음{why} -> 청크 분할')
+                            log_callback(f'{prefix_log} 경고: 검열 후에도 응답 비어있음{why} -> {_block_next()}')
                         attempt += 1
                         split_for_block = True
                         break
@@ -847,13 +874,13 @@ async def _translate_chunk_core(
 
     if _is_stopped(check, check_i):
         if log_callback and not (check_i and check_i()):
-            log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 중지: 분할 작업을 실행하지 않습니다.')
+            log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] 중지: 분할 작업을 실행하지 않습니다.')
         return None, 0, True
 
     if last_exc is not None and (len(lines) <= 2 or depth >= max_split_depth or (depth >= 1 and not split_for_length)):
         # 응답 없이 예외로만 실패: 일본어 원문을 성공처럼 돌려주지 않는다. (원인 모를 예외는 한 번만 나눠 본다)
         if log_callback and not (check_i and check_i()):
-            log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 오류: 재시도·분할로도 실패 ({_err_text(last_exc)}) -> 번역 실패로 남깁니다')
+            log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] 오류: 재시도·분할로도 실패 ({_err_text(last_exc)}) -> 번역 실패로 남깁니다')
         raise ChunkFailedError(f'청크 번역 실패: {_err_text(last_exc)}')
 
     at_limit = resume_mid is None and (len(lines) <= 2 or depth >= max_split_depth)
@@ -865,10 +892,10 @@ async def _translate_chunk_core(
         jp_chars = len(JP_PATTERN.findall(chunk))
         if jp_chars <= KEEP_ORIGINAL_MAX_JP_CHARS:
             if log_callback and not (check_i and check_i()):
-                log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 경고: {why} -> 짧은 조각(일본어 {jp_chars}자)이라 원문 유지. 남은 일본어는 일본어 검사로 고칠 수 있습니다')
+                log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] 경고: {why} -> 짧은 조각(일본어 {jp_chars}자)이라 원문 유지. 남은 일본어는 일본어 검사로 고칠 수 있습니다')
             return chunk, len(lines), False
         if log_callback and not (check_i and check_i()):
-            log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 오류: {why} -> 번역 실패로 남깁니다 (원문 유지 안 함, 다시 실행하면 이 청크를 재번역)')
+            log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] 오류: {why} -> 번역 실패로 남깁니다 (원문 유지 안 함, 다시 실행하면 {"성공한 조각은 두고 이 부분만 다시 요청" if depth and piece_dir else "이 청크를 다시 번역"})')
         err_cls = CensorBlockedError if (split_for_block or last_reply_empty) else ChunkFailedError
         raise err_cls(f'청크 번역 실패: {why}')
 
@@ -896,7 +923,7 @@ async def _translate_chunk_core(
         else:
             split_type = "[검증 실패: 분할]"
         log_callback(
-            f'[{chunk_idx} - {model_name}] [{depth}] {split_type} '
+            f'[{chunk_idx} - {model_name}] [{dtag}] {split_type} '
             f'청크 분할 처리 (전반부 {mid}줄, 후반부 {len(lines)-mid}줄)'
         )
 
@@ -923,7 +950,8 @@ async def _translate_chunk_core(
             concurrency=concurrency,
             session_id=session_id,
             term_collector=term_collector,
-            piece_dir=piece_dir
+            piece_dir=piece_dir,
+            piece_path=piece_path + 'a'
         )
     )
 
@@ -950,7 +978,8 @@ async def _translate_chunk_core(
             concurrency=concurrency,
             session_id=session_id,
             term_collector=term_collector,
-            piece_dir=piece_dir
+            piece_dir=piece_dir,
+            piece_path=piece_path + 'b'
         )
     )
 
