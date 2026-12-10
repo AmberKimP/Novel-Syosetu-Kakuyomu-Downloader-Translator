@@ -233,15 +233,26 @@ class DownloadBottomBar(QFrame):
         self.queue_lbl.setFixedWidth(75)
         self.queue_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
+        # 지금 받는 작품만 중지한다 (대기 중인 작품은 이어서 받는다)
+        self.stop_btn = QPushButton("중지")
+        self.stop_btn.setToolTip("지금 받는 작품의 다운로드를 중지합니다. 이미 받은 화는 백업에 남습니다.")
+        self.stop_btn.setProperty(ui_codes.LAST, True)  # 뒤에 추가한 버튼: 기존 UI 코드 번호를 밀지 않는다
+
         layout.addWidget(self.title_lbl, 2)
         layout.addWidget(self.progress_bar, 3)
         layout.addWidget(self.progress_lbl)
         layout.addWidget(self.queue_lbl)
+        layout.addWidget(self.stop_btn)
 
     def set_task_info(self, title_text, start, end):
+        self.stop_btn.setEnabled(True)
         self.title_lbl.setText(f"{title_text} ({start}~{end}화)")
         self.progress_lbl.setText("0.0%")
         self.progress_bar.setValue(0)
+
+    def set_stopping(self):
+        self.stop_btn.setEnabled(False)
+        self.progress_lbl.setText("중지 중…")
 
     def update_progress(self, text, val=None):
         self.progress_lbl.setText(text)

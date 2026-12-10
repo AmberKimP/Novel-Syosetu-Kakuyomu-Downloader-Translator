@@ -1,4 +1,3 @@
-from system.data import load_data, save_data
 from system.load_save import update_data
 
 def normalize_site_url(url):
@@ -61,22 +60,38 @@ def filter_and_sort_rows(rows, search_query, sort_mode, only_remaining, pinned_r
 
     return visible
 
+def unique_title(existing, title):
+    """목록에 이미 있는 제목이면 '제목 (2)', '제목 (3)' … 처럼 겹치지 않는 이름을 돌려준다."""
+    if title not in existing:
+        return title
+    n = 2
+    while f"{title} ({n})" in existing:
+        n += 1
+    return f"{title} ({n})"
+
 def save_novel_entry(title, url):
-    data = load_data()
-    if "list" not in data:
-        data["list"] = {}
-    data["list"][title] = {
-        "src": url,
-        "down": "",
-        "down_time": "0"
-    }
-    save_data(data)
+    """작품을 목록에 넣는다. 같은 제목이 이미 있으면 덮지 않고 접미사를 붙인다 (리뷰 H5).
+    실제로 저장한 제목을 돌려준다."""
+    saved = {}
+
+    def mutate(data):
+        lst = data.setdefault("list", {})
+        key = unique_title(lst, title)
+        lst[key] = {
+            "src": url,
+            "down": "",
+            "down_time": "0"
+        }
+        saved["title"] = key
+    update_data(mutate)
+    return saved["title"]
 
 def delete_novel_entry(title):
-    data = load_data()
-    if title in data.get("list", {}):
+    def mutate(data):
+        if title not in data.get("list", {}):
+            return False
         del data["list"][title]
-        save_data(data)
+    update_data(mutate)
 
 # ---------- 그룹 ----------
 DONE_GROUP = "완료"        # 완결이 확인되면 자동으로 들어가는 그룹. 이 그룹은 최신화 확인을 하지 않는다

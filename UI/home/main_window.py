@@ -1,3 +1,4 @@
+from collections import deque
 from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QMessageBox, QApplication
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QIcon
@@ -109,6 +110,10 @@ class MainWindow(QMainWindow):
 
     def _setup_services(self):
         self.download_manager = DownloadManager(self, self.bottom_bar)
+        self.bottom_bar.stop_btn.clicked.connect(self.download_manager.cancel_current)
+        self._title_worker = None   # 작품 추가 시 제목 조회 스레드
+        self._pending_add_urls = deque()   # 제목 조회 중에 들어온 추가 주소 (차례대로 처리)
+        self._closing = False
 
         self.refresh_timer = QTimer(self)
         self.refresh_timer.setSingleShot(True)
@@ -251,23 +256,46 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "알림", "이미 등록된 주소입니다.")
             self.main_address_edit.clear()
             return
+        if self._title_worker is not None:
+            # 앞 작품의 제목을 확인하는 중: 검색 창에서 추가한 주소는 끝난 뒤 차례대로 추가한다
+            if url != self._title_worker.site_url and url not in self._pending_add_urls:
+                self._pending_add_urls.append(url)
+            return
 
         self.main_address_edit.setEnabled(False)
         self.add_btn.setEnabled(False)
-        self.add_btn.setText("...")
-        QApplication.processEvents()
+        self.add_btn.setText("제목 확인 중…")
 
-        temp_row = AddressRowWidget(url, main_window=self)
-        title_text = temp_row.title_text
+        # 제목 조회는 네트워크(하멜른은 브라우저 우회까지)라 워커에서 한다 (리뷰 H6)
+        worker = thread_pyqt.TitleFetchThread(url)
+        worker.title_ready.connect(self._on_title_fetched)
+        self._title_worker = worker
+        worker.start()
 
-        save_novel_entry(title_text, url)
-
-        self.main_address_edit.clear()
+    def _on_title_fetched(self, url, title):
+        worker, self._title_worker = self._title_worker, None
+        if worker is not None:
+            worker.wait()
+        if self._closing:
+            return  # 종료 중: 추가하지 않는다
+        next_url = self._pending_add_urls.popleft() if self._pending_add_urls else None
+        if normalize_site_url(self.main_address_edit.text()) == url:
+            self.main_address_edit.clear()
         self.main_address_edit.setEnabled(True)
         self.add_btn.setEnabled(True)
         self.add_btn.setText("추가")
 
-        row = temp_row
+        from .row_widget import fallback_title
+        title = title or fallback_title(url)
+        # 같은 제목의 작품이 이미 있으면 '제목 (2)'로 저장된다
+        try:
+            title_text = save_novel_entry(title, url)
+        except OSError as e:
+            QMessageBox.warning(self, "저장 실패", f"작품을 목록에 저장하지 못했습니다.\n{e}")
+            self._continue_pending_add(next_url)
+            return
+
+        row = AddressRowWidget(url, title_text=title_text, main_window=self)
         row.setParent(self)
         row.del_btn.clicked.connect(lambda _, r=row: self.delete_row(r))
         row.status_updated.connect(self.apply_filter_and_sort)
@@ -296,7 +324,13 @@ class MainWindow(QMainWindow):
         self.scroll_area.target_scroll_value = 0
         self.scroll_area.verticalScrollBar().setValue(0)
 
+        self._continue_pending_add(next_url)
         QMessageBox.information(self, "완료", "주소가 성공적으로 추가되었습니다.")
+
+    def _continue_pending_add(self, next_url):
+        if next_url:
+            self.main_address_edit.setText(next_url)
+            QTimer.singleShot(0, self.add_address_row)
 
     def delete_row(self, row_widget):
         if self.newly_added_widget == row_widget:
@@ -318,6 +352,33 @@ class MainWindow(QMainWindow):
         if not self._confirm_stop_translation():
             event.ignore()
             return
+        if not self._confirm_stop_download():
+            event.ignore()
+            return
+        self._closing = True
+        self._pending_add_urls.clear()
+        # 아직 끝나지 않은 스레드가 있을 때 지금 끝내면 Qt 가 비정상 종료한다
+        # ("QThread: Destroyed while thread is still running"): 창만 숨기고, 다 끝나면 종료한다
+        running = self._running_threads()
+        if running:
+            event.ignore()
+            self.hide()
+            self._exit_waiting = set(running)
+            for t in running:
+                t.finished.connect(lambda t=t: self._on_exit_thread_finished(t), Qt.ConnectionType.QueuedConnection)
+            return
+        super().closeEvent(event)
+        self._shutdown_app()
+
+    def _on_exit_thread_finished(self, thread):
+        waiting = getattr(self, "_exit_waiting", set())
+        waiting.discard(thread)
+        thread.wait()   # finished 직후: 곧 끝난다
+        if not waiting and not getattr(self, "_shut_down", False):
+            self._shutdown_app()
+
+    def _shutdown_app(self):
+        self._shut_down = True
         thread_pyqt.STOP_CLICK = True
         self.click_watcher.stop()
         try:
@@ -325,8 +386,38 @@ class MainWindow(QMainWindow):
             PlaygroundModel.force_stop_all()
         except Exception:
             pass
-        super().closeEvent(event)
         QApplication.quit()
+
+    def _running_threads(self):
+        """종료 전에 끝나야 하는 스레드 중 아직 도는 것 (다운로드, 제목 조회)."""
+        threads = [self._title_worker, getattr(self.download_manager, "current_thread", None)]
+        out = []
+        for t in threads:
+            try:
+                if t is not None and t.isRunning():
+                    out.append(t)
+            except (RuntimeError, AttributeError):
+                pass
+        return out
+
+    def _confirm_stop_download(self):
+        """다운로드 중이면 종료 여부를 묻고, 종료하면 다운로드를 중지하고 스레드가 끝나기를 기다린다 (리뷰 H7)."""
+        if not self.download_manager.is_busy():
+            return True
+        ans = QMessageBox.question(
+            self, '종료 확인',
+            '다운로드가 진행 중입니다.\n다운로드를 중지하고 프로그램을 종료할까요?\n'
+            '(이미 받은 화는 백업에 남아, 다시 받을 때 빠르게 이어집니다)',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if ans != QMessageBox.StandardButton.Yes:
+            return False
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.download_manager.shutdown()
+        finally:
+            QApplication.restoreOverrideCursor()
+        return True
 
     def _confirm_stop_translation(self):
         """번역 중이면 종료 여부를 묻고, 종료하면 번역 스레드가 정리될 때까지 기다린다."""

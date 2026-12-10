@@ -51,10 +51,12 @@ class ClickWatcher(QObject):
 
 
 class DownloadThread(QThread):
-    finished_signal = Signal(bool, str)
+    # (성공 여부, 오류 메시지, 결과 dict: ok/failed/errors/last/out_txt — 실패면 None)
+    finished_signal = Signal(bool, str, object)
 
     def __init__(self, site_url, start, end, label, title, act_massage, raw_title):
         super().__init__()
+        self.cancel_event = threading.Event()
         self.site_url = site_url
         self.start_num = start
         self.end_num = end
@@ -65,10 +67,37 @@ class DownloadThread(QThread):
 
     def run(self):
         try:
-            DOWN.downin.Download(self.site_url, self.start_num, self.end_num, self.label, self.title, self.raw_title, self.act_massage)
-            self.finished_signal.emit(True, "")
+            result = DOWN.downin.Download(self.site_url, self.start_num, self.end_num, self.label, self.title,
+                                          self.raw_title, self.act_massage, cancel_event=self.cancel_event)
+            self.finished_signal.emit(True, "", result)
         except Exception as e:
-            self.finished_signal.emit(False, str(e))
+            # 중지면 결과에 cancelled 를 담아 오류 창을 띄우지 않게 한다
+            self.finished_signal.emit(False, str(e), {"cancelled": True} if self.cancel_event.is_set() else None)
+
+    def cancel(self):
+        """다운로드를 중지한다. 요청 중인 화가 끝나기를 기다리지 않고 곧 finished_signal 이 온다."""
+        self.cancel_event.set()
+
+
+class TitleFetchThread(QThread):
+    """작품 추가 시 제목 조회(사이트 요청 + Papago 번역)를 GUI 스레드 밖에서 한다 (리뷰 H6).
+    하멜른은 403 이면 브라우저 우회까지 하므로 GUI 스레드에서 하면 창이 멈춘다."""
+    # (주소, 제목 — 실패면 빈 문자열)
+    title_ready = Signal(str, str)
+
+    def __init__(self, site_url):
+        super().__init__()
+        self.site_url = site_url
+
+    def run(self):
+        try:
+            title = (DOWN.downin.CheckTitle(self.site_url) or "").strip()
+        except Exception as e:
+            print(f"제목 확인 실패 ({self.site_url}): {e}")
+            title = ""
+        if title == "error":
+            title = ""
+        self.title_ready.emit(self.site_url, title)
 
 
 class EpubConvertThread(QThread):

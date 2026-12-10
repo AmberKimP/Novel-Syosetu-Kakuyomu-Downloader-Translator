@@ -19,6 +19,8 @@ _RANGE_RE = re.compile(r'\s*[_|｜]\s*\d+\s*[~〜～\-]\s*\d+\s*$')
 # 한 화만 받은 경우: '작품 _ 5', '작품 | 5' (밑줄은 앞뒤 공백이 있을 때만 — '작품_2' 같은 제목 보호)
 _SINGLE_RE = re.compile(r'(?:\s+_\s+|\s*[|｜]\s*)\d+\s*$')
 _SUFFIX_RE = re.compile(r'(?:\s*_(?:번역|복원))+\s*$')
+# 중간에 빠진 화가 있는 다운로드 파일 표시: '작품 (일부 누락) _ 1 ~ 100'
+_PARTIAL_RE = re.compile(r'\s*\(일부 누락\)\s*$')
 
 
 def strip_range(title):
@@ -33,6 +35,7 @@ def strip_range(title):
         t = _SUFFIX_RE.sub('', t)
         t = _RANGE_RE.sub('', t)
         t = _SINGLE_RE.sub('', t).strip()
+        t = _PARTIAL_RE.sub('', t)
     return t or original
 
 

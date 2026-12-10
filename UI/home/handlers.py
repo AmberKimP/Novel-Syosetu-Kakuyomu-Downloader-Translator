@@ -7,6 +7,7 @@ import down.down as down
 import UI.trans_view as trans_view
 import system.data as data_iteam
 from system.data import load_data, save_data, open_folder
+from system.load_save import update_data
 import main.setting as setting_ui
 import main.update as update_ui
 import main.thread_pyqt as thread_pyqt
@@ -37,11 +38,12 @@ def init_system_config():
         trans_view.OUT = data["src"]
 
 def check_app_version(parent_window):
-    data = load_data()
-    vn = data.get("V", "")
-    if vn == "" or vn != V:
+    def mutate(data):
+        if data.get("V", "") == V:
+            return False
         data["V"] = V
-        save_data(data)
+        return True
+    if update_data(mutate):
         update = update_ui.UpdateView(parent_window)
         update.show()
 
@@ -56,7 +58,7 @@ def handle_settings_dialog(parent_window):
 
     if dialog.exec():
         new_settings = dialog.get_data()
-        data.update(new_settings)
+        data.update(new_settings)  # 아래 테마 비교용 (저장은 바뀐 키만 최신 데이터에 반영한다)
         setting_ui.export_env_settings(new_settings)
 
         selected_path = new_settings.get("src", "").strip()
@@ -69,7 +71,9 @@ def handle_settings_dialog(parent_window):
         down.downin.base_data.USE_RUBY = new_settings.get("USE_RUBY", False)
         down.downin.base_data.ORIGIN_NAME = new_settings.get("origin_name", False)
 
-        save_data(data)
+        # 대화상자를 연 동안 다운로드 기록·자동 추가 용어 등이 저장됐을 수 있다:
+        # 열 때 읽은 사본 전체가 아니라 설정 키만 최신 데이터에 반영한다 (리뷰 H4)
+        update_data(lambda d: d.update(new_settings))
 
         trans_view.trans_ai.CUSTOM_AI_PROMPT = new_settings.get("AI_PROMPT", "")
         trans_view.trans_ai.USE_ADVANCED_CENSOR = new_settings.get("CENSOR_ADVANCED", False)

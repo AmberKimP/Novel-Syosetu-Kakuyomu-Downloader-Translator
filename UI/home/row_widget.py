@@ -12,10 +12,12 @@ from PySide6.QtGui import QAction
 import down.down as down
 from app_state import state
 from system.data import load_data, save_data, open_folder
+from system.load_save import update_data
 import main.thread_pyqt as thread_pyqt
 from .dialogs import EditTitleDialog, EditTitleRawDialog, EditActDialog, DownloadDetailDialog
 from .list_service import DONE_GROUP, group_names, add_group, set_group, auto_mark_done, remember_total
 from UI import ui_codes
+from site_web.down.down import PARTIAL_MARK
 
 def find_downloaded_txt(title_text, raw_title, site_url=None, outfolder=None):
     """다운로드로 생성된 병합 txt 중 해당 작품의 가장 최근 파일 경로를 반환 (없으면 None)."""
@@ -37,11 +39,14 @@ def find_downloaded_txts(title_text, raw_title, outfolder=None):
     for t in (title_text, raw_title, clean_raw_title(raw_title or "")):
         t = (t or "").strip()
         if t:
-            prefixes.add(f"{sanitize(t)} _ ")
+            names = {sanitize(t)}
             try:
-                prefixes.add(f"{sanitize(down.downin.base_data.sanitize_file_name(t))} _ ")
+                names.add(sanitize(down.downin.base_data.sanitize_file_name(t)))
             except Exception:
                 pass
+            for n in names:
+                prefixes.add(f"{n} _ ")
+                prefixes.add(f"{n} {PARTIAL_MARK} _ ")   # 중간에 빠진 화가 있는 파일
 
     found = []
     for name in os.listdir(outfolder):
@@ -51,6 +56,18 @@ def find_downloaded_txts(title_text, raw_title, outfolder=None):
         if any(name.startswith(p) for p in prefixes):
             found.append(full)
     return found
+
+
+def fallback_title(site_url):
+    """제목을 못 가져왔을 때 쓸 임시 제목: 작품 코드, 모르면 주소."""
+    try:
+        from site_web.down.down import parse_site_info
+        code, _site = parse_site_info(site_url)
+        if code:
+            return str(code)
+    except Exception:
+        pass
+    return str(site_url).strip()
 
 
 class AddressRowWidget(QWidget):
@@ -86,9 +103,13 @@ class AddressRowWidget(QWidget):
             self.title_text = title_text
         else:
             try:
-                self.title_text = down.downin.CheckTitle(self.site_url)
-            except Exception:
-                self.title_text = "제목을 가져올 수 없습니다"
+                self.title_text = (down.downin.CheckTitle(self.site_url) or "").strip()
+            except Exception as e:
+                print(f"제목 확인 실패 ({self.site_url}): {e}")
+                self.title_text = ""
+            if not self.title_text or self.title_text == "error":
+                # 고정 문구를 쓰면 실패한 작품끼리 목록 키가 겹친다: 작품 코드(또는 주소)를 임시 제목으로
+                self.title_text = fallback_title(self.site_url)
 
         self.init_ui()
 
@@ -378,33 +399,50 @@ class AddressRowWidget(QWidget):
             if not new_title or new_title == self.title_text:
                 return
 
-            data = load_data()
-
-            if "list" in data and self.title_text in data["list"]:
-                item_data = data["list"].pop(self.title_text)
-                data["list"][new_title] = item_data
-
-            dictionary = data.get("dictionary", {})
-
-            if isinstance(dictionary, dict) and self.title_text in dictionary:
-                if new_title in dictionary:
-                    QMessageBox.warning(
-                        self,
-                        "알림",
-                        f"'{new_title}'의 용어집이 이미 존재합니다."
-                    )
-                    return
-                dictionary[new_title] = dictionary.pop(self.title_text)
-
-            data["dictionary"] = dictionary
-
-            # 작품 ID 용어집은 키가 그대로라 표시 이름만 바꾼다
+            old_title = self.title_text
             from glossary.glossary_key import work_key_from_url
             work_key = work_key_from_url(self.site_url)
-            titles = data.get("dictionary_titles")
-            if work_key and isinstance(titles, dict) and work_key in titles:
-                titles[work_key] = new_title
-            save_data(data)
+
+            def mutate(data):
+                if new_title in data.get("list", {}):
+                    return "title_exists"   # 다른 작품의 기록을 덮지 않는다 (리뷰 H5)
+                dictionary = data.get("dictionary", {})
+                if isinstance(dictionary, dict) and old_title in dictionary and new_title in dictionary:
+                    return "glossary_exists"
+
+                if "list" in data and old_title in data["list"]:
+                    data["list"][new_title] = data["list"].pop(old_title)
+
+                if isinstance(dictionary, dict) and old_title in dictionary:
+                    dictionary[new_title] = dictionary.pop(old_title)
+                data["dictionary"] = dictionary
+
+                # 작품 ID 용어집은 키가 그대로라 표시 이름만 바꾼다
+                titles = data.get("dictionary_titles")
+                if work_key and isinstance(titles, dict) and work_key in titles:
+                    titles[work_key] = new_title
+                return True
+
+            # 충돌이면 저장하지 않고(False), 경고 창은 저장 잠금 밖에서 띄운다
+            outcome = {}
+            def run(data):
+                outcome["r"] = mutate(data)
+                return outcome["r"] is True
+            update_data(run)
+            if outcome.get("r") == "title_exists":
+                QMessageBox.warning(
+                    self,
+                    "알림",
+                    f"'{new_title}' 작품이 이미 목록에 있습니다. 다른 제목을 입력해 주세요."
+                )
+                return
+            if outcome.get("r") == "glossary_exists":
+                QMessageBox.warning(
+                    self,
+                    "알림",
+                    f"'{new_title}'의 용어집이 이미 존재합니다."
+                )
+                return
 
             self.title_text = new_title
             self.title_lbl.setText(new_title)
@@ -423,11 +461,14 @@ class AddressRowWidget(QWidget):
             if not new_title or new_title == base:
                 return
 
-            data = load_data()
-            if "list" in data and self.title_text in data["list"]:
-                data["list"][self.title_text]["original_title"] = new_title
+            title = self.title_text
 
-            save_data(data)
+            def mutate(data):
+                item = data.get("list", {}).get(title)
+                if item is None:
+                    return False
+                item["original_title"] = new_title
+            update_data(mutate)
             self.title_raw_text = new_title
 
     def open_edit_act_massege_dialog(self):
@@ -435,12 +476,14 @@ class AddressRowWidget(QWidget):
 
         if dialog.exec():
             new_massage = dialog.get_new_massage()
-            data = load_data()
+            title = self.title_text
 
-            if "list" in data and self.title_text in data["list"]:
-                data["list"][self.title_text]["act_masseage"] = new_massage
-
-            save_data(data)
+            def mutate(data):
+                item = data.get("list", {}).get(title)
+                if item is None:
+                    return False
+                item["act_masseage"] = new_massage
+            update_data(mutate)
             self.act_massage = new_massage
 
     def open_browser(self):

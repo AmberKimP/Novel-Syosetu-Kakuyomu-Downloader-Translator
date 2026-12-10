@@ -31,6 +31,8 @@ def set_cached(src_text, dst_text):
     with sqlite3.connect(DB_FILE_TRANS) as conn:
         conn.execute("INSERT OR REPLACE INTO translations VALUES (?, ?)", (src_text, dst_text))
 
+PAPAGO_TIMEOUT = 10
+
 def Translator(text, cache=False):
     if cache:
         cached = get_cached(text)
@@ -49,7 +51,8 @@ def Translator(text, cache=False):
     }
 
     try:
-        response = session.post(url, data=payload)
+        # 응답이 없으면 무기한 기다리지 않는다 (작품 추가 시 제목 번역에 쓰인다, 리뷰 H6)
+        response = session.post(url, data=payload, timeout=PAPAGO_TIMEOUT)
         if response.status_code == 200:
             data = response.json()
             translated_text = data.get("translatedText")

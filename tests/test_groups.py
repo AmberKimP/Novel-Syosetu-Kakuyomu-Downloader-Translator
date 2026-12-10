@@ -23,7 +23,7 @@ def store(monkeypatch):
     save = lambda d: data.update(d)
     for mod in (ls, rw):
         monkeypatch.setattr(mod, "load_data", load, raising=False)
-    monkeypatch.setattr(ls, "save_data", save)
+    monkeypatch.setattr(ls, "save_data", save, raising=False)
 
     def update(mutator):
         res = mutator(data)
@@ -204,8 +204,7 @@ def test_download_manager_triggers_done_check(monkeypatch):
         check_done_after_download=lambda start, prev: calls.append(("check", start, prev)))
     mgr = dm.DownloadManager.__new__(dm.DownloadManager)
     mgr.current_task, mgr.process_next = {"x": 1}, lambda: None
-    monkeypatch.setattr(dm, "load_data", lambda: {"list": {}})
-    monkeypatch.setattr(dm, "save_data", lambda d: None)
+    monkeypatch.setattr(dm, "update_data", lambda f: f({"list": {}}))
     mgr.on_finished(True, "", {"start": "1", "end": "30", "title_text": "가", "row_widget": row, "site_url": ""})
     assert calls == ["info", ("check", "1", "0")]   # 받은 범위 시작과 그 전까지 받은 화를 넘긴다
 

@@ -11,6 +11,86 @@ from .media import MediaHandler
 from .utils import prepare_title_path
 
 
+class DownloadError(Exception):
+    """다운로드 전체가 실패했다 (목차 실패, 받을 화 없음, 병합할 파일 없음 등)."""
+
+
+class DownloadCancelled(DownloadError):
+    """사용자가 다운로드를 중지했다."""
+
+    def __init__(self, msg="다운로드를 중지했습니다."):
+        super().__init__(msg)
+
+
+def _cancelled(cancel_event):
+    return cancel_event is not None and cancel_event.is_set()
+
+
+class EpisodeHTTPError(Exception):
+    def __init__(self, status, retry_after=None):
+        super().__init__(f"HTTP status {status}")
+        self.status = status
+        self.retry_after = retry_after
+
+
+def _retry_after_seconds(res, cap=120.0):
+    """응답의 Retry-After(초 또는 HTTP 날짜)를 초로. 없거나 못 읽으면 None."""
+    try:
+        value = (getattr(res, "headers", None) or {}).get("Retry-After")
+    except Exception:
+        return None
+    if not value:
+        return None
+    value = str(value).strip()
+    try:
+        return max(0.0, min(float(value), cap))
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        from datetime import datetime, timezone
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, min((when - datetime.now(timezone.utc)).total_seconds(), cap))
+    except Exception:
+        return None
+
+
+def _record_error(progress_state, idx, reason):
+    lock = progress_state.get("lock")
+    errors = progress_state.setdefault("errors", {})
+    if lock:
+        with lock:
+            errors[idx] = reason
+    else:
+        errors[idx] = reason
+
+
+def contiguous_last(start, ok):
+    """start 부터 끊김 없이 성공한 마지막 화. start 부터 실패면 start - 1."""
+    done = set(ok)
+    last = start - 1
+    while last + 1 in done:
+        last += 1
+    return last
+
+
+def format_episode_ranges(nums, limit=20):
+    """[1,2,3,7,9,10] → '1~3, 7, 9~10'. 묶음이 limit 개를 넘으면 '외 N개'로 줄인다."""
+    nums = sorted(set(int(n) for n in nums))
+    groups = []
+    for n in nums:
+        if groups and n == groups[-1][1] + 1:
+            groups[-1][1] = n
+        else:
+            groups.append([n, n])
+    parts = [f"{a}" if a == b else f"{a}~{b}" for a, b in groups]
+    if len(parts) > limit:
+        return ", ".join(parts[:limit]) + f" 외 {len(parts) - limit}개 구간"
+    return ", ".join(parts)
+
+
 def strip_ruby_tags(text: str) -> str:
     if not text or "<ruby" not in text:
         return text
@@ -154,6 +234,31 @@ class BaseSite:
     def parse_episode_content(self, html: str, ep: dict, current_idx: int):
         raise NotImplementedError
 
+    # 재시도 정책 (테스트에서 바꿀 수 있게 클래스 속성으로 둔다)
+    RETRY_BACKOFF_CAP = 60.0       # 한 번 기다리는 최대 시간(초)
+    RETRY_TOTAL_LIMIT = 180.0      # 한 화에 재시도로 쓰는 최대 시간(초)
+    SERVER_BUSY_RETRIES = 6        # 429/503 은 일반 재시도와 따로 센다
+
+    @staticmethod
+    def _wait(seconds, cancel_event=None) -> bool:
+        """seconds 동안 기다린다. 중간에 중지되면 바로 돌아와 True."""
+        if cancel_event is None:
+            time.sleep(seconds)
+            return False
+        remaining = seconds
+        while remaining > 0:
+            if cancel_event.is_set():
+                return True
+            step = min(0.2, remaining)
+            time.sleep(step)
+            remaining -= step
+        return cancel_event.is_set()
+
+    def _backoff(self, n: int) -> float:
+        """n 번째 재시도 전 대기 시간: delay*10 에서 시작해 두 배씩, 상한 RETRY_BACKOFF_CAP."""
+        base = max(self.get_delay() * 10, 1.0)
+        return min(base * (2 ** max(0, n - 1)), self.RETRY_BACKOFF_CAP)
+
     def fetch_episode_common(
         self,
         title_path,
@@ -165,9 +270,15 @@ class BaseSite:
         total_count,
         progress_state,
         act_massage="",
-        max_retries=3
-    ):
+        max_retries=3,
+        cancel_event=None
+    ) -> bool:
+        """한 화를 받는다. 성공하면 True, 재시도를 다 써도 실패하거나 중지되면 False.
+        실패 사유는 progress_state["errors"][current_idx] 에 남긴다."""
         with sem:
+            if _cancelled(cancel_event):
+                _record_error(progress_state, current_idx, "중지됨")
+                return False
             use_ruby = self.base_data.USE_RUBY if self.base_data else (state.get("minedown_setting_USE_RUBY", "False") == "True")
             if EpisodeStorage.read_backup(
                 title_path, current_idx, trs_path, act_massage, total_count, progress_state, label_callback, print, use_ruby=use_ruby
@@ -175,13 +286,17 @@ class BaseSite:
                 return True
 
             delay = self.get_delay()
+            ep_name = ep.get("id", current_idx)
+            deadline = time.monotonic() + self.RETRY_TOTAL_LIMIT
+            attempt = 0        # 일반 오류 횟수
+            busy = 0           # 429/503 횟수
 
-            for attempt in range(max_retries):
+            while True:
                 session = self.create_session()
                 try:
                     res = self.request_episode(ep, session)
                     if res.status_code != 200:
-                        raise Exception(f"HTTP status {res.status_code}")
+                        raise EpisodeHTTPError(res.status_code, _retry_after_seconds(res))
 
                     subtitle, content_element, page_url = self.parse_episode_content(res.text, ep, current_idx)
                     if not content_element:
@@ -201,26 +316,41 @@ class BaseSite:
                     export_text = self.base_data.EXPORT_TEXT if self.base_data else False
                     body, body_raw = ContentParser.parse(content_element, export_text, use_ruby=use_ruby)
 
+                    if _cancelled(cancel_event):
+                        # 중지 뒤에는 지워지는 임시 폴더에 쓰지 않는다
+                        _record_error(progress_state, current_idx, "중지됨")
+                        return False
                     EpisodeStorage.save_episode(title_path, trs_path, current_idx, subtitle, body, body_raw, act_massage)
                     EpisodeStorage.update_progress(progress_state, total_count, label_callback)
 
                     wait_time = delay * 5 if has_downloaded_img else delay
-                    time.sleep(wait_time)
+                    self._wait(wait_time, cancel_event)
                     return True
 
                 except Exception as e:
-                    print(
-                        f"{self.site_name} 에피소드 다운로드 오류 ({ep.get('id', current_idx)}) [시도 {attempt + 1}/{max_retries}]: {e}"
-                    )
-                    if str(e) == "HTTP status 503":
-                        time.sleep(delay * 5)
-                        attempt -= 1
+                    if isinstance(e, EpisodeHTTPError) and e.status in (429, 503):
+                        busy += 1
+                        tries, limit = busy, self.SERVER_BUSY_RETRIES
+                        wait = e.retry_after if e.retry_after is not None else self._backoff(busy)
+                        wait = min(wait, self.RETRY_BACKOFF_CAP)
                     else:
-                        if attempt < max_retries - 1:
-                            time.sleep(delay * 10)
-                        else:
-                            print(f"{self.site_name} 에피소드 ({ep.get('id', current_idx)}) 최대 재시도 횟수 초과")
-                            return None
+                        attempt += 1
+                        tries, limit = attempt, max_retries
+                        wait = self._backoff(attempt)
+                    print(f"{self.site_name} 에피소드 다운로드 오류 ({ep_name}) [시도 {tries}/{limit}]: {e}")
+
+                    reason = None
+                    if tries >= limit:
+                        reason = f"{e} (재시도 {limit}회 초과)"
+                    elif time.monotonic() + wait > deadline:
+                        reason = f"{e} (재시도 시간 {int(self.RETRY_TOTAL_LIMIT)}초 초과)"
+                    if reason:
+                        print(f"{self.site_name} 에피소드 ({ep_name}) 다운로드 실패: {reason}")
+                        _record_error(progress_state, current_idx, reason)
+                        return False
+                    if self._wait(wait, cancel_event):
+                        _record_error(progress_state, current_idx, "중지됨")
+                        return False
                 finally:
                     session.close()
 
@@ -232,8 +362,16 @@ class BaseSite:
         trs_path: str,
         label,
         raw_title: str,
-        act_massage: str = ""
-    ) -> str:
+        act_massage: str = "",
+        cancel_event=None
+    ) -> dict:
+        """start~end 화를 받는다.
+
+        목차를 못 가져오거나 받을 화가 하나도 없으면 DownloadError.
+        그 밖에는 {"title", "ok": [화...], "failed": [화...], "missing": [화...], "errors": {화: 사유}} 를 돌려준다.
+        missing 은 목차에 없는 화 (end 가 실제 화 수보다 큰 경우 — 화 삭제 등). 받다가 실패한 화(failed)와 따로 센다.
+        cancel_event 가 켜지면 남은 화를 받지 않고 DownloadCancelled.
+        """
         total_count = end - start + 1
         session = self.create_session()
 
@@ -241,49 +379,64 @@ class BaseSite:
             book_title, episodes = self.get_novel_info(novel_code, session)
         except Exception as e:
             print(f"{self.site_name} 목차 가져오기 오류: {e}")
-            return novel_code
+            raise DownloadError(f"목차를 가져오지 못했습니다: {e}") from e
         finally:
             session.close()
 
+        if _cancelled(cancel_event):
+            raise DownloadCancelled()
         if not episodes:
             print(f"{self.site_name} 에피소드를 찾지 못했습니다.")
-            return book_title or novel_code
-
-        book_title, title_path = prepare_title_path(book_title, raw_title, self.base_data)
+            raise DownloadError("목차에서 에피소드를 찾지 못했습니다. (사이트 차단 또는 주소 오류일 수 있습니다)")
 
         start_idx = max(0, start - 1)
         end_idx = min(len(episodes), end)
         target_episodes = episodes[start_idx:end_idx]
+        if not target_episodes:
+            raise DownloadError(f"받을 화가 없습니다. (요청 {start}~{end}화, 목차 {len(episodes)}화)")
+
+        book_title, title_path = prepare_title_path(book_title, raw_title, self.base_data)
 
         sem = threading.Semaphore(self.get_concurrency_limit())
-        progress_state = {"done": 0, "lock": threading.Lock()}
-        label_callback = label.setText
+        progress_state = {"done": 0, "lock": threading.Lock(), "errors": {}}
+        results = {}
+
+        def label_callback(text):
+            # 중지된 뒤 늦게 끝난 화가 다음 작품의 진행률을 덮어쓰지 않게 한다
+            if not _cancelled(cancel_event):
+                label.setText(text)
+
+        def _run(ep, current_idx):
+            ok = False
+            try:
+                ok = bool(self.fetch_episode_common(
+                    title_path, sem, ep, current_idx, trs_path,
+                    label_callback, total_count, progress_state, act_massage,
+                    cancel_event=cancel_event
+                ))
+            except Exception as e:  # 예상 못 한 오류도 그 화의 실패로 남긴다
+                _record_error(progress_state, current_idx, str(e))
+            results[current_idx] = ok
 
         threads = []
         for idx, ep in enumerate(target_episodes):
             current_idx = idx + start
-            thread = threading.Thread(
-                target=self.fetch_episode_common,
-                args=(
-                    title_path,
-                    sem,
-                    ep,
-                    current_idx,
-                    trs_path,
-                    label_callback,
-                    total_count,
-                    progress_state,
-                    act_massage
-                ),
-                daemon=True
-            )
+            thread = threading.Thread(target=_run, args=(ep, current_idx), daemon=True)
             threads.append(thread)
             thread.start()
 
         for thread in threads:
-            thread.join()
+            # 중지되면 요청 중인 화(최대 요청 타임아웃)를 기다리지 않고 바로 돌아간다 (daemon 스레드)
+            while thread.is_alive() and not _cancelled(cancel_event):
+                thread.join(0.2)
+        if _cancelled(cancel_event):
+            raise DownloadCancelled()
 
-        return book_title or novel_code
+        errors = dict(progress_state["errors"])
+        missing = list(range(start + len(target_episodes), end + 1))  # 목차에 없는 화
+        ok = sorted(n for n, v in results.items() if v)
+        failed = sorted(n for n, v in results.items() if not v)
+        return {"title": book_title or novel_code, "ok": ok, "failed": failed, "missing": missing, "errors": errors}
 
     def get_new_number(self, novel_code: str, have_make: bool = False):
         raise NotImplementedError
