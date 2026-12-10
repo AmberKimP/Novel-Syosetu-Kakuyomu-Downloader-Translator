@@ -1,7 +1,8 @@
 """[18] 배치 번역: 작품 진행 기록(DATA/progress.json)을 보여 주고, 고른 작품의 다운로드 파일을 번역창(10)에 넣는다.
 
 - 각 작품 옆에 몇 화까지 받았는지(다운로드), 몇 화까지 번역했는지(번역)를 보여 준다.
-- 보기(기본: '추가 번역 가능'): 받은 화가 번역한 화보다 많은 작품만 / '번역 완료': 받은 화까지 다 번역한 작품만 /
+- 보기(기본: '추가 번역 가능'): 받은 화가 번역한 화보다 많거나 실패 청크가 남은 작품만 /
+  '번역 완료': 받은 화까지 다 번역했고 실패 청크도 없는 작품만 /
   '전체': 모든 작품.
 - '번역 오류': 번역할 때 실패로 남은 청크 수 (범위 폴더별 failed.json 합계). 같은 파일을 다시 번역하면 그 청크만 재번역한다.
 - '체크 항목 번역' / '전체 번역'(보이는 작품 중 추가 번역 가능한 것): 번역창에 파일을 넣는다.
@@ -37,12 +38,17 @@ VIEW_PENDING, VIEW_DONE, VIEW_ALL = 'pending', 'done', 'all'
 VIEWS = ((VIEW_PENDING, '추가 번역 가능'), (VIEW_DONE, '번역 완료'), (VIEW_ALL, '전체'))
 
 
+def needs_work(row):
+    """더 번역할 것이 있는가: 받은 화가 번역한 화보다 많거나, 실패로 남은 청크가 있다."""
+    return bool(row['pending']) or int(row.get('failed') or 0) > 0
+
+
 def row_visible(row, view):
     """이 보기에서 작품을 보여 주는가."""
     if view == VIEW_PENDING:
-        return bool(row['pending'])
+        return needs_work(row)
     if view == VIEW_DONE:
-        return bool(row['downloaded']) and not row['pending']
+        return bool(row['downloaded']) and not needs_work(row)
     return True
 
 
@@ -124,6 +130,8 @@ class BatchTranslateDialog(QDialog):
             self.table.setItem(i, COL_TRANS, self._num_item(trans))
             if r["pending"]:
                 state = f'추가 번역 가능 (+{r["downloaded"] - r["translated"]}화)'
+            elif r.get("failed"):
+                state = "번역 오류: 다시 번역 필요"
             elif r["downloaded"]:
                 state = "번역 완료"
             else:
@@ -178,7 +186,7 @@ class BatchTranslateDialog(QDialog):
                 and self.table.item(i, COL_CHECK).checkState() == Qt.CheckState.Checked]
 
     def visible_pending_rows(self):
-        return [r for i, r in enumerate(self._rows) if r["pending"] and not self.table.isRowHidden(i)]
+        return [r for i, r in enumerate(self._rows) if needs_work(r) and not self.table.isRowHidden(i)]
 
     # ---------- 번역 ----------
     def translate_checked(self):
@@ -199,12 +207,17 @@ class BatchTranslateDialog(QDialog):
         """이 작품에서 번역창에 넣을 다운로드 파일들."""
         from UI.home.row_widget import find_downloaded_txts
         paths = find_downloaded_txts(row["title"], row.get("original_title", ""))
-        return progress.pick_files(paths, row["translated"], row["downloaded"])
+        files = progress.pick_files(paths, row["translated"], row["downloaded"]) if row["pending"] else []
+        # 실패 청크가 남은 범위의 파일도 넣는다 (다시 번역하면 저장된 청크는 그대로 쓰고 실패한 청크만 다시 번역)
+        for p in progress.pick_retry_files(paths, row.get("failed_detail")):
+            if p not in files:
+                files.append(p)
+        return files
 
     def _send(self, rows):
         paths, missing, done = [], [], []
         for r in rows:
-            if not r["pending"]:
+            if not needs_work(r):
                 done.append(r["title"])  # 받은 화까지 이미 번역됨
                 continue
             files = self.files_for(r)

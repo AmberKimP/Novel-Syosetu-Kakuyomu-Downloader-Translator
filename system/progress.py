@@ -222,6 +222,32 @@ def pick_files(paths, translated, downloaded=0):
     return picked
 
 
+_FOLDER_RANGE_RE = re.compile(r'_(\d+)(?:\s*[~〜～\-]\s*(\d+))?_\d+$')
+
+
+def folder_range(folder):
+    """청크 폴더 이름 'ai_down_제목_51 ~ 78_10000' → (51, 78), 'ai_down_제목_50_10000' → (50, 50), 모르면 None."""
+    m = _FOLDER_RANGE_RE.search(str(folder or '').strip())
+    if not m:
+        return None
+    lo = int(m.group(1))
+    hi = int(m.group(2) or lo)
+    return (lo, hi) if 0 < lo <= hi else None
+
+
+def pick_retry_files(paths, failed_detail):
+    """실패 청크가 남은 청크 폴더를 만든 다운로드 파일들 (같은 범위의 파일). 다시 번역하면 실패한 청크만 다시 번역한다."""
+    wanted = [r for r in (folder_range(f) for f, _, _ in failed_detail or []) if r]
+    picked = []
+    for r in wanted:
+        same = [p for p in paths if file_range(p) == r]
+        if same:
+            p = max(same, key=os.path.getmtime)
+            if p not in picked:
+                picked.append(p)
+    return picked
+
+
 # ---------- 화 캐시에서 번역 진행 계산 ----------
 def cache_stats(work_dir):
     """화 캐시 폴더(trs/works/<작품>)에서 (작품 ID, 번역된 마지막 화, 번역된 화 개수, 책 제목)."""

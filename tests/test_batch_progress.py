@@ -226,3 +226,25 @@ def test_batch_dialog_error_column(pfile, tmp_path, monkeypatch):
         assert "번역 오류 1개" in d.summary_lbl.text()
     finally:
         d.deleteLater()
+
+
+# ---------- 실패 청크가 남은 작품 ----------
+def test_folder_range_and_retry_files(tmp_path):
+    assert progress.folder_range("ai_down_제목_1 ~ 225_10000") == (1, 225)
+    assert progress.folder_range("ai_down_제목_50_10000") == (50, 50)
+    assert progress.folder_range("ai_down_제목") is None
+    a = tmp_path / "제목 _ 1 ~ 225.txt"; a.write_text("x", encoding="utf-8")
+    b = tmp_path / "제목 _ 226 ~ 300.txt"; b.write_text("x", encoding="utf-8")
+    detail = [("ai_down_제목_1 ~ 225_10000", 3, "")]
+    assert progress.pick_retry_files([str(a), str(b)], detail) == [str(a)]
+
+
+def test_failed_work_needs_work_even_if_fully_translated():
+    from UI.trans_view import batch_dialog
+    done = {"pending": False, "failed": 0, "downloaded": 10}
+    failed = {"pending": False, "failed": 2, "downloaded": 10}
+    assert not batch_dialog.needs_work(done) and batch_dialog.needs_work(failed)
+    assert batch_dialog.row_visible(failed, batch_dialog.VIEW_PENDING)
+    assert not batch_dialog.row_visible(failed, batch_dialog.VIEW_DONE)
+    assert batch_dialog.row_visible(done, batch_dialog.VIEW_DONE)
+
