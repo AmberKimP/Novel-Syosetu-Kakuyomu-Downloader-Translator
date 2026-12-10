@@ -4,7 +4,7 @@ from PySide6.QtWidgets import (
     QDialog, QWidget, QLineEdit, QFrame, QMessageBox, QComboBox
 )
 from ai import AiRoute, AiTarget
-from system.load_save import load_data, save_data
+from system.load_save import load_data, save_data, SAVE_LOCK
 from .ui_factory import create_layout, create_button, create_label
 
 
@@ -322,11 +322,15 @@ class PlaygroundManagerDialog(QDialog):
             idx = 0
         self.selected_index = idx
 
-        data = load_data()
-        data[list_k] = self.profiles
-        data[idx_k] = self.selected_index
-        data[single_k] = self.profiles[self.selected_index]
-        save_data(data)
+        saved_ok = None
+        with SAVE_LOCK:
+            data = load_data()
+            data[list_k] = self.profiles
+            data[idx_k] = self.selected_index
+            data[single_k] = self.profiles[self.selected_index]
+            saved_ok = save_data(data)
+        if saved_ok is False:   # 경고 창은 저장 락 밖에서 (창이 떠 있는 동안 다른 저장이 막히지 않게)
+            QMessageBox.warning(self, "저장 실패", "프로필 선택을 파일에 저장하지 못했습니다. 이번 실행에만 적용됩니다.")
         self.accept()
 
     def get_current_api_data(self):

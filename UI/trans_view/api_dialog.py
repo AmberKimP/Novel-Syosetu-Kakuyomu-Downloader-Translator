@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
     QButtonGroup, QMessageBox, QFileDialog
 )
 from ai import AiRoute, AiTarget
-from system.load_save import load_data, save_data
+from system.load_save import load_data, save_data, SAVE_LOCK
 import trans.trans_ai as trans_ai
 from .ui_factory import create_layout, create_button, create_label, clear_layout
 from UI import ui_codes
@@ -239,11 +239,15 @@ class ApiManagerDialog(QDialog):
         self.api_keys = list(trans_ai.get_keys(self.ai_target))
         self.selected_index = trans_ai.get_active_index(self.ai_target)
 
-        data = load_data()
-        data[list_k] = self.api_keys
-        data[idx_k] = self.selected_index
-        data[single_k] = self.api_keys[self.selected_index] if (0 <= self.selected_index < len(self.api_keys)) else ""
-        save_data(data)
+        saved_ok = None
+        with SAVE_LOCK:
+            data = load_data()
+            data[list_k] = self.api_keys
+            data[idx_k] = self.selected_index
+            data[single_k] = self.api_keys[self.selected_index] if (0 <= self.selected_index < len(self.api_keys)) else ""
+            saved_ok = save_data(data)
+        if saved_ok is False:   # 경고 창은 저장 락 밖에서 (창이 떠 있는 동안 다른 저장이 막히지 않게)
+            QMessageBox.warning(self, "저장 실패", "API 키를 파일에 저장하지 못했습니다. 이번 실행에만 적용됩니다.")
         self.accept()
 
     def get_current_api_data(self):

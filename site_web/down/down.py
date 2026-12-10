@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from system.data import load_data
 from trans.trans import Translator
 from .base import SiteRegistry, DownloadError, DownloadCancelled, contiguous_last, format_episode_ranges
@@ -66,7 +67,16 @@ def Download(
         return _download_into(trs_path, handler, clean_site, site, start, end, label, title, raw_title, act_massage,
                               cancel_event)
     finally:
-        shutil.rmtree(trs_path, ignore_errors=True)
+        _remove_temp_dir(trs_path)
+
+
+def _remove_temp_dir(path, tries=3):
+    """임시 폴더를 지운다. 중지 직후 늦게 끝난 화가 파일을 쓰는 중이면 지우기가 실패하므로 잠시 뒤 다시 시도한다."""
+    for i in range(tries):
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.exists(path):
+            return
+        time.sleep(0.3 * (i + 1))
 
 def _download_into(trs_path, handler, clean_site, site, start, end, label, title, raw_title, act_massage,
                    cancel_event=None):

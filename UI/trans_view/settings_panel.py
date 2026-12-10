@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
 )
 from ai import AiRoute, AiTarget
 from UI import ui_codes
-from system.load_save import load_data, save_data, update_data
+from system.load_save import load_data, save_data, update_data, SAVE_LOCK
 import trans.trans_ai as trans_ai
 from trans.trans_ai_utils import inspect_json_japanese
 import trans.trans_check_jp as check_jp
@@ -436,20 +436,26 @@ class SettingsPanel(QTabWidget):
         self.pg_login_thread = None
         self.log_requested.emit(msg)
 
-        data = load_data()
         single_k, list_k, idx_k = AiRoute.get_storage_keys(target)
-        profiles = data.get(list_k, [])
-        if not isinstance(profiles, list) or not profiles:
-            profiles = [profile]
-        if profile not in profiles:
-            profiles.append(profile)
-        idx = profiles.index(profile)
+        saved_ok = None
+        with SAVE_LOCK:   # 번역 스레드의 용어 저장 등과 겹쳐 서로 덮어쓰지 않게
+            data = load_data()
+            profiles = data.get(list_k, [])
+            if not isinstance(profiles, list) or not profiles:
+                profiles = [profile]
+            if profile not in profiles:
+                profiles.append(profile)
+            idx = profiles.index(profile)
+
+            if success:
+                data[single_k] = profile
+                data[list_k] = profiles
+                data[idx_k] = idx
+                saved_ok = save_data(data)
+        if saved_ok is False:   # 경고 창은 저장 락 밖에서 (창이 떠 있는 동안 다른 저장이 막히지 않게)
+            QMessageBox.warning(self, "저장 실패", "로그인 프로필을 파일에 저장하지 못했습니다. 이번 실행에만 적용됩니다.")
 
         if success:
-            data[single_k] = profile
-            data[list_k] = profiles
-            data[idx_k] = idx
-            save_data(data)
             self.set_api_key(target, profile)
             self.update_api_status_display(target, len(profiles), idx)
             if self.model_panel:

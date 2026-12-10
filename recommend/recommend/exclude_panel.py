@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QLabel, QPushButton, QListWidgetItem, QListWidget, QMessageBox
 )
 from system.data import load_data, save_data
+from system.load_save import SAVE_LOCK
 from main.thread_pyqt import TitleTranslateWorker
 from .widgets import SmoothListWidget
 from UI import ui_codes
@@ -80,13 +81,15 @@ class ExcludedWorkItemWidget(QWidget):
             self.sub_title_lbl.setText(f"원제: {self.title}")
             self.sub_title_lbl.show()
 
-            data = load_data()
-            excluded = data.get("recommend_excluded", {})
-            if isinstance(excluded, dict) and self.key in excluded:
-                if isinstance(excluded[self.key], dict):
-                    excluded[self.key]["title_ko"] = translated
-                    data["recommend_excluded"] = excluded
-                    save_data(data)
+            with SAVE_LOCK:
+                data = load_data()
+                excluded = data.get("recommend_excluded", {})
+                if isinstance(excluded, dict) and self.key in excluded:
+                    if isinstance(excluded[self.key], dict):
+                        excluded[self.key]["title_ko"] = translated
+                        data["recommend_excluded"] = excluded
+                        if save_data(data) is False:
+                            print("제외 목록 저장 실패")
 
 
 class RecommendExcludedPanel(QWidget):
@@ -187,28 +190,38 @@ class RecommendExcludedPanel(QWidget):
 
         key = clean_url if clean_url else f"title:{clean_title or clean_title_ko}"
 
-        data = load_data()
-        excluded = data.get("recommend_excluded", {})
-        if not isinstance(excluded, dict):
-            excluded = {}
+        saved_ok = None
+        with SAVE_LOCK:
+            data = load_data()
+            excluded = data.get("recommend_excluded", {})
+            if not isinstance(excluded, dict):
+                excluded = {}
 
-        excluded[key] = {
-            "title": clean_title,
-            "title_ko": clean_title_ko,
-            "url": clean_url
-        }
-        data["recommend_excluded"] = excluded
-        save_data(data)
+            excluded[key] = {
+                "title": clean_title,
+                "title_ko": clean_title_ko,
+                "url": clean_url
+            }
+            data["recommend_excluded"] = excluded
+            saved_ok = save_data(data)
+        if saved_ok is False:   # 경고 창은 저장 락 밖에서 (창이 떠 있는 동안 다른 저장이 막히지 않게)
+            QMessageBox.warning(self, "저장 실패", "제외 목록을 파일에 저장하지 못했습니다.")
         self.refresh_list()
 
     def remove_excluded(self, key: str):
-        data = load_data()
-        excluded = data.get("recommend_excluded", {})
-        if isinstance(excluded, dict) and key in excluded:
-            del excluded[key]
-            data["recommend_excluded"] = excluded
-            save_data(data)
-            self.refresh_list()
+        saved_ok = None
+        with SAVE_LOCK:
+            data = load_data()
+            excluded = data.get("recommend_excluded", {})
+            if isinstance(excluded, dict) and key in excluded:
+                del excluded[key]
+                data["recommend_excluded"] = excluded
+                saved_ok = save_data(data)
+        if saved_ok is None:
+            return
+        self.refresh_list()
+        if saved_ok is False:   # 경고 창은 저장 락 밖에서 (창이 떠 있는 동안 다른 저장이 막히지 않게)
+            QMessageBox.warning(self, "저장 실패", "제외 목록을 파일에 저장하지 못했습니다.")
 
     def clear_all(self):
         data = load_data()
@@ -223,6 +236,12 @@ class RecommendExcludedPanel(QWidget):
             QMessageBox.No
         )
         if reply == QMessageBox.Yes:
-            data["recommend_excluded"] = {}
-            save_data(data)
+            # 확인 창이 떠 있는 동안 다른 곳이 저장했을 수 있다: 최신 데이터를 다시 읽어 반영한다
+            saved_ok = None
+            with SAVE_LOCK:
+                data = load_data()
+                data["recommend_excluded"] = {}
+                saved_ok = save_data(data)
+            if saved_ok is False:   # 경고 창은 저장 락 밖에서 (창이 떠 있는 동안 다른 저장이 막히지 않게)
+                QMessageBox.warning(self, "저장 실패", "제외 목록을 파일에 저장하지 못했습니다.")
             self.refresh_list()

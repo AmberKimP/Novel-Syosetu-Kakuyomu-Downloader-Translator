@@ -1,6 +1,6 @@
 from PySide6.QtWidgets import QMessageBox, QDialog
 from ai import AiRoute, AiTarget
-from system.load_save import load_data, save_data, update_data
+from system.load_save import load_data, save_data, update_data, SAVE_LOCK
 import trans.preset as preset
 import trans.trans_ai as trans_ai
 from system import trans_log
@@ -229,22 +229,25 @@ def save_app_preset(settings_panel, model_panel, log_callback):
         return False
 
     try:
-        data = load_data()
-        data['pre'] = data.get('pre') if isinstance(data.get('pre'), dict) else {}
-        data['pre'][name] = {
-            'models': configs,
-            'active_model': sum(
-                1 for x in model_panel.selected_models[:max(0, model_panel.active_model_index)]
-                if str(x.get('model', '')).strip()),
-            'max_chars': int(settings_panel.chars_combo.currentText()),
-            'glossary_enabled': settings_panel.glossary_enabled
-        }
-        save_data(data)
+        with SAVE_LOCK:
+            data = load_data()
+            data['pre'] = data.get('pre') if isinstance(data.get('pre'), dict) else {}
+            data['pre'][name] = {
+                'models': configs,
+                'active_model': sum(
+                    1 for x in model_panel.selected_models[:max(0, model_panel.active_model_index)]
+                    if str(x.get('model', '')).strip()),
+                'max_chars': int(settings_panel.chars_combo.currentText()),
+                'glossary_enabled': settings_panel.glossary_enabled
+            }
+            if save_data(data) is False:
+                raise OSError('데이터 저장 실패')
         settings_panel.preset_name_edit.setText(name)
         settings_panel.preset_status.setText(f'현재 프리셋: {name}')
         log_callback(f'프리셋 저장 완료: {name}')
         return True
-    except Exception:
+    except Exception as e:
+        log_callback(f'프리셋 저장 실패: {e}')
         return False
 
 

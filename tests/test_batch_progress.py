@@ -132,7 +132,7 @@ def test_download_finish_records_progress(pfile, monkeypatch):
         def __getattr__(self, name):
             return lambda *a, **k: None
 
-    monkeypatch.setattr(dm, "update_data", lambda f: f({"list": {}}))
+    monkeypatch.setattr(dm, "update_data", lambda f: f({"list": {"작품": {"src": KAKU, "down": "0"}}}))
     m = dm.DownloadManager(None, _Bar())
     m.on_finished(True, "", {"site_url": KAKU, "start": "1", "end": "12", "title_text": "작품", "row_widget": None})
     assert progress.load_works()["work:kakuyomu:111"]["downloaded"] == 12

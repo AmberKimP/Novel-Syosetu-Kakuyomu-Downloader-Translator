@@ -239,7 +239,9 @@ class MainWindow(QMainWindow):
             f"'{name}' 그룹을 삭제할까요?\n그룹 안의 작품은 삭제되지 않고 '그룹 없음'으로 옮겨집니다.")
         if ans != QMessageBox.StandardButton.Yes:
             return
-        delete_group(name)
+        if not delete_group(name):
+            QMessageBox.warning(self, "저장 실패", f"'{name}' 그룹을 삭제하지 못했습니다.")
+            return
         for row in self.row_widgets:
             if row.group == name:
                 row.group = ""
@@ -333,11 +335,12 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.add_address_row)
 
     def delete_row(self, row_widget):
+        if not delete_novel_entry(row_widget.title_text):
+            QMessageBox.warning(self, "저장 실패", "작품을 목록에서 삭제하지 못했습니다.")
+            return
         if self.newly_added_widget == row_widget:
             self.newly_added_widget = None
-
         self.download_manager.remove_tasks_by_widget(row_widget)
-        delete_novel_entry(row_widget.title_text)
 
         if row_widget in self.row_widgets:
             self.row_widgets.remove(row_widget)
@@ -366,19 +369,41 @@ class MainWindow(QMainWindow):
             self._exit_waiting = set(running)
             for t in running:
                 t.finished.connect(lambda t=t: self._on_exit_thread_finished(t), Qt.ConnectionType.QueuedConnection)
+            # isRunning() 확인과 connect 사이에 끝난 스레드는 finished 를 놓친다: 주기적으로도 확인한다
+            self._exit_poll = QTimer(self)
+            self._exit_poll.setInterval(200)
+            self._exit_poll.timeout.connect(self._poll_exit_threads)
+            self._exit_poll.start()
             return
         super().closeEvent(event)
         self._shutdown_app()
 
+    def _poll_exit_threads(self):
+        for t in list(getattr(self, "_exit_waiting", set())):
+            try:
+                done = not t.isRunning()
+            except RuntimeError:   # C++ 객체가 이미 없다
+                done = True
+            if done:
+                self._on_exit_thread_finished(t)
+
     def _on_exit_thread_finished(self, thread):
         waiting = getattr(self, "_exit_waiting", set())
+        if thread not in waiting:
+            return   # 신호와 주기 확인이 둘 다 알려 온 경우
         waiting.discard(thread)
-        thread.wait()   # finished 직후: 곧 끝난다
+        try:
+            thread.wait()   # finished 직후: 곧 끝난다
+        except RuntimeError:
+            pass
         if not waiting and not getattr(self, "_shut_down", False):
             self._shutdown_app()
 
     def _shutdown_app(self):
         self._shut_down = True
+        poll = getattr(self, "_exit_poll", None)
+        if poll is not None:
+            poll.stop()
         thread_pyqt.STOP_CLICK = True
         self.click_watcher.stop()
         try:
@@ -389,8 +414,13 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def _running_threads(self):
-        """종료 전에 끝나야 하는 스레드 중 아직 도는 것 (다운로드, 제목 조회)."""
+        """종료 전에 끝나야 하는 스레드 중 아직 도는 것 (다운로드, 제목 조회, 번역)."""
         threads = [self._title_worker, getattr(self.download_manager, "current_thread", None)]
+        dlg = getattr(self, "_translate_dialog", None)
+        try:
+            threads.append(getattr(dlg, "translate_thread", None) if dlg is not None else None)
+        except RuntimeError:
+            pass
         out = []
         for t in threads:
             try:
@@ -440,7 +470,10 @@ class MainWindow(QMainWindow):
 
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            dlg.stop_for_exit()
+            # 제한 시간 안에 끝나지 않으면 closeEvent 가 창을 숨기고 스레드가 끝날 때까지 기다린다
+            # (_running_threads 에 번역 스레드가 들어 있다)
+            if not dlg.stop_for_exit():
+                print("번역 스레드가 아직 끝나지 않아 끝날 때까지 기다린 뒤 종료합니다")
         finally:
             QApplication.restoreOverrideCursor()
         return True

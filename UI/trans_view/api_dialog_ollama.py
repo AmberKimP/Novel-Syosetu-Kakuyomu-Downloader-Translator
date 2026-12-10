@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QDialog, QWidget, QLineEdit, QFrame, QMessageBox,
     QComboBox, QProgressBar
 )
-from system.load_save import load_data, save_data
+from system.load_save import load_data, save_data, SAVE_LOCK
 from .ui_factory import create_layout, create_button, create_label
 from ai import AiRoute, AiTarget
 
@@ -484,12 +484,16 @@ class OllamaManagerDialog(QDialog):
     def save_and_close(self):
         url = self.get_ollama_host()
         single_k, list_k, idx_k = AiRoute.get_storage_keys(AiTarget.OLLAMA)
-        data = load_data()
-        data["ollama_url"] = url
-        data[single_k] = url
-        data[list_k] = [url]
-        data[idx_k] = 0
-        save_data(data)
+        saved_ok = None
+        with SAVE_LOCK:
+            data = load_data()
+            data["ollama_url"] = url
+            data[single_k] = url
+            data[list_k] = [url]
+            data[idx_k] = 0
+            saved_ok = save_data(data)
+        if saved_ok is False:   # 경고 창은 저장 락 밖에서 (창이 떠 있는 동안 다른 저장이 막히지 않게)
+            QMessageBox.warning(self, "저장 실패", "Ollama 주소를 파일에 저장하지 못했습니다. 이번 실행에만 적용됩니다.")
         self.accept()
 
     def get_current_api_data(self):

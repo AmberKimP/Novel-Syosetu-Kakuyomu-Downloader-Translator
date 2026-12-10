@@ -113,17 +113,31 @@ class DownloadManager:
 
                 saved = last is None
                 if last is not None:
+                    # 받는 동안 제목을 바꿨을 수 있다: 지금 제목으로 찾고, 없으면 주소로 찾는다
+                    if row_widget:
+                        title_text = getattr(row_widget, "title_text", title_text) or title_text
+                    site_url = task.get("site_url", "")
+                    found = {}
+
                     def mutate(data):
-                        item = data.get("list", {}).get(title_text)
-                        if item is None:
+                        lst = data.get("list", {})
+                        key = title_text if title_text in lst else None
+                        if key is None and site_url:
+                            key = next((k for k, v in lst.items()
+                                        if isinstance(v, dict) and v.get("src") == site_url), None)
+                        if key is None:
                             return False
+                        item = lst[key]
+                        found["key"] = key
                         # 앞서 더 많이 받아 둔 기록은 줄이지 않는다 (다시 받다가 한 화가 빠져도 그대로)
                         if last > _to_int(item.get("down"), 0):
                             item["down"] = str(last)
                         item["down_time"] = now_time_str
                     try:
-                        update_data(mutate)
-                        saved = True
+                        saved = update_data(mutate) is not False
+                        title_text = found.get("key", title_text)
+                        if not saved:
+                            print(f"[{title_text}] 목록에 작품이 없어 받은 화 기록을 남기지 않았습니다")
                     except OSError as e:
                         self.show_message("기록 저장 실패",
                                           f"[{title_text}] 다운로드는 끝났지만 받은 화 기록을 저장하지 못했습니다.\n{e}")

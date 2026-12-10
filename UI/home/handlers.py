@@ -43,7 +43,13 @@ def check_app_version(parent_window):
             return False
         data["V"] = V
         return True
-    if update_data(mutate):
+    try:
+        changed = update_data(mutate)
+    except OSError as e:
+        # 시작 중에는 저장 실패로 멈추지 않는다: 다음 실행 때 다시 저장한다
+        print(f"버전 기록 저장 실패: {e}")
+        changed = True
+    if changed:
         update = update_ui.UpdateView(parent_window)
         update.show()
 
@@ -73,7 +79,11 @@ def handle_settings_dialog(parent_window):
 
         # 대화상자를 연 동안 다운로드 기록·자동 추가 용어 등이 저장됐을 수 있다:
         # 열 때 읽은 사본 전체가 아니라 설정 키만 최신 데이터에 반영한다 (리뷰 H4)
-        update_data(lambda d: d.update(new_settings))
+        try:
+            update_data(lambda d: d.update(new_settings))
+        except OSError as e:
+            QMessageBox.warning(parent_window, "저장 실패",
+                                f"설정을 파일에 저장하지 못했습니다. 이번 실행에만 적용됩니다.\n{e}")
 
         trans_view.trans_ai.CUSTOM_AI_PROMPT = new_settings.get("AI_PROMPT", "")
         trans_view.trans_ai.USE_ADVANCED_CENSOR = new_settings.get("CENSOR_ADVANCED", False)

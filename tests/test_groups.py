@@ -204,7 +204,7 @@ def test_download_manager_triggers_done_check(monkeypatch):
         check_done_after_download=lambda start, prev: calls.append(("check", start, prev)))
     mgr = dm.DownloadManager.__new__(dm.DownloadManager)
     mgr.current_task, mgr.process_next = {"x": 1}, lambda: None
-    monkeypatch.setattr(dm, "update_data", lambda f: f({"list": {}}))
+    monkeypatch.setattr(dm, "update_data", lambda f: f({"list": {"가": {"down": "0"}}}))
     mgr.on_finished(True, "", {"start": "1", "end": "30", "title_text": "가", "row_widget": row, "site_url": ""})
     assert calls == ["info", ("check", "1", "0")]   # 받은 범위 시작과 그 전까지 받은 화를 넘긴다
 

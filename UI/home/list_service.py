@@ -1,4 +1,13 @@
-from system.load_save import update_data
+from system.load_save import update_data as _update_data
+
+
+def update_data(mutator):
+    """화면 쪽 목록 저장: 파일 저장에 실패하면 예외 대신 False 를 돌려준다 (앱이 멈추지 않게)."""
+    try:
+        return _update_data(mutator)
+    except OSError as e:
+        print(f"목록 저장 실패: {e}")
+        return False
 
 def normalize_site_url(url):
     url = url.strip()
@@ -83,15 +92,18 @@ def save_novel_entry(title, url):
             "down_time": "0"
         }
         saved["title"] = key
-    update_data(mutate)
+    _update_data(mutate)   # 저장 실패는 OSError 로 알린다 (호출부가 경고를 띄운다)
     return saved["title"]
 
 def delete_novel_entry(title):
     def mutate(data):
         if title not in data.get("list", {}):
+            gone["already"] = True
             return False
         del data["list"][title]
-    update_data(mutate)
+        return True
+    gone = {}
+    return bool(update_data(mutate)) or gone.get("already", False)
 
 # ---------- 그룹 ----------
 DONE_GROUP = "완료"        # 완결이 확인되면 자동으로 들어가는 그룹. 이 그룹은 최신화 확인을 하지 않는다

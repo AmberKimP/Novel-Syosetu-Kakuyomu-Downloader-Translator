@@ -428,7 +428,11 @@ class AddressRowWidget(QWidget):
             def run(data):
                 outcome["r"] = mutate(data)
                 return outcome["r"] is True
-            update_data(run)
+            try:
+                update_data(run)
+            except OSError as e:
+                QMessageBox.warning(self, "저장 실패", f"제목을 바꾸지 못했습니다.\n{e}")
+                return
             if outcome.get("r") == "title_exists":
                 QMessageBox.warning(
                     self,
@@ -468,7 +472,11 @@ class AddressRowWidget(QWidget):
                 if item is None:
                     return False
                 item["original_title"] = new_title
-            update_data(mutate)
+            try:
+                update_data(mutate)
+            except OSError as e:
+                QMessageBox.warning(self, "저장 실패", f"원제를 저장하지 못했습니다.\n{e}")
+                return
             self.title_raw_text = new_title
 
     def open_edit_act_massege_dialog(self):
@@ -483,7 +491,11 @@ class AddressRowWidget(QWidget):
                 if item is None:
                     return False
                 item["act_masseage"] = new_massage
-            update_data(mutate)
+            try:
+                update_data(mutate)
+            except OSError as e:
+                QMessageBox.warning(self, "저장 실패", f"후기 문구를 저장하지 못했습니다.\n{e}")
+                return
             self.act_massage = new_massage
 
     def open_browser(self):

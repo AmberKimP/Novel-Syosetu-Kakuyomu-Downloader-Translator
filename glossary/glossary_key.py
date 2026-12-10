@@ -212,7 +212,11 @@ def load_glossary(key, names, display='', data=None):
         data = load_save.load_data()
     if migrate_into(data, key, names, display):
         # 최신 저장값에 같은 병합을 다시 적용한다 (그사이 다른 곳에서 저장한 값을 덮지 않도록)
-        load_save.update_data(lambda fresh: None if migrate_into(fresh, key, names, display) else False)
+        try:
+            load_save.update_data(lambda fresh: None if migrate_into(fresh, key, names, display) else False)
+        except OSError as e:
+            # 합친 결과는 data 사본에 있어 이번 번역에는 쓰인다: 저장은 다음에 다시 시도한다
+            print(f"용어집 병합 저장 실패 ({key}): {e}")
     d = _dict_of(data, 'dictionary').get(key)
     return dict(d) if isinstance(d, dict) else {}
 

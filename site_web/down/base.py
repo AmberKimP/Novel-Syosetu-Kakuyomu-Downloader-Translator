@@ -236,6 +236,7 @@ class BaseSite:
 
     # 재시도 정책 (테스트에서 바꿀 수 있게 클래스 속성으로 둔다)
     RETRY_BACKOFF_CAP = 60.0       # 한 번 기다리는 최대 시간(초)
+    CANCEL_JOIN_SECONDS = 2.0      # 중지했을 때 화 스레드를 기다리는 최대 시간(초)
     RETRY_TOTAL_LIMIT = 180.0      # 한 화에 재시도로 쓰는 최대 시간(초)
     SERVER_BUSY_RETRIES = 6        # 429/503 은 일반 재시도와 따로 센다
 
@@ -430,6 +431,14 @@ class BaseSite:
             while thread.is_alive() and not _cancelled(cancel_event):
                 thread.join(0.2)
         if _cancelled(cancel_event):
+            # 요청 중인 화는 기다리지 않지만, 막 저장하던 화는 잠깐 기다린다:
+            # 임시 폴더를 지우는 동안 파일을 쓰면 폴더가 남는다
+            deadline = time.monotonic() + self.CANCEL_JOIN_SECONDS
+            for thread in threads:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                thread.join(left)
             raise DownloadCancelled()
 
         errors = dict(progress_state["errors"])

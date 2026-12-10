@@ -234,6 +234,16 @@ def set_ai_target(target: int):
     ai_route.set_target(target)
 
 
+def _save_default_keys():
+    """기본 키 목록을 저장한다. 번역 스레드의 용어 저장과 겹치지 않게 저장 락 안에서 최신 데이터에 반영한다."""
+    with _SAVE_LOCK:
+        data = load_data()
+        data['api'] = API
+        data['api_keys'] = API_KEYS
+        data['api_index'] = API_INDEX
+        save_data(data)
+
+
 def set_api_key(api_key):
     global API, API_KEYS, API_INDEX
     API = api_key.strip() or ''
@@ -248,11 +258,7 @@ def set_api_key(api_key):
             API_KEYS.append(API)
             API_INDEX = len(API_KEYS) - 1
     _reset_switch_state()
-    data = load_data()
-    data['api'] = API
-    data['api_keys'] = API_KEYS
-    data['api_index'] = API_INDEX
-    save_data(data)
+    _save_default_keys()
 
 
 def set_api_keys(keys, active_index=0):
@@ -267,11 +273,7 @@ def set_api_keys(keys, active_index=0):
         _dirty_targets.discard(_tkey())
         if API_KEYS and API_INDEX != old_idx:
             _unblock_key(None, API)
-    data = load_data()
-    data['api'] = API
-    data['api_keys'] = API_KEYS
-    data['api_index'] = API_INDEX
-    save_data(data)
+    _save_default_keys()
 
 
 def set_api_index(index):
@@ -282,11 +284,7 @@ def set_api_index(index):
     API = API_KEYS[API_INDEX]
     ai_route.set_api(API)
     _reset_switch_state()
-    data = load_data()
-    data['api'] = API
-    data['api_keys'] = API_KEYS
-    data['api_index'] = API_INDEX
-    save_data(data)
+    _save_default_keys()
     return True
 
 
@@ -423,11 +421,7 @@ def switch_to_next_api_key():
     API = API_KEYS[API_INDEX]
     ai_route.set_api(API)
     _reset_switch_state()
-    data = load_data()
-    data['api'] = API
-    data['api_keys'] = API_KEYS
-    data['api_index'] = API_INDEX
-    save_data(data)
+    _save_default_keys()
     return True
 
 

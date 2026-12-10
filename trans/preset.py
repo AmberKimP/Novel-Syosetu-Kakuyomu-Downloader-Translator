@@ -233,11 +233,13 @@ class PresetLoadDialog(QDialog):
 
         parent = self.parent()
         try:
-            data = ld.load_data()
-            if 'pre' in data and isinstance(data['pre'], dict):
-                if name in data['pre']:
-                    del data['pre'][name]
-                ld.save_data(data)
+            with ld.SAVE_LOCK:
+                data = ld.load_data()
+                if 'pre' in data and isinstance(data['pre'], dict):
+                    if name in data['pre']:
+                        del data['pre'][name]
+                    if ld.save_data(data) is False:
+                        raise OSError('데이터 저장 실패')
         except Exception as e:
             QMessageBox.critical(self, '저장 오류', f'프리셋 삭제 저장 중 오류가 발생했습니다: {e}')
 

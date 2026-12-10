@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 from ai import AiRoute, AiTarget
 from system.data import load_data, save_data
+from system.load_save import SAVE_LOCK
 from main.thread_pyqt import ModelLoadThread
 from .widgets import SmoothListWidget
 
@@ -436,14 +437,18 @@ class RecommendControlPanel(QWidget):
                         selected_works[title] = info
             user_data["list"] = selected_works
 
-        saved = load_data()
-        single_k, list_k, _ = AiRoute.get_storage_keys(target)
-        saved[single_k] = api_key
-        keys_list = saved.get(list_k, [])
-        if not isinstance(keys_list, list) or not keys_list:
-            saved[list_k] = [api_key] if api_key else []
-        elif api_key and api_key not in keys_list:
-            saved[list_k].insert(0, api_key)
-        save_data(saved)
+        saved_ok = None
+        with SAVE_LOCK:
+            saved = load_data()
+            single_k, list_k, _ = AiRoute.get_storage_keys(target)
+            saved[single_k] = api_key
+            keys_list = saved.get(list_k, [])
+            if not isinstance(keys_list, list) or not keys_list:
+                saved[list_k] = [api_key] if api_key else []
+            elif api_key and api_key not in keys_list:
+                saved[list_k].insert(0, api_key)
+            saved_ok = save_data(saved)
+        if saved_ok is False:   # 경고 창은 저장 락 밖에서 (창이 떠 있는 동안 다른 저장이 막히지 않게)
+            QMessageBox.warning(self, "저장 실패", "API 키를 파일에 저장하지 못했습니다. 이번 실행에만 적용됩니다.")
 
         self.start_requested.emit(api_key, model, condition, top_k, user_data, final_target)

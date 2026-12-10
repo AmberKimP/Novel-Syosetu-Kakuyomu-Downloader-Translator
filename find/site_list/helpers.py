@@ -4,6 +4,7 @@ from PySide6.QtWidgets import (
     QComboBox, QLineEdit, QSizePolicy
 )
 from system.data import load_data, save_data
+from system.load_save import SAVE_LOCK
 
 
 def normalize_url(url):
@@ -85,9 +86,11 @@ def ha_set_ui_main(window, layout, l, cache_key=None):
             new_flags = l.load_flags_main()
             if new_flags and isinstance(new_flags, dict):
                 l.FLAGS_MAIN = new_flags
-                cur_data = load_data()
-                cur_data[cache_key] = new_flags
-                save_data(cur_data)
+                with SAVE_LOCK:
+                    cur_data = load_data()
+                    cur_data[cache_key] = new_flags
+                    if save_data(cur_data) is False:
+                        raise OSError('데이터 저장 실패')
                 populate_origin_combo(new_flags)
                 btn_load_origin.setText('불러오기 완료')
             else:
