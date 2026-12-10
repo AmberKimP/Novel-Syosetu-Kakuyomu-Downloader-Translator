@@ -82,6 +82,15 @@ def row_text(row):
     return f"[{row['idx']}] {row['name']}   {state} · {usage}"
 
 
+def status_text(target_name, total, usable, active_idx):
+    """키 목록 위 라벨: '등록된 Gemini API: 총 5개 · 사용 가능 3개 / 활성 [2]번 키'.
+
+    [n]은 개수가 아니라 지금 쓰는 키의 번호(0부터)다. usable이 None이면 사용 가능 개수는 뺀다.
+    """
+    usable_part = f' · 사용 가능 {usable}개' if usable is not None else ''
+    return f'등록된 {target_name} API: 총 {total}개{usable_part} / 활성 [{active_idx}]번 키'
+
+
 def summary_text(rows):
     if not rows:
         return '등록된 키 없음'

@@ -42,6 +42,8 @@ def test_rows_active_and_exhausted():
     assert "○ 대기" in text and "사용량 소진 (일일 할당량 소진" in text and "까지)" in text
     assert aks.row_text(rows[1]).endswith("● 활성 · 사용 가능")
     assert aks.summary_text(rows) == "키 3개 · 사용 가능 2개 · 소진 1개"
+    assert aks.status_text("Gemini", 3, 2, 1) == "등록된 Gemini API: 총 3개 · 사용 가능 2개 / 활성 [1]번 키"
+    assert aks.status_text("Gemini", 1, None, 0) == "등록된 Gemini API: 총 1개 / 활성 [0]번 키"
 
 
 def test_active_follows_translator_rotation():
@@ -77,5 +79,8 @@ def test_settings_panel_key_list(monkeypatch):
         assert texts[0].startswith("[0] AAA…") and "● 활성" in texts[0]
         assert texts[1].startswith("[1] BBB…") and "사용량 소진" in texts[1]
         assert all("111" not in t and "222" not in t for t in texts)
+        # 라벨은 목록과 같은 행으로 센다: [n]은 개수가 아니라 활성 키 번호
+        name = AiRoute.get_target_name(G)
+        assert panel.api_status_lbls[G].text() == f"등록된 {name} API: 총 2개 · 사용 가능 1개 / 활성 [0]번 키"
     finally:
         panel.deleteLater()

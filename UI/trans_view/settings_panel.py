@@ -585,10 +585,13 @@ class SettingsPanel(QTabWidget):
 
 
     def refresh_key_list(self, target: int):
-        """API 설정 탭의 키 목록을 다시 그린다 (키 내용 없이 앞 3글자·활성·사용량 소진)."""
+        """API 설정 탭의 키 목록을 다시 그린다 (키 내용 없이 앞 3글자·활성·사용량 소진).
+
+        반환: 그린 행 목록. 키 목록이 없는 타깃(로컬·Playground)은 None.
+        """
         key_list = self.api_key_lists.get(int(target))
         if key_list is None:
-            return
+            return None
         try:
             rows = api_key_status.key_rows(int(target))
         except Exception:
@@ -596,7 +599,7 @@ class SettingsPanel(QTabWidget):
         key_list.clear()
         if not rows:
             key_list.addItem(QListWidgetItem('등록된 키가 없습니다.'))
-            return
+            return rows
         for r in rows:
             item = QListWidgetItem(api_key_status.row_text(r))
             if r['exhausted']:
@@ -607,6 +610,7 @@ class SettingsPanel(QTabWidget):
                 item.setFont(font)
             key_list.addItem(item)
         key_list.setToolTip(api_key_status.summary_text(rows) + '\n' + api_key_status.HELP_TEXT)
+        return rows
 
     def _refresh_visible_key_list(self):
         if not self.api_page.isVisible():
@@ -616,7 +620,7 @@ class SettingsPanel(QTabWidget):
                 self.refresh_key_list(target)
 
     def update_api_status_display(self, target: int, total_count: int, active_idx: int):
-        self.refresh_key_list(target)
+        rows = self.refresh_key_list(target)
         lbl = self.api_status_lbls.get(int(target))
         if not lbl:
             return
@@ -634,10 +638,13 @@ class SettingsPanel(QTabWidget):
                 lbl.setText(f"{t_name} 로그인됨 (프로필: {profile})")
             else:
                 lbl.setText(f"{t_name} 로그인 필요 (로그인 버튼을 눌러주세요)")
-        elif total_count > 1:
-            lbl.setText(f"등록된 {t_name} API: 총 {total_count}개 / 현재 활성: [{active_idx}]")
-        elif total_count == 1:
-            lbl.setText(f"등록된 {t_name} API: 1개 [0] 메인")
+        elif rows:
+            # 아래 키 목록과 같은 행으로 센다 (개수·활성 번호가 목록과 어긋나지 않게)
+            usable = sum(1 for r in rows if not r['exhausted'])
+            act = next((r['idx'] for r in rows if r['active']), active_idx)
+            lbl.setText(api_key_status.status_text(t_name, len(rows), usable, act))
+        elif total_count > 0:
+            lbl.setText(api_key_status.status_text(t_name, total_count, None, active_idx))
         else:
             lbl.setText("")
 
