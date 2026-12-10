@@ -73,6 +73,12 @@ async def _TransAi_From_Json_async(
 ):
     target = config.AI_TARGET if ai_target is None else ai_target
 
+    missing = config.prepare_target_keys(target if isinstance(target, (list, tuple)) else [target])
+    if missing:
+        if log_callback:
+            log_callback(f'에러: {missing} API 키가 설정되지 않았습니다.')
+        return ''
+
     if _is_stopped(check, check_i):
         if log_callback and not (check_i and check_i()):
             log_callback('JSON 복원 중지: 작업 시작 전 중지되었습니다.')
@@ -262,3 +268,5 @@ def TransAi_From_Json(
         if log_callback:
             log_callback(f'에러: 번역 작업 중 예외 발생: {e}')
         return ''
+    finally:
+        config.persist_key_state()

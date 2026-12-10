@@ -13,6 +13,7 @@ from .ui_factory import (
 )
 
 from app_state import state
+from UI import ui_codes
 
 
 class ModelPanel(QWidget):
@@ -199,6 +200,7 @@ class ModelPanel(QWidget):
             row = QWidget()
             row.setObjectName('no_back-modelRow')
             row.setFixedHeight(38)
+            row.setProperty(ui_codes.LATE, True)
 
             rl = create_layout('h', (2, 1, 2, 1), 4, row)
 
@@ -232,7 +234,7 @@ class ModelPanel(QWidget):
             rl.addWidget(row_model_combo, 1)
 
             select = create_button('선택', lambda _, idx=i: self.select_model(idx), 'modelSelectBtn', 50, 48)
-            select.setToolTip('이 모델의 파라미터 편집')
+            select.setToolTip('번역에 이 모델만 사용 (● 표시). 아래 매개변수도 이 모델 기준으로 편집됩니다.')
 
             delete = create_button('삭제', lambda _, idx=i: self.delete_model(idx), 'modelDeleteBtn', 50, 44)
             delete.setToolTip('이 모델 삭제')
@@ -259,8 +261,8 @@ class ModelPanel(QWidget):
             self.selected_models[index]['model'] = AiRoute.get_default_model(new_target_idx)
 
         defaults = AiRoute.get_default_config(new_target_idx)
-        self.selected_models[index]['rpm'] = defaults['rpm']
-        self.selected_models[index]['concurrency'] = defaults['concurrency']
+        for key in ('rpm', 'temperature', 'concurrency', 'br_start', 'isno_x', 'thinking_budget'):
+            self.selected_models[index][key] = defaults[key]
 
         self.rebuild_model_list()
 
@@ -298,6 +300,7 @@ class ModelPanel(QWidget):
 
         if index == self.active_model_index and self.settings_panel:
             self.settings_panel.selected_model_edit.setText(f"[{AiRoute.get_target_name(target_idx)}] {new_model}")
+            self.settings_panel.update_cost_options(target_idx, new_model)
 
         current_active = self.active_model_index
         self.rebuild_model_list()
@@ -322,6 +325,7 @@ class ModelPanel(QWidget):
             QMessageBox.warning(self, '알림', '이미 추가된 모델입니다.')
             return
 
+        self.update_active_model()
         defaults = AiRoute.get_default_config(target_idx)
         self.selected_models.append({
             'ai_target': target_idx,
@@ -337,7 +341,7 @@ class ModelPanel(QWidget):
         new_index = len(self.selected_models) - 1
         self.active_model_index = new_index
         self.rebuild_model_list()
-        self.select_model(new_index)
+        self.select_model(new_index, save_current=False)
         self.log_requested.emit(f"모델 추가: [{AiRoute.get_target_name(target_idx)}] {model}")
 
     def delete_model(self, index):
@@ -350,6 +354,7 @@ class ModelPanel(QWidget):
 
         model = self.selected_models[index].get('model', '')
         target_int = int(self.selected_models[index].get('ai_target', 0))
+        self.update_active_model()
         self.selected_models.pop(index)
 
         if self.active_model_index == index:
@@ -360,7 +365,7 @@ class ModelPanel(QWidget):
         self.rebuild_model_list()
 
         if self.selected_models:
-            self.select_model(self.active_model_index)
+            self.select_model(self.active_model_index, save_current=False)
 
         self.log_requested.emit(f"모델 삭제: [{AiRoute.get_target_name(target_int)}] {model}")
 
@@ -400,7 +405,8 @@ class ModelPanel(QWidget):
             matches = [self.settings_panel.thinking_combo.itemText(i) for i in range(self.settings_panel.thinking_combo.count())]
             match = next((x for x in matches if value.lower() in x.lower()), value)
             set_combo_value(self.settings_panel.thinking_combo, match)
-            self.settings_panel.set_thinking_visible(target_int != int(AiTarget.OLLAMA))
+            self.settings_panel.set_used_params(AiRoute.get_used_params(target_int))
+            self.settings_panel.update_cost_options(target_int, model.get('model', ''))
 
         self.rebuild_model_list()
 
@@ -418,22 +424,33 @@ class ModelPanel(QWidget):
         except (ValueError, TypeError):
             pass
 
+    @staticmethod
+    def _to_config(x):
+        return {
+            'ai_target': int(x.get('ai_target', 0)),
+            'model': str(x.get('model', '')).strip(),
+            'rpm': int(x.get('rpm', 15)),
+            'temperature': float(x.get('temperature', 0.1)),
+            'concurrency': int(x.get('concurrency', 4)),
+            'br_start': int(x.get('br_start', 0)),
+            'isno_x': bool(x.get('isno_x', False)),
+            'thinking_budget': str(x.get('thinking_budget', '기본값'))
+        }
+
     def get_model_configs(self):
+        """목록의 모든 모델(저장·프리셋용)."""
         self.update_active_model()
-        return [
-            {
-                'ai_target': int(x.get('ai_target', 0)),
-                'model': str(x.get('model', '')).strip(),
-                'rpm': int(x.get('rpm', 15)),
-                'temperature': float(x.get('temperature', 0.1)),
-                'concurrency': int(x.get('concurrency', 4)),
-                'br_start': int(x.get('br_start', 0)),
-                'isno_x': bool(x.get('isno_x', False)),
-                'thinking_budget': str(x.get('thinking_budget', '기본값'))
-            }
-            for x in self.selected_models
-            if str(x.get('model', '')).strip()
-        ]
+        return [self._to_config(x) for x in self.selected_models if str(x.get('model', '')).strip()]
+
+    def get_active_model_config(self):
+        """번역에 쓸 모델: '선택'(●)한 모델 하나. 없으면 None."""
+        self.update_active_model()
+        if not (0 <= self.active_model_index < len(self.selected_models)):
+            return None
+        x = self.selected_models[self.active_model_index]
+        if not str(x.get('model', '')).strip():
+            return None
+        return self._to_config(x)
 
     def load_models(self, api_key="", target_idx: int = -1, manual=False):
         if target_idx < 0:

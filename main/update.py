@@ -8,6 +8,7 @@ from PySide6.QtCore import QSize, Qt
 import re
 
 from system.src import resource_path
+from UI import ui_codes
 
 class DynamicTextBrowser(QTextBrowser):
     def __init__(self, parent=None):
@@ -97,6 +98,7 @@ class UpdateView(QDialog):
             sections = self.parse_markdown(md_content)
             for i, (title, content) in enumerate(sections):
                 section_widget = CollapsibleSection(title, content)
+                section_widget.setProperty(ui_codes.LATE, True)
                 if i == 0:
                     section_widget.toggle()
                 self.scroll_layout.addWidget(section_widget)

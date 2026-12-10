@@ -72,6 +72,101 @@ def split_text_by_lines(text, max_chars=5000):
     return chunks
 
 
+_EQ_LINE = re.compile(r'={4,}')
+
+
+def _episode_starts(lines, raw):
+    """새 화가 시작되는 줄 번호 집합. 일반: '+---+' 줄.
+    raw: EPUB 파서와 같은 규칙('=' 줄 / 제목 한 줄 / '=' 줄). 본문 속 '====' 장면 구분선은 경계가 아니다.
+    헤더를 찾으면 그 닫는 '=' 줄은 건너뛴다(본문이 한 줄인 화에서 닫는 줄을 다음 화로 세지 않게)."""
+    if not raw:
+        return {i for i, l in enumerate(lines) if l.strip() == '+---+'}
+    starts = set()
+    i = 0
+    n = len(lines)
+    while i < n:
+        if (i + 2 < n
+                and _EQ_LINE.fullmatch(lines[i].strip()) is not None
+                and lines[i + 1].strip() != ''
+                and _EQ_LINE.fullmatch(lines[i + 1].strip()) is None
+                and _EQ_LINE.fullmatch(lines[i + 2].strip()) is not None):
+            starts.add(i)
+            i += 3
+        else:
+            i += 1
+    return starts
+
+
+def episode_range_labels(chunks, raw=False):
+    """청크마다 '3화' / '3~5화' 형태의 화 범위 라벨을 만든다.
+
+    화 시작 표시 전에 본문이 있으면 이전 화의 이어짐(첫 청크면 1화)으로 본다.
+    (일반 형식은 호출부에서 맨 앞 '+---+'를 떼므로 본문 시작이 곧 1화다.)
+    """
+    labels = []
+    ep = 0
+    for text in chunks:
+        lines = (text or '').splitlines()
+        starts = sorted(_episode_starts(lines, raw))
+        lead_end = starts[0] if starts else len(lines)
+        if any(l.strip() for l in lines[:lead_end]):
+            ep = ep or 1
+            first = ep
+        else:
+            first = ep + 1
+        ep += len(starts)
+        last = max(ep, first)
+        labels.append(f'{first}화' if first == last else f'{first}~{last}화')
+    return labels
+
+
+def split_episodes(text, raw=False):
+    """원문을 화 단위 문자열 목록으로 나눈다 (점 루비는 펼친다). 이어 붙이면 원문과 같다.
+    화 경계는 일반: '+---+' 줄, raw: '=====' 헤더의 여는 줄."""
+    text = expand_dot_ruby_tags(text)
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return []
+
+    episodes = []
+    current = []
+    start_set = _episode_starts(lines, raw)
+    for i, line in enumerate(lines):
+        starts = i in start_set
+        if starts and current:
+            episodes.append(''.join(current))
+            current = []
+        current.append(line)
+    if current:
+        episodes.append(''.join(current))
+    return episodes
+
+
+def split_text_by_episodes(text, max_chars=5000, raw=False):
+    """화 단위로 청크를 묶는다. 화 경계는 일반: '+---+' 줄, raw: '=====' 헤더의 여는 줄.
+    한 화가 max_chars를 넘을 때만 그 화를 줄 단위로 나눈다. 마커가 없으면 split_text_by_lines와 같다."""
+    episodes = split_episodes(text, raw)
+    if not episodes:
+        return []
+
+    chunks = []
+    buf = ''
+    for ep in episodes:
+        if len(ep) > max_chars:
+            if buf:
+                chunks.append(buf)
+                buf = ''
+            chunks.extend(split_text_by_lines(ep, max_chars=max_chars))
+        elif buf and len(buf) + len(ep) > max_chars:
+            chunks.append(buf)
+            buf = ep
+        else:
+            buf += ep
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
 JP_PATTERN = re.compile(
     r'[\u3040-\u309f\u30a0-\u30fb\u30fd-\u30ff\u31f0-\u31ff\uff65-\uff6f\uff71-\uff9f\u4e00-\u9fff\uf900-\ufaff\u3005\u3006]'
 )

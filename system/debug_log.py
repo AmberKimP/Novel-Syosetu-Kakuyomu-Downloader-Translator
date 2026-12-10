@@ -1,0 +1,114 @@
+import os
+import sys
+import time
+import logging
+import logging.handlers
+import threading
+import faulthandler
+
+from system.config import DATA_FOLDER
+
+LOG_DIR = os.path.join(DATA_FOLDER, "logs")
+KEEP_DAYS = 7
+_ROOT_NAME = "app"
+_installed = False
+_crash_file = None
+
+
+def get_logger(name=None):
+    return logging.getLogger(f"{_ROOT_NAME}.{name}" if name else _ROOT_NAME)
+
+
+def log_click(window_title, text, debug_name):
+    get_logger("click").info("[CLICK] %s | %s | %s", window_title, text, debug_name)
+
+
+def _cleanup_old_logs():
+    limit = time.time() - KEEP_DAYS * 86400
+    try:
+        for fn in os.listdir(LOG_DIR):
+            if not fn.startswith("app_"):
+                continue
+            path = os.path.join(LOG_DIR, fn)
+            try:
+                if os.path.getmtime(path) < limit:
+                    os.remove(path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def install(app=None):
+    """로그 파일, 예외 훅, faulthandler, Qt 메시지 핸들러를 설치한다."""
+    global _installed, _crash_file
+    if _installed:
+        return
+    _installed = True
+
+    os.makedirs(LOG_DIR, exist_ok=True)
+    _cleanup_old_logs()
+
+    logger = logging.getLogger(_ROOT_NAME)
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    path = os.path.join(LOG_DIR, f"app_{time.strftime('%Y%m%d')}.log")
+    # 반복되는 Qt 경고 등으로 하루 파일이 끝없이 커지지 않게 5MB x 3개로 제한
+    handler = logging.handlers.RotatingFileHandler(path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logger.addHandler(handler)
+    logger.info("=== 로그 시작 (pid=%s) ===", os.getpid())
+
+    prev_hook = sys.excepthook
+
+    def _excepthook(exc_type, exc, tb):
+        logger.critical("처리되지 않은 예외", exc_info=(exc_type, exc, tb))
+        try:
+            prev_hook(exc_type, exc, tb)
+        except Exception:
+            pass
+
+    sys.excepthook = _excepthook
+
+    prev_thread_hook = threading.excepthook
+
+    def _thread_hook(args):
+        logger.critical(
+            "스레드 예외 (%s)", getattr(args.thread, "name", "?"),
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+        try:
+            prev_thread_hook(args)
+        except Exception:
+            pass
+
+    threading.excepthook = _thread_hook
+
+    try:
+        _crash_file = open(os.path.join(LOG_DIR, "crash.log"), "a", encoding="utf-8")
+        faulthandler.enable(file=_crash_file, all_threads=True)
+    except Exception:
+        logger.exception("faulthandler 설정 실패")
+
+    try:
+        from PySide6.QtCore import qInstallMessageHandler, QtMsgType
+
+        levels = {
+            QtMsgType.QtDebugMsg: logging.DEBUG,
+            QtMsgType.QtInfoMsg: logging.INFO,
+            QtMsgType.QtWarningMsg: logging.WARNING,
+            QtMsgType.QtCriticalMsg: logging.ERROR,
+            QtMsgType.QtFatalMsg: logging.CRITICAL,
+        }
+        qt_logger = get_logger("qt")
+        qt_logger.setLevel(logging.INFO)  # Qt 디버그 메시지는 기록하지 않음
+
+        def _qt_handler(mode, context, message):
+            qt_logger.log(levels.get(mode, logging.INFO), "%s", message)
+            if mode == QtMsgType.QtFatalMsg:
+                for h in logging.getLogger(_ROOT_NAME).handlers:
+                    h.flush()
+
+        qInstallMessageHandler(_qt_handler)
+    except Exception:
+        logger.exception("Qt 메시지 핸들러 설치 실패")

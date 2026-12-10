@@ -16,6 +16,7 @@ import find.tag as tag_ui
 import find.detail as detail_ui
 import find.site_list as sl
 from system.src import get_resource_path
+from UI import ui_codes
 
 TAG_CATEGORIES = json.load(open(get_resource_path("find/tag.json"), encoding="UTF-8"))
 
@@ -660,6 +661,7 @@ class MainWindow_Find(QDialog):
                 list_item.setData,
                 self.site
             )
+            card.setProperty(ui_codes.LATE, True)
 
             list_item.setSizeHint(card.sizeHint())
             list_item.setData(Qt.ItemDataRole.UserRole, item_data)

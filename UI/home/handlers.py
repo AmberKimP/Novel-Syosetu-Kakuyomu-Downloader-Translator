@@ -11,6 +11,7 @@ import main.setting as setting_ui
 import main.update as update_ui
 import main.thread_pyqt as thread_pyqt
 from system.v import V
+from system import trans_log
 
 def init_system_config():
     data = load_data()
@@ -28,6 +29,7 @@ def init_system_config():
     trans_view.trans_ai.MAX_RETRIES = int(data.get("MAX_RETRIES", 3))
     trans_view.trans_ai.MAX_SPLIT_DEPTH = int(data.get("MAX_SPLIT_DEPTH", 4))
     trans_view.trans_ai.ONE_MAX = bool(data.get("ONE_MAX", False))
+    trans_log.set_max_lines(data.get("translate_log_max_lines", trans_log.DEFAULT_MAX_LINES))
 
     if data.get("src"):
         down.downin.base_data.OUTFOLDER = data["src"]
@@ -77,6 +79,7 @@ def handle_settings_dialog(parent_window):
         trans_view.trans_ai.MAX_RETRIES = int(new_settings.get("MAX_RETRIES", 3))
         trans_view.trans_ai.MAX_SPLIT_DEPTH = int(new_settings.get("MAX_SPLIT_DEPTH", 4))
         trans_view.trans_ai.ONE_MAX = bool(new_settings.get("ONE_MAX", False))
+        trans_log.set_max_lines(new_settings.get("translate_log_max_lines", trans_log.DEFAULT_MAX_LINES))
 
         if data.get("theme") and data["theme"] != data_iteam.THEME_NAME:
             data_iteam.THEME_NAME = data["theme"]

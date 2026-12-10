@@ -13,9 +13,29 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from system.data import load_data, save_data
+import copy
+
+from system.data import load_data
+from system.load_save import update_data
+from UI import ui_codes
+from glossary import glossary_key
 
 GLOBAL_GLOSSARY_NAME = '전체 용어집'
+
+
+def _merge_changes(fresh, current, original):
+    """창에서 바뀐 부분(current - original)만 최신 저장값 fresh에 적용한다.
+
+    창을 연 뒤 다른 곳에서 추가된 용어(번역 중 자동 추가 등)는 그대로 남는다.
+    """
+    merged = dict(fresh) if isinstance(fresh, dict) else {}
+    for k in original:
+        if k not in current:
+            merged.pop(k, None)
+    for k, v in current.items():
+        if k not in original or original[k] != v:
+            merged[k] = v
+    return merged
 
 
 class GlossaryManagerDialog(QDialog):
@@ -28,6 +48,7 @@ class GlossaryManagerDialog(QDialog):
         self.global_dictionary = self.data.get('global_dictionary', {})
         if not isinstance(self.global_dictionary, dict):
             self.global_dictionary = {}
+        self._remember_saved(self.dictionaries, self.global_dictionary)
         self.rows = []
         self.current_glossary = ''
         self.setWindowTitle('용어집 관리')
@@ -36,6 +57,11 @@ class GlossaryManagerDialog(QDialog):
         self.setObjectName('dictionaryDialog')
         self.init_ui()
         self.load_glossary_list()
+
+    def _remember_saved(self, dictionaries, global_dictionary):
+        """마지막으로 저장(또는 로드)된 상태. 저장 시 창에서 바뀐 부분만 골라내는 기준이다."""
+        self._saved_dicts = copy.deepcopy(dictionaries)
+        self._saved_global = dict(global_dictionary)
 
     def init_ui(self):
         layout = QVBoxLayout(self)
@@ -113,10 +139,16 @@ class GlossaryManagerDialog(QDialog):
         self.glossary_combo.blockSignals(True)
         self.glossary_combo.clear()
 
-        self.glossary_combo.addItem(GLOBAL_GLOSSARY_NAME)
+        self.glossary_combo.addItem(GLOBAL_GLOSSARY_NAME, GLOBAL_GLOSSARY_NAME)
+        aliases = self.data.get('dictionary_aliases') if isinstance(self.data, dict) else None
+        aliases = aliases if isinstance(aliases, dict) else {}
         for name in self.dictionaries.keys():
             if str(name) != GLOBAL_GLOSSARY_NAME:
-                self.glossary_combo.addItem(str(name))
+                # 키는 작품 ID(work:...)일 수 있으므로 화면에는 작품명을 보여 주고 키는 itemData로 둔다
+                label = glossary_key.display_title(str(name), self.data)
+                if name in aliases:
+                    label = f'{label} (이전 파일별 · 병합됨)'
+                self.glossary_combo.addItem(label, str(name))
 
         self.glossary_combo.blockSignals(False)
 
@@ -133,7 +165,7 @@ class GlossaryManagerDialog(QDialog):
             result = self.get_rows_data()
             if result is None:
                 self.glossary_combo.blockSignals(True)
-                old_index = self.glossary_combo.findText(self.current_glossary)
+                old_index = self.glossary_combo.findData(self.current_glossary)
                 if old_index >= 0:
                     self.glossary_combo.setCurrentIndex(old_index)
                 self.glossary_combo.blockSignals(False)
@@ -143,7 +175,7 @@ class GlossaryManagerDialog(QDialog):
             else:
                 self.dictionaries[self.current_glossary] = result
 
-        self.current_glossary = self.glossary_combo.itemText(index)
+        self.current_glossary = self.glossary_combo.itemData(index) or self.glossary_combo.itemText(index)
         self.delete_btn.setEnabled(not self._is_global_selected())
         self.load_current_glossary()
 
@@ -171,6 +203,7 @@ class GlossaryManagerDialog(QDialog):
 
     def add_row(self, src='', dst=''):
         row_widget = QWidget()
+        row_widget.setProperty(ui_codes.LATE, True)
         row_widget.setObjectName('dictionaryItem')
 
         row_layout = QHBoxLayout(row_widget)
@@ -230,9 +263,16 @@ class GlossaryManagerDialog(QDialog):
             return
 
         self.global_dictionary[source] = target
-        self.data['global_dictionary'] = self.global_dictionary
+
+        def _apply(data):
+            g = data.get('global_dictionary')
+            g = dict(g) if isinstance(g, dict) else {}
+            g[source] = target
+            data['global_dictionary'] = g
+
         try:
-            save_data(self.data)
+            update_data(_apply)
+            self._saved_global[source] = target
         except Exception as e:
             QMessageBox.critical(self, '저장 오류', f'전체 용어집 저장에 실패했습니다.\n\n{e}')
             return
@@ -306,14 +346,33 @@ class GlossaryManagerDialog(QDialog):
         else:
             self.dictionaries[self.current_glossary] = result
 
-        self.data['dictionary'] = self.dictionaries
-        self.data['global_dictionary'] = self.global_dictionary
+        def _apply(data):
+            # 창을 연 뒤의 스냅샷을 통째로 덮어쓰지 않고, 창에서 바꾼 부분만 최신 데이터에 적용한다
+            fresh = data.get('dictionary')
+            fresh = dict(fresh) if isinstance(fresh, dict) else {}
+            for name, current in self.dictionaries.items():
+                original = self._saved_dicts.get(name, {})
+                if not isinstance(current, dict) or current == original:
+                    continue
+                fresh[name] = _merge_changes(fresh.get(name), current, original)
+            data['dictionary'] = fresh
+            data['global_dictionary'] = _merge_changes(
+                data.get('global_dictionary'), self.global_dictionary, self._saved_global
+            )
+            return data
 
         try:
-            save_data(self.data)
+            saved = update_data(_apply)
         except Exception as e:
             QMessageBox.critical(self, '저장 오류', f'용어집 저장에 실패했습니다.\n\n{e}')
             return
+
+        # 저장 결과(다른 곳에서 추가된 용어 포함)를 화면 상태로 삼는다
+        self.data = saved
+        self.dictionaries = copy.deepcopy(saved['dictionary'])
+        self.global_dictionary = dict(saved['global_dictionary'])
+        self._remember_saved(self.dictionaries, self.global_dictionary)
+        self.load_current_glossary()
 
         QMessageBox.information(self, '저장 완료', '용어집이 저장되었습니다.')
 
@@ -324,7 +383,7 @@ class GlossaryManagerDialog(QDialog):
         result = QMessageBox.question(
             self,
             '용어집 삭제',
-            f"'{self.current_glossary}' 용어집을 삭제하시겠습니까?\n\n이 작업은 되돌릴 수 없습니다.",
+            f"'{glossary_key.display_title(self.current_glossary, self.data)}' 용어집을 삭제하시겠습니까?\n\n이 작업은 되돌릴 수 없습니다.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No
         )
@@ -334,13 +393,16 @@ class GlossaryManagerDialog(QDialog):
 
         name = self.current_glossary
 
-        if name in self.dictionaries:
-            del self.dictionaries[name]
-
-        self.data['dictionary'] = self.dictionaries
+        def _apply(data):
+            fresh = data.get('dictionary')
+            fresh = dict(fresh) if isinstance(fresh, dict) else {}
+            fresh.pop(name, None)
+            data['dictionary'] = fresh
 
         try:
-            save_data(self.data)
+            update_data(_apply)
+            self.dictionaries.pop(name, None)
+            self._saved_dicts.pop(name, None)
         except Exception as e:
             QMessageBox.critical(self, '삭제 오류', f'용어집 삭제에 실패했습니다.\n\n{e}')
             return
@@ -348,7 +410,7 @@ class GlossaryManagerDialog(QDialog):
         self.current_glossary = ''
         self.load_glossary_list()
 
-        QMessageBox.information(self, '삭제 완료', f"'{name}' 용어집이 삭제되었습니다.")
+        QMessageBox.information(self, '삭제 완료', f"'{glossary_key.display_title(name, self.data)}' 용어집이 삭제되었습니다.")
 
     def closeEvent(self, event):
         event.accept()

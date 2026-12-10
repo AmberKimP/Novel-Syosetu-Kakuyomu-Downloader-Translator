@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
 )
 from .widgets import SmoothScrollArea
 from . import card as cd
+from UI import ui_codes
 
 
 class RecommendSessionTab(QWidget):
@@ -99,6 +100,7 @@ class RecommendSessionTab(QWidget):
         else:
             for order, work in enumerate(self.works):
                 card = cd.RecommendedWorkCard(work, order + 1, self.parent_dialog)
+                card.setProperty(ui_codes.LATE, True)
                 card.work_excluded.connect(self.parent_dialog.on_work_excluded)
                 card.work_excluded.connect(self.on_card_excluded)
                 self.cards_layout.addWidget(card)
@@ -302,6 +304,7 @@ class RecommendWorkspacePanel(QWidget):
             condition=condition,
             parent=self
         )
+        session_tab.setProperty(ui_codes.LATE, True)
         session_tab.close_requested.connect(self.close_session_tab)
         session_tab.count_changed.connect(self.on_session_count_changed)
 

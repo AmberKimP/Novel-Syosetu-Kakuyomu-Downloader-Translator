@@ -4,7 +4,7 @@ import time
 import weakref
 
 from ai import AiRoute, AiTarget
-from system.load_save import load_data, save_data
+from system.load_save import load_data, save_data, SAVE_LOCK
 from trans.trans_ai_utils import glossary_text, extract_glossary
 
 API = ''
@@ -17,6 +17,11 @@ CUSTOM_AI_PROMPT = ''
 MAX_RETRIES = 3
 MAX_SPLIT_DEPTH = 4
 ONE_MAX = False
+AUTO_NEW_TERMS = True  # 번역 중 AI가 보고한 새 고유명사를 용어집에 자동 추가
+CLAUDE_BUDGET_USD = 20.0  # 번역 실행 1회의 유료 AI 추정 비용 상한(USD). 0이면 무제한
+CLAUDE_BATCH = False  # Claude 번역을 Message Batches API(50% 할인, 결과 지연)로 보낸다
+GEMINI_BATCH = False  # Gemini 번역을 Batch API(50% 할인, 결과 지연)로 보낸다 (gemini-* 모델만)
+BUDGET_INCLUDE_GEMINI = True  # Gemini·Vertex 비용도 상한에 포함 (무료 키만 쓰면 끈다)
 
 USE_ADVANCED_CENSOR = False
 CENSOR_SHUFFLE = True
@@ -26,40 +31,173 @@ CENSOR_PAPAGO = False
 IMG_TAG_PATTERN = re.compile(r'-img-:[^\s\r\n]+')
 
 _LOOP_LOCKS = weakref.WeakKeyDictionary()
-_cooldown_until = 0.0
-_switches_in_cycle = 0
-_last_switch_time = 0.0
+_SAVE_LOCK = SAVE_LOCK  # 스레드마다 이벤트 루프가 달라 asyncio 락만으로는 저장 경쟁을 막지 못한다
+
+# 타깃별 상태. 기본 타깃(Gemini)의 키는 기존 호환을 위해 API/API_KEYS/API_INDEX 전역에 둔다.
+# 그 외 타깃의 키는 _TARGET_POOLS[target] = {'keys': [...], 'index': int}
+_TARGET_POOLS = {}
+_cooldown_until = {}
+_switch_state = {}  # target -> [switches_in_cycle, last_switch_time]
+_key_blocks = {}  # target -> {key: blocked_until}. inf = 세션 동안 제외(무효 키)
+_dirty_targets = set()  # 로테이션으로 인덱스가 바뀌었지만 아직 저장하지 않은 타깃
+
+DAILY_QUOTA_BLOCK_SEC = 3600.0
+PERMISSION_BLOCK_SEC = 600.0  # 403: 키 외 원인(지역/프로젝트 설정)일 수 있어 세션 전체가 아니라 잠시만 제외
 
 ai_route = AiRoute(ai_target=AI_TARGET, api=API)
+
+
+def parse_budget(value, default=20.0) -> float:
+    """'20', 20, '0 (무제한)' 같은 값을 USD 실수로 바꾼다. 음수·오류는 default."""
+    m = re.match(r'\s*(\d+(?:\.\d+)?)', str(value if value is not None else ''))
+    if not m:
+        return float(default)
+    return float(m.group(1))
 
 
 class ForceStopException(Exception):
     pass
 
 
-def _reset_switch_state():
-    global _cooldown_until, _switches_in_cycle, _last_switch_time
-    _cooldown_until = 0.0
-    _switches_in_cycle = 0
-    _last_switch_time = 0.0
+def _tkey(target=None) -> int:
+    return int(AiRoute.DEFAULT_TARGET if target is None else target)
 
 
-def set_cooldown(seconds: float):
-    global _cooldown_until
-    _cooldown_until = max(_cooldown_until, time.time() + float(seconds))
+def _is_default(target=None) -> bool:
+    return _tkey(target) == int(AiRoute.DEFAULT_TARGET)
 
 
-def get_cooldown_remaining() -> float:
-    global _cooldown_until
-    return max(0.0, _cooldown_until - time.time())
+def _reset_switch_state(target=None):
+    """사용자가 키/인덱스를 직접 바꿨을 때: 쿨다운·전환 횟수·제외 목록을 초기화한다."""
+    t = _tkey(target)
+    _cooldown_until.pop(t, None)
+    _switch_state.pop(t, None)
+    _key_blocks.pop(t, None)
+    _dirty_targets.discard(t)
 
 
-async def wait_cooldown():
+def _unblock_key(target, key):
+    _key_blocks.get(_tkey(target), {}).pop(key, None)
+
+
+def block_key(target, key, seconds=None):
+    """키를 제외한다. seconds=None이면 세션 동안(무효 키), 아니면 그 시간 동안(일일 할당량 소진)."""
+    if not key:
+        return
+    until = float('inf') if seconds is None else time.time() + float(seconds)
+    blocks = _key_blocks.setdefault(_tkey(target), {})
+    blocks[key] = max(blocks.get(key, 0.0), until)
+
+
+def is_key_usable(target, key) -> bool:
+    if not key:
+        return False
+    return _key_blocks.get(_tkey(target), {}).get(key, 0.0) <= time.time()
+
+
+def get_usable_keys(target=None):
+    """제외되지 않은 고유 키 목록(순서 유지)."""
+    seen, out = set(), []
+    for k in get_keys(target):
+        if k not in seen and is_key_usable(target, k):
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+def set_cooldown(seconds: float, target=None):
+    t = _tkey(target)
+    _cooldown_until[t] = max(_cooldown_until.get(t, 0.0), time.time() + float(seconds))
+
+
+def get_cooldown_remaining(target=None) -> float:
+    return max(0.0, _cooldown_until.get(_tkey(target), 0.0) - time.time())
+
+
+async def wait_cooldown(target=None):
     while True:
-        rem = get_cooldown_remaining()
+        rem = get_cooldown_remaining(target)
         if rem <= 0:
             break
         await asyncio.sleep(min(rem, 0.5))
+
+
+def _clean_keys(keys):
+    if not isinstance(keys, (list, tuple)):
+        return []
+    return [str(k).strip() for k in keys if str(k).strip()]
+
+
+def _dedupe_keys(keys, active_index=0):
+    """공백 제거·빈 값 제거·중복 제거(첫 등장 순서 유지). 활성 인덱스는 같은 키를 가리키도록 보정한다."""
+    items = [str(k).strip() for k in keys] if isinstance(keys, (list, tuple)) else []
+    try:
+        idx = int(active_index)
+    except (ValueError, TypeError):
+        idx = 0
+    active = items[idx] if 0 <= idx < len(items) else ''
+    clean = []
+    for k in items:
+        if k and k not in clean:
+            clean.append(k)
+    if not clean:
+        return [], 0
+    if active in clean:
+        return clean, clean.index(active)
+    return clean, max(0, min(idx, len(clean) - 1))
+
+
+def get_keys(target=None):
+    """타깃의 API 키 목록."""
+    if _is_default(target):
+        return API_KEYS
+    return _TARGET_POOLS.get(_tkey(target), {}).get('keys', [])
+
+
+def get_active_key(target=None) -> str:
+    """타깃의 현재 활성 API 키."""
+    if _is_default(target):
+        return API
+    pool = _TARGET_POOLS.get(_tkey(target))
+    if not pool or not pool['keys']:
+        return ''
+    return pool['keys'][pool['index']]
+
+
+def set_target_keys(target, keys, active_index=0):
+    """타깃의 키 풀을 메모리에 반영한다. 기본 타깃은 기존 set_api_keys(저장 포함)를 사용한다."""
+    if _is_default(target):
+        set_api_keys(keys, active_index)
+        return
+    clean, idx = _dedupe_keys(keys, active_index)
+    old_keys, old_idx = get_keys(target), _get_index(target)
+    _TARGET_POOLS[_tkey(target)] = {'keys': clean, 'index': idx}
+    if clean != old_keys:
+        _reset_switch_state(target)
+    else:
+        # 같은 키 목록을 다시 저장(시작/닫기 때의 설정 저장)한 것뿐이면 제외 목록·쿨다운은 유지한다.
+        # 사용자가 다른 키를 직접 골랐다면 그 키는 다시 사용 가능하게 한다(수동 재활성화).
+        _dirty_targets.discard(_tkey(target))
+        if clean and idx != old_idx:
+            _unblock_key(target, clean[idx])
+
+
+def _load_target_pools(data):
+    for t in AiRoute.TARGET_NAMES:
+        if _is_default(t):
+            continue
+        single_k, list_k, idx_k = AiRoute.get_storage_keys(t)
+        keys = _clean_keys(data.get(list_k, []))
+        single = str(data.get(single_k, '') or '').strip()
+        if not keys and single:
+            keys = [single]
+        try:
+            idx = int(data.get(idx_k, 0))
+        except (ValueError, TypeError):
+            idx = 0
+        idx = idx if 0 <= idx < len(keys) else 0
+        _TARGET_POOLS[int(t)] = {'keys': keys, 'index': idx}
+        _reset_switch_state(t)
 
 
 def _get_switch_lock():
@@ -119,15 +257,16 @@ def set_api_key(api_key):
 
 def set_api_keys(keys, active_index=0):
     global API, API_KEYS, API_INDEX
-    API_KEYS = [str(k).strip() for k in keys if str(k).strip()]
-    if not API_KEYS:
-        API_INDEX = 0
-        API = ''
-    else:
-        API_INDEX = max(0, min(int(active_index), len(API_KEYS) - 1))
-        API = API_KEYS[API_INDEX]
+    old_keys, old_idx = list(API_KEYS), API_INDEX
+    API_KEYS, API_INDEX = _dedupe_keys(keys, active_index)
+    API = API_KEYS[API_INDEX] if API_KEYS else ''
     ai_route.set_api(API)
-    _reset_switch_state()
+    if API_KEYS != old_keys:
+        _reset_switch_state()
+    else:
+        _dirty_targets.discard(_tkey())
+        if API_KEYS and API_INDEX != old_idx:
+            _unblock_key(None, API)
     data = load_data()
     data['api'] = API
     data['api_keys'] = API_KEYS
@@ -151,48 +290,129 @@ def set_api_index(index):
     return True
 
 
-async def switch_api_key_safe(failed_key: str, wait_seconds: float = 0, log_callback=None):
-    global API, API_KEYS, API_INDEX, _switches_in_cycle, _last_switch_time
+def _get_index(target=None) -> int:
+    if _is_default(target):
+        return API_INDEX
+    return _TARGET_POOLS.get(_tkey(target), {}).get('index', 0)
+
+
+def _set_index(target, index):
+    """로테이션 중 인덱스 변경은 메모리에만 반영한다. 저장은 persist_key_state()에서 한 번."""
+    global API, API_INDEX
+    if _is_default(target):
+        API_INDEX = index
+        API = API_KEYS[API_INDEX]
+        ai_route.set_api(API)
+    else:
+        _TARGET_POOLS[_tkey(target)]['index'] = index
+    _dirty_targets.add(_tkey(target))
+
+
+def persist_key_state():
+    """로테이션으로 바뀐 활성 키 인덱스를 한 번에 저장한다(번역 종료/중지 시 호출)."""
+    with _SAVE_LOCK:
+        if not _dirty_targets:
+            return False
+        targets = list(_dirty_targets)
+        _dirty_targets.clear()
+        data = load_data()
+        for t in targets:
+            single_k, list_k, idx_k = AiRoute.get_storage_keys(t)
+            keys = get_keys(t)
+            if not keys:
+                continue
+            idx = _get_index(t)
+            data[single_k] = keys[idx]
+            data[list_k] = keys
+            data[idx_k] = idx
+        save_data(data)
+        return True
+
+
+def get_active_index(target=None) -> int:
+    return _get_index(target)
+
+
+def prepare_target_keys(target_list):
+    """번역 시작 전 검사. 키가 필요한 타깃마다 활성 키가 제외된 키면 사용 가능한 키로 옮긴다.
+
+    반환: 쓸 수 있는 키가 없는 첫 타깃의 이름. 모두 있으면 None.
+    """
+    for x in target_list:
+        if not AiRoute.requires_key(x):
+            continue
+        usable = get_usable_keys(x)
+        if not usable:
+            return AiRoute.get_target_name(x)
+        if not is_key_usable(x, get_active_key(x)):
+            _set_index(x, get_keys(x).index(usable[0]))
+    return None
+
+
+def _next_usable_index(target, keys, cur_index, failed_key):
+    for step in range(1, len(keys) + 1):
+        i = (cur_index + step) % len(keys)
+        if keys[i] != failed_key and is_key_usable(target, keys[i]):
+            return i
+    return None
+
+
+async def switch_away_from_key(failed_key: str, target=None):
+    """제외된(무효/할당량 소진) 키에서 다른 사용 가능한 키로 옮긴다.
+
+    반환: (사용 가능한 키가 있는지, 현재 인덱스)
+    """
     lock = _get_switch_lock()
     async with lock:
-        unique_keys = set(API_KEYS)
+        keys = get_keys(target)
+        cur_index = _get_index(target)
+        active = get_active_key(target)
+        if active != failed_key and is_key_usable(target, active):
+            return True, cur_index  # 다른 작업이 이미 옮겼다
+        if not keys:
+            return False, cur_index
+        next_index = _next_usable_index(target, keys, cur_index, failed_key)
+        if next_index is None:
+            return False, cur_index
+        _set_index(target, next_index)
+        return True, next_index
+
+
+async def switch_api_key_safe(failed_key: str, wait_seconds: float = 0, log_callback=None, target=None):
+    lock = _get_switch_lock()
+    async with lock:
+        keys = get_keys(target)
+        cur_index = _get_index(target)
+        unique_keys = set(get_usable_keys(target)) | {failed_key}
         if len(unique_keys) <= 1:
-            return False, API_INDEX, False, False
+            return False, cur_index, False, False
 
-        if get_cooldown_remaining() > 0:
-            return True, API_INDEX, False, True
+        if get_cooldown_remaining(target) > 0:
+            return True, cur_index, False, True
 
-        if API == failed_key:
+        if get_active_key(target) == failed_key:
+            t = _tkey(target)
+            state = _switch_state.setdefault(t, [0, 0.0])
             now = time.time()
             cooldown_sec = float(wait_seconds) if wait_seconds and float(wait_seconds) > 0 else 5.0
-            if _last_switch_time > 0 and (now - _last_switch_time) > max(cooldown_sec, 60.0):
-                _switches_in_cycle = 0
-            _last_switch_time = now
+            if state[1] > 0 and (now - state[1]) > max(cooldown_sec, 60.0):
+                state[0] = 0
+            state[1] = now
 
-            next_index = API_INDEX
-            for _ in range(len(API_KEYS)):
-                next_index = (next_index + 1) % len(API_KEYS)
-                if API_KEYS[next_index] != failed_key:
-                    break
+            next_index = _next_usable_index(target, keys, cur_index, failed_key)
+            if next_index is None:
+                return False, cur_index, False, False
 
-            _switches_in_cycle += 1
-            wrapped = _switches_in_cycle >= len(unique_keys)
+            state[0] += 1
+            wrapped = state[0] >= len(unique_keys)
             if wrapped:
-                _switches_in_cycle = 0
-                set_cooldown(cooldown_sec)
+                state[0] = 0
+                set_cooldown(cooldown_sec, target)
 
-            API_INDEX = next_index
-            API = API_KEYS[API_INDEX]
-            ai_route.set_api(API)
-            data = load_data()
-            data['api'] = API
-            data['api_keys'] = API_KEYS
-            data['api_index'] = API_INDEX
-            save_data(data)
-
-            return True, API_INDEX, True, wrapped
+            _set_index(target, next_index)
+            return True, next_index, True, wrapped
         else:
-            return True, API_INDEX, False, False
+            return True, cur_index, False, False
 
 
 def switch_to_next_api_key():
@@ -212,7 +432,7 @@ def switch_to_next_api_key():
 
 
 def rest():
-    global API, API_KEYS, API_INDEX, MAX_RETRIES, MAX_SPLIT_DEPTH, ONE_MAX
+    global API, API_KEYS, API_INDEX, MAX_RETRIES, MAX_SPLIT_DEPTH, ONE_MAX, AUTO_NEW_TERMS, CLAUDE_BUDGET_USD, CLAUDE_BATCH, GEMINI_BATCH, BUDGET_INCLUDE_GEMINI
     data = load_data()
     try:
         MAX_RETRIES = max(1, min(20, int(data.get('MAX_RETRIES', 3))))
@@ -223,6 +443,11 @@ def rest():
     except (ValueError, TypeError):
         MAX_SPLIT_DEPTH = 4
     ONE_MAX = bool(data.get('ONE_MAX', False))
+    AUTO_NEW_TERMS = bool(data.get('translate_auto_new_terms', True))
+    CLAUDE_BUDGET_USD = parse_budget(data.get('translate_claude_budget', 20))
+    CLAUDE_BATCH = bool(data.get('translate_claude_batch', False))
+    GEMINI_BATCH = bool(data.get('translate_gemini_batch', False))
+    BUDGET_INCLUDE_GEMINI = bool(data.get('translate_budget_include_gemini', True))
     raw_keys = data.get('api_keys', [])
     if isinstance(raw_keys, list):
         API_KEYS = [str(k).strip() for k in raw_keys if str(k).strip()]
@@ -249,6 +474,7 @@ def rest():
 
     ai_route.set_api(API)
     _reset_switch_state()
+    _load_target_pools(data)
 
 
 rest()

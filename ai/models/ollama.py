@@ -7,12 +7,26 @@ import subprocess
 
 from ai.registry import register_ai
 from ai.targets import AiTarget
-from .base import BaseAiModel, AiResponse
+from .base import BaseAiModel, AiResponse, ProviderError
+
+
+OLLAMA_TIMEOUT = 600
+OLLAMA_MIN_PREDICT = 8192
+
+
+def _is_refused(err: Exception) -> bool:
+    """서버가 아예 떠 있지 않음(연결 거부·연결 시간 초과). 생성 도중 끊긴 것과 구분한다."""
+    if isinstance(err, requests.exceptions.ConnectTimeout):
+        return True
+    msg = str(err).lower()
+    return any(k in msg for k in ("newconnectionerror", "failed to establish", "connection refused",
+                                  "actively refused"))
 
 
 @register_ai(
     target=AiTarget.OLLAMA,
     name="Ollama",
+    requires_key=False,
     default_model="translategemma:12b",
     popular_models=[
         "translategemma:12b",
@@ -54,7 +68,9 @@ from .base import BaseAiModel, AiResponse
         "br_start": 0,
         "isno_x": False,
         "thinking_budget": "기본값"
-    }
+    },
+    # /api/generate payload에 thinking 옵션이 없으므로 추론은 숨긴다
+    used_params={"rpm", "temperature", "concurrency", "br_start", "isno_x"},
 )
 class OllamaModel(BaseAiModel):
     def __init__(self, api_key: str = "", base_url: Optional[str] = None):
@@ -104,7 +120,8 @@ class OllamaModel(BaseAiModel):
             "options": {
                 "temperature": temperature,
                 "top_p": top_p,
-                "num_predict": -1
+                # 무한(-1)이면 반복 루프에 빠졌을 때 600초 타임아웃까지 생성한다. 넉넉한 상한을 두어 'length'로 끝나게 한다.
+                "num_predict": max(OLLAMA_MIN_PREDICT, len(message or "") * 4)
             }
         }
         if system_instruction:
@@ -112,12 +129,21 @@ class OllamaModel(BaseAiModel):
 
         def _call():
             try:
-                resp = requests.post(url, json=payload, timeout=600)
-                if resp.status_code != 200:
-                    raise RuntimeError(f"Ollama 오류 ({resp.status_code}): {resp.text}")
-                return resp.json().get("response", "")
-            except requests.exceptions.ConnectionError:
-                raise RuntimeError("로컬 Ollama 서버에 연결할 수 없습니다. Ollama 서버를 실행하세요.")
+                resp = requests.post(url, json=payload, timeout=OLLAMA_TIMEOUT)
+            except requests.exceptions.ReadTimeout:
+                # 로컬 모델이 이 크기를 제한 시간 안에 못 끝냄: 같은 크기로 다시 보내지 않고 나눈다
+                raise ProviderError(f"Ollama 응답 시간 초과 ({OLLAMA_TIMEOUT}초)", too_long=True, timeout=True)
+            except requests.exceptions.ConnectionError as e:
+                if _is_refused(e):
+                    raise ProviderError("로컬 Ollama 서버에 연결할 수 없습니다. Ollama 서버를 실행하세요.", fatal=True)
+                raise  # 생성 도중 끊김(서버 재시작 등): 연결 재시도 경로로
+            if resp.status_code != 200:
+                # 404: 모델을 받지 않음(ollama pull 필요) → fatal 판별, 503: 서버 바쁨 → 혼잡
+                raise ProviderError(f"Ollama 오류 ({resp.status_code}): {resp.text}", status_code=resp.status_code)
+            data = resp.json()
+            if data.get("done_reason") == "length":
+                raise ProviderError("Ollama 응답이 생성 한도(num_predict/컨텍스트)에 도달해 잘렸습니다 (출력 한도)", too_long=True)
+            return data.get("response", "")
 
         text = await asyncio.to_thread(_call)
         return AiResponse(text=text)

@@ -22,3 +22,5 @@ build.txt
 main.ico~
 test.bat
 workdatacache.db
+# Claude / oh-my-claudecode 작업 상태
+.omc/

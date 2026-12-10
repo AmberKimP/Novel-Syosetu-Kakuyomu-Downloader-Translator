@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
 from system.data import load_data, save_data
 from main.thread_pyqt import TitleTranslateWorker
 from .widgets import SmoothListWidget
+from UI import ui_codes
 
 
 class ExcludedWorkItemWidget(QWidget):
@@ -166,6 +167,7 @@ class RecommendExcludedPanel(QWidget):
                 url = key
 
             widget = ExcludedWorkItemWidget(key, title, title_ko, url, self)
+            widget.setProperty(ui_codes.LATE, True)
             widget.delete_requested.connect(self.remove_excluded)
 
             list_item = QListWidgetItem(self.list_widget)

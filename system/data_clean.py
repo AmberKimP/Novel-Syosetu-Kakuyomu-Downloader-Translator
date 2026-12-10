@@ -1,10 +1,39 @@
 from app_state import state
 
 import os
+import re
 import json
 from cryptography.fernet import Fernet
 
 from system.config import *
+
+
+# 기본 타깃 외 AI 타깃의 저장 키 이름: api_<name>, api_keys_<name>, api_index_<name>
+# (AiRoute.get_storage_keys와 같은 규칙). 시작 화면 마이그레이션처럼 ai 패키지를 아직
+# 불러오지 않은 시점에도 같은 결과가 나오도록 레지스트리 대신 이름 규칙으로만 판별한다.
+_SECRET_KEY_RE = re.compile(r"api_(keys_)?[a-z0-9_]+")
+_INDEX_KEY_RE = re.compile(r"api_index_[a-z0-9_]+")
+_DEFAULT_API_KEYS = ("api", "api_keys", "api_index")
+
+
+def _target_storage_keys(data: dict):
+    """data에서 (암호화할 키 이름, 인덱스 키 이름)을 찾는다. 기본 타깃 키는 제외."""
+    secret, index = set(), set()
+    for k, v in data.items():
+        if k in _DEFAULT_API_KEYS:
+            continue
+        if _INDEX_KEY_RE.fullmatch(k):
+            index.add(k)
+        elif _SECRET_KEY_RE.fullmatch(k) and isinstance(v, (str, list)):
+            secret.add(k)
+    return secret, index
+
+
+def _as_index(v) -> int:
+    try:
+        return max(0, int(v))
+    except (ValueError, TypeError):
+        return 0
 
 
 class Data_set:
@@ -90,6 +119,13 @@ def data_clean(data: dict):
     d.get_data("translate_models", [])
     d.get_data("translate_br_start", 0)
     d.get_data("translate_glossary_enabled", True)
+    d.get_data("translate_auto_new_terms", True)
+    d.get_data("translate_claude_budget", 20)
+    d.get_data("translate_claude_batch", False)
+    d.get_data("translate_gemini_batch", False)
+    d.get_data("translate_budget_include_gemini", True)
+    d.get_data("translate_log_max_lines", 5000)
+    d.get_data("translate_active_model", 0)
     d.get_data("translate_isno_x", False)
     d.get_data("translate_thinking_budget", "기본값")
 
@@ -106,6 +142,10 @@ def data_clean(data: dict):
     d.set_src(DATA_FILE_DICT)
     d.get_data("dictionary", {})
     d.get_data("global_dictionary", {})
+    # 작품 단위 용어집 (glossary/glossary_key.py): 표시 이름, 병합된 옛 키, 다운로드 파일 → 작품 ID
+    d.get_data("dictionary_titles", {})
+    d.get_data("dictionary_aliases", {})
+    d.get_data("download_work_ids", {})
 
     api_val = data.get("api", "")
     api_keys_val = data.get("api_keys", [])
@@ -116,6 +156,17 @@ def data_clean(data: dict):
     d.get_data_api("api", KEY_FILE_PATH)
     d.get_data_api("api_keys", KEY_FILE_PATH)
     d.get_data("api_index", 0)
+
+    # 기본 타깃 외 AI 타깃의 키 (api_<name>, api_keys_<name>, api_index_<name>)
+    secret_keys, index_keys = _target_storage_keys(data)
+    for k in sorted(data.keys()):
+        if k in index_keys:
+            d.get_data(k, 0)
+            d.data_dict[d.src][k] = _as_index(data[k])
+        elif k in secret_keys:
+            d.get_data_api(k, KEY_FILE_PATH)
+    if "ollama_url" in data:
+        d.get_data("ollama_url", "")
     
     d.set_src(DATA_FILE_RECOMMEND)
     d.get_data("recommend_excluded", {})

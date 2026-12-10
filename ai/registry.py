@@ -1,5 +1,9 @@
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Type
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Type
+
+ALL_PARAMS: FrozenSet[str] = frozenset(
+    {"rpm", "temperature", "concurrency", "br_start", "isno_x", "thinking_budget"}
+)
 
 
 @dataclass
@@ -13,6 +17,8 @@ class AiProviderInfo:
     matcher: Optional[Callable[[str], bool]] = None
     default_config: Dict[str, Any] = field(default_factory=dict)
     is_default_target: bool = False
+    requires_key: bool = True
+    used_params: FrozenSet[str] = ALL_PARAMS
 
 
 class AiRegistry:
@@ -29,6 +35,8 @@ class AiRegistry:
         matcher: Optional[Callable[[str], bool]] = None,
         default_config: Optional[Dict[str, Any]] = None,
         is_default: bool = False,
+        requires_key: bool = True,
+        used_params: Optional[Iterable[str]] = None,
     ):
         def decorator(model_class: Type):
             cfg = {
@@ -52,6 +60,8 @@ class AiRegistry:
                 matcher=matcher,
                 default_config=cfg,
                 is_default_target=is_default,
+                requires_key=requires_key,
+                used_params=ALL_PARAMS if used_params is None else frozenset(used_params),
             )
             cls._providers[int(target)] = info
             return model_class

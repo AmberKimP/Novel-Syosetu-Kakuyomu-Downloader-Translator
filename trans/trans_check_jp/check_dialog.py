@@ -8,6 +8,7 @@ from .widgets import AutoResizingTextEdit, SEMI_TRANS_BTN_STYLE
 from .workers import GlossaryExtractWorker, JapaneseTranslateWorker
 from .glossary_dialog import JapaneseGlossaryDialog
 from trans.trans_ai_utils import apply_japanese_corrections
+from UI import ui_codes
 
 class JapaneseCheckDialog(QDialog):
     def __init__(self, inspection_data, parent=None):
@@ -205,6 +206,7 @@ class JapaneseCheckDialog(QDialog):
                 last_chunk_key = chunk_key
 
                 chunk_sep_box = QFrame()
+                chunk_sep_box.setProperty(ui_codes.LATE, True)
                 chunk_sep_box.setObjectName("chunkSepBox")
                 chunk_sep_box.setStyleSheet("QFrame{background:transparent;}")
                 sep_layout = QHBoxLayout(chunk_sep_box)
@@ -226,6 +228,7 @@ class JapaneseCheckDialog(QDialog):
             current_chunk_indices.append(idx)
 
             row_widget = QWidget()
+            row_widget.setProperty(ui_codes.LATE, True)
             row_widget.setObjectName("Fs")
             row_widget.setStyleSheet("QWidget#Fs{background:transparent;}")
             row_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)

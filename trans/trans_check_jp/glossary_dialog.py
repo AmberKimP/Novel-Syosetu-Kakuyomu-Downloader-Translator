@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
 )
 from .widgets import AutoResizingTextEdit, SEMI_TRANS_BTN_STYLE
 from .workers import JapaneseTranslateWorker
+from UI import ui_codes
 
 
 class JapaneseGlossaryDialog(QDialog):
@@ -121,6 +122,7 @@ class JapaneseGlossaryDialog(QDialog):
             current_val = self.parent_dialog.glossary_dict.get(word, word)
 
             row_widget = QWidget()
+            row_widget.setProperty(ui_codes.LATE, True)
             row_widget.setObjectName("Fs")
             row_widget.setStyleSheet("QWidget#Fs{background:transparent;}")
             row_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)

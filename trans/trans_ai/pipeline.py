@@ -3,15 +3,124 @@ import os
 import down.down as down
 from ai import AiTarget
 from trans.prompt_sanitizer import get_safety_settings
-from trans.trans_ai_utils import save_translation_json, save_translation_txt
+from trans.trans_ai_utils import save_translation_json, save_translation_txt, episode_range_labels
+from . import config
 from .config import ForceStopException
-from .chunk_utils import _is_stopped, prepare_output_paths
-from .chunk_translator import translate_chunk_safe_async
+from .chunk_utils import _is_stopped, prepare_output_paths, read_chunk_cache, write_chunk_cache, emit_translation_output
+from .chunk_translator import translate_chunk_safe_async, ChunkFailedError
+from .episode_cache import emit_volumes, clear_plan
 from .runner import run_worker_pool
+from .new_terms import make_collector, strip_new_terms_block
+from .model_worker import apply_batch_mode, worker_supports_batch
+from ai import usage as ai_usage
+
+
+def _start_claude_run(workers, pending_items, log_callback, check_i):
+    """이번 실행의 유료 AI 사용량 계측기를 건다(비용 상한·배치 모드 포함)."""
+    def _log(msg):
+        if log_callback and not (check_i and check_i()):
+            log_callback(msg)
+
+    capped = {int(AiTarget.CLAUDE)}
+    if config.BUDGET_INCLUDE_GEMINI:
+        capped |= {int(AiTarget.GEMINI), int(AiTarget.VERTEX)}
+    targets = {int(w.ai_target) for w in workers}
+    has_capped = bool(targets & capped)
+    wanted = set()
+    if config.CLAUDE_BATCH:
+        wanted.add(int(AiTarget.CLAUDE))
+    if config.GEMINI_BATCH:
+        wanted.add(int(AiTarget.GEMINI))
+    # 배치를 지원하는 모델(Claude 전체, Gemini는 gemini-*)이 실제로 쓰일 때만 켠다
+    batch = {int(w.ai_target) for w in workers if int(w.ai_target) in wanted and worker_supports_batch(w)}
+    run = ai_usage.start_run(config.CLAUDE_BUDGET_USD if has_capped else 0, batch, _log, capped)
+    if batch:
+        apply_batch_mode(workers, pending_items, batch)
+        names = ', '.join(ai_usage.target_label(t) for t in sorted(batch))
+        _log(f'{names} 배치 모드: 남은 청크를 배치로 묶어 보냅니다 (50% 할인, 결과까지 수 분~수 시간)')
+    if run.budget_usd > 0:
+        names = ', '.join(ai_usage.target_label(t) for t in sorted(targets & capped))
+        _log(f'AI 비용 상한: 이번 실행 약 ${run.budget_usd:g} (적용: {names}, 도달하면 해당 AI로는 남은 청크를 보내지 않습니다)')
+    return run, _log
+
+
+class _Handoff:
+    """크레딧 소진·비용 상한으로 막힌 AI의 청크를 아직 쓸 수 있는 다른 AI 워커에게 넘긴다.
+
+    asyncio 한 스레드 안에서만 쓰며, 확인과 put_nowait 사이에 await가 없어 경쟁이 없다.
+    """
+
+    IDLE_POLL = 0.2
+
+    def __init__(self, run, workers):
+        self.run = run
+        # AI -> 아직 끝나지 않은 워커 태스크 수. 태스크가 시작되기 전부터 세어 둬야
+        # 첫 요청이 곧바로 실패해도 넘겨받을 워커가 있다는 것을 안다(run_worker_pool과 같은 개수).
+        self.active = {}
+        for w in workers:
+            t = int(w.ai_target)
+            self.active[t] = self.active.get(t, 0) + int(w.max_concurrent)
+        self.in_flight = {}  # AI -> 처리 중인 청크 수
+
+    def leave(self, worker):
+        t = int(worker.ai_target)
+        self.active[t] = self.active.get(t, 1) - 1
+
+    def blocked(self, worker):
+        return self.run.blocked(worker.ai_target)
+
+    def begin(self, worker):
+        t = int(worker.ai_target)
+        self.in_flight[t] = self.in_flight.get(t, 0) + 1
+
+    def end(self, worker):
+        t = int(worker.ai_target)
+        self.in_flight[t] = self.in_flight.get(t, 1) - 1
+
+    def should_wait(self, worker):
+        """큐가 비었어도 다른 AI가 처리 중인 청크가 있으면 기다린다: 그 AI가 멈추면 청크를 넘겨받아야 한다."""
+        if self.blocked(worker):
+            return False
+        mine = int(worker.ai_target)
+        return any(n > 0 and t != mine for t, n in self.in_flight.items())
+
+    def try_requeue(self, worker, entry, queue, check, check_i):
+        """막힌 AI의 청크를 다시 큐에 넣는다. 받아 줄 다른 AI 워커가 없으면 False."""
+        if _is_stopped(check, check_i) or not self.blocked(worker):
+            return False
+        if not any(n > 0 and not self.run.blocked(t) for t, n in self.active.items()):
+            return False
+        queue.put_nowait(entry)
+        return True
+
+
+def _harvest(work, item, text, log_callback, check_i, label=''):
+    """끝난 청크를 작품 화 캐시에 나눠 저장한다 (다른 범위를 번역할 때 이 화들은 건너뛴다)."""
+    meta = getattr(item, 'ep_meta', None)
+    if work is None or not meta:
+        return
+    try:
+        if not work.harvest(meta, text) and 'eps' in meta and log_callback and not (check_i and check_i()):
+            log_callback(f'{label}[{item.idx}번 청크] 화 경계가 원문과 달라 화 캐시에 저장하지 않았습니다 (다음 번역 때 이 화들은 다시 번역)')
+    except Exception as e:
+        if log_callback and not (check_i and check_i()):
+            log_callback(f'{label}[{item.idx}번 청크] 화 캐시 저장 실패: {e}')
+
+
+def _write_plan(work, ai_dir, items, log_callback, check_i, label=''):
+    if work is None:
+        clear_plan(ai_dir)
+        return
+    try:
+        work.write_plan(ai_dir, items)
+    except Exception as e:
+        if log_callback and not (check_i and check_i()):
+            log_callback(f'{label}화 캐시 계획 저장 실패: {e}')
 
 
 class TranslationItem:
-    def __init__(self, idx, source_text=None, orig_text=None, pre_translated=None, check_disk_cache=False, on_error='novel', log_extra=None):
+    def __init__(self, idx, source_text=None, orig_text=None, pre_translated=None, check_disk_cache=False, on_error='novel', log_extra=None, ep_meta=None):
+        self.ep_meta = ep_meta  # 작품 화 캐시: 이 청크에 든 화들 (episode_cache.WorkCache.plan)
         self.idx = idx
         self.source_text = source_text
         self.orig_text = orig_text if orig_text is not None else (source_text or '')
@@ -37,10 +146,15 @@ async def run_translation_batch(
     raw_txt_info=None,
     epub_text_builder=None,
     session_id=None,
-    chunk_callback=None
+    chunk_callback=None,
+    glossary_title=None,
+    work=None
 ):
     out, safe, ai_dir = prepare_output_paths(title, max_chars)
+    _write_plan(work, ai_dir, items, log_callback, check_i)
     safety_settings = get_safety_settings()
+    # glossary_title이 None이면 세션에 등록된 작품명을 쓴다
+    term_collector = make_collector(session_id, glossary_title, dicts, log_callback, check_i=check_i)
 
     translated_parts = [None] * len(items)
     original_chunks = [None] * len(items)
@@ -54,6 +168,8 @@ async def run_translation_batch(
     lock = asyncio.Lock()
     total_items = len(items)
     pending_items = sum(1 for it in items if it.pre_translated is None)
+    claude_run, _run_log = _start_claude_run(workers, pending_items, log_callback, check_i)
+    handoff = _Handoff(claude_run, workers)
     if chunk_callback:
         first_w = workers[0] if workers else None
         chunk_callback({
@@ -77,11 +193,12 @@ async def run_translation_batch(
             'chunks': [
                 {
                     'idx': it.idx,
+                    'label': f'청크 {it.idx} ({ep_label})',
                     'source': it.orig_text or it.source_text or '',
                     'status': '완료' if it.pre_translated is not None else '대기중',
                     'result': it.pre_translated or '',
                 }
-                for it in items
+                for it, ep_label in zip(items, episode_range_labels([i.orig_text or i.source_text or '' for i in items], raw=raw))
             ],
         })
 
@@ -96,14 +213,15 @@ async def run_translation_batch(
 
         if item.check_disk_cache and os.path.exists(file_path):
             try:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    saved_text = f.read()
+                saved_text = strip_new_terms_block(read_chunk_cache(
+                    file_path, item.source_text or item.orig_text, strict=bool(item.ep_meta)))
                 if saved_text and not saved_text.startswith('[번역 실패'):
                     skip_msg = f'[{item.idx}/{total_items}] [{worker.model_name}] 이미 저장된 파일 존재 → 건너뜀'
                     if log_callback and not (check_i and check_i()):
                         log_callback(skip_msg)
                     if chunk_callback:
                         chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}', 'idx': item.idx, 'status': '완료', 'result': saved_text})
+                    _harvest(work, item, saved_text, log_callback, check_i)
                     async with lock:
                         translated_parts[pos] = saved_text
                         original_chunks[pos] = item.orig_text
@@ -149,23 +267,32 @@ async def run_translation_batch(
                     ai_target=worker.ai_target,
                     semaphore=worker.semaphore,
                     concurrency=max(1, min(worker.max_concurrent, pending_items or total_items)) if int(worker.ai_target) == int(AiTarget.PLAYGROUND) else worker.max_concurrent,
-                    session_id=session_id
+                    session_id=session_id,
+                    term_collector=term_collector
                 )
 
                 if result_ignore or result_text is None or _is_stopped(check, check_i):
                     result_ignore_back = True
+                    if handoff.try_requeue(worker, (pos, item), queue, check, check_i):
+                        if chunk_callback:
+                            chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}', 'idx': item.idx, 'status': '대기중'})
+                        if log_callback and not (check_i and check_i()):
+                            log_callback(f'[{item.idx}/{total_items}] [{worker.model_name}] 이 AI는 멈춤 -> 다른 AI가 이어서 처리합니다')
+                        return
                     async with lock:
                         ignored = True
                     return
 
             _is_stopped(check, check_i)
+            result_text = strip_new_terms_block(result_text)  # 출력 전 최종 안전장치
 
             try:
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    f.write(result_text)
+                write_chunk_cache(file_path, result_text, item.source_text or item.orig_text)
             except Exception as save_err:
                 if log_callback and not (check_i and check_i()):
                     log_callback(f'[{item.idx}번 청크] 파일 저장 실패: {save_err}')
+            if item.pre_translated is None:
+                _harvest(work, item, result_text, log_callback, check_i)
 
             async with lock:
                 translated_parts[pos] = result_text
@@ -180,7 +307,7 @@ async def run_translation_batch(
             if chunk_callback:
                 chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}', 'idx': item.idx, 'status': '완료', 'result': result_text})
             if item.pre_translated is None and log_callback and not (check_i and check_i()):
-                log_callback(f'[{item.idx}/{total_items}] [{worker.model_name}] 청크 번역 완료: 성공')
+                log_callback(f'[{item.idx}/{total_items}] [{worker.model_name}] 청크 번역 완료: 성공{claude_run.cost_suffix()}')
 
         except (ForceStopException, asyncio.CancelledError):
             result_ignore_back = True
@@ -214,11 +341,11 @@ error 청크 next
                     pass
             else:
                 result_text = item.source_text
-                try:
-                    with open(file_path, 'w', encoding='utf-8') as f_out:
-                        f_out.write(result_text)
-                except Exception:
-                    pass
+                if not isinstance(e, ChunkFailedError):  # 실패한 청크의 원문을 '번역됨'으로 캐시하지 않는다(다시 실행하면 재번역)
+                    try:
+                        write_chunk_cache(file_path, result_text, item.source_text or item.orig_text)
+                    except Exception:
+                        pass
                 async with lock:
                     translated_parts[pos] = result_text
                     original_chunks[pos] = item.orig_text
@@ -234,19 +361,38 @@ error 청크 next
                         progress_callback(completed_count, total_items, f'{completed_count}/{total_items} 청크 완료')
 
     async def model_worker(worker, worker_number):
-        while True:
-            if _is_stopped(check, check_i):
-                return
-            try:
-                pos, item = queue.get_nowait()
-            except asyncio.QueueEmpty:
-                return
-            try:
-                await process_item(pos, item, worker)
-            finally:
-                queue.task_done()
+        try:
+            while True:
+                if _is_stopped(check, check_i) or handoff.blocked(worker):
+                    return
+                try:
+                    pos, item = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    if handoff.should_wait(worker):
+                        await asyncio.sleep(handoff.IDLE_POLL)
+                        continue
+                    return
+                handoff.begin(worker)
+                try:
+                    await process_item(pos, item, worker)
+                finally:
+                    handoff.end(worker)
+                    queue.task_done()
+        finally:
+            handoff.leave(worker)
 
-    await run_worker_pool(workers, model_worker, check_i)
+    try:
+        await run_worker_pool(workers, model_worker, check_i)
+        if not queue.empty():
+            # 모든 AI가 크레딧 소진·비용 상한으로 멈춰 큐에 청크가 남았다: 미완료로 처리
+            ignored = True
+            if log_callback and not (check_i and check_i()):
+                log_callback(f'중지: 남은 청크 {queue.qsize()}개는 요청하지 않았습니다. 같은 설정으로 다시 실행하면 이어서 번역합니다.')
+    finally:
+        if term_collector is not None:
+            term_collector.finish()  # 완료·중지·오류 모두에서 새 용어 저장
+        if claude_run.requests:
+            _run_log(claude_run.summary())
 
     _is_stopped(check, check_i)
 
@@ -280,7 +426,7 @@ error 청크 next
         epub_text = epub_text_builder(final_result)
         _is_stopped(check, check_i)
         if not _is_stopped(check, check_i):
-            down.create_epub_from_merged_txt(txt_value=epub_text, RAW=raw)
+            emit_translation_output(epub_text, raw, log_callback)
 
     saved_path = json_path if (json_saved and os.path.exists(json_path)) else (json_path if json_saved else '')
     return final_result, saved_path
@@ -300,9 +446,14 @@ class MultiTranslationJob:
         dicts=None,
         raw_txt_info=None,
         epub_text_builder=None,
-        on_completed=None
+        on_completed=None,
+        glossary_title='',
+        work=None
     ):
+        self.work = work  # 작품 화 캐시 (None 이면 예전 방식)
         self.job_idx = job_idx
+        self.glossary_title = glossary_title or ''
+        self.term_collector = None
         self.session_id = session_id
         self.title = title
         self.max_chars = max_chars
@@ -341,6 +492,8 @@ async def run_multi_translation_batch(
 
     total_items = sum(len(job.items) for job in jobs)
     pending_items = sum(1 for job in jobs for it in job.items if it.pre_translated is None)
+    claude_run, _run_log = _start_claude_run(workers, pending_items, log_callback, check_i)
+    handoff = _Handoff(claude_run, workers)
     completed_count = 0
     lock = asyncio.Lock()
     finalize_lock = asyncio.Lock()
@@ -353,6 +506,7 @@ async def run_multi_translation_batch(
     unified_chunks = []
     batch_targets = []
     global_idx = 0
+    collectors = {}  # 작품명 -> 새 용어 수집기
 
     for job in jobs:
         out, safe, ai_dir = prepare_output_paths(job.title, job.max_chars)
@@ -360,6 +514,17 @@ async def run_multi_translation_batch(
         job.safe = safe
         job.ai_dir = ai_dir
         batch_targets.append(ai_dir)
+        _write_plan(job.work, ai_dir, job.items, log_callback, check_i, label=f'[{job.title}] ')
+        # 같은 작품명의 파일들은 수집기(작업 용어집)를 하나로 공유한다
+        if job.glossary_title and job.glossary_title in collectors:
+            job.term_collector = collectors[job.glossary_title]
+        else:
+            job.term_collector = make_collector(
+                batch_id, job.glossary_title, job.dicts, log_callback,
+                label=f'[{job.glossary_title or job.title}] ', check_i=check_i
+            )
+            if job.glossary_title and job.term_collector is not None:
+                collectors[job.glossary_title] = job.term_collector
 
         job_retry_config = {
             'model_name': first_w.model_name if first_w else 'gemini-2.5-flash-lite',
@@ -374,12 +539,13 @@ async def run_multi_translation_batch(
         }
 
         job_total = len(job.items)
+        job_ep_labels = episode_range_labels([it.orig_text or it.source_text or '' for it in job.items], raw=job.raw)
         for pos, item in enumerate(job.items):
             global_idx += 1
             item.global_idx = global_idx
             unified_chunks.append({
                 'idx': global_idx,
-                'label': f'[{job.title}] {item.idx}/{job_total}',
+                'label': f'[{job.title}] {item.idx}/{job_total} ({job_ep_labels[pos]})',
                 'source': item.orig_text or item.source_text or '',
                 'status': '완료' if item.pre_translated is not None else '대기중',
                 'result': item.pre_translated or '',
@@ -461,6 +627,23 @@ async def run_multi_translation_batch(
                     if log_callback and not (check_i and check_i()):
                         log_callback(f'[{job.title}] 자동 검사 중 오류: {e}')
 
+            if job.work is not None and job.work.numbered and not _is_stopped(check, check_i):
+                # 화 번호를 아는 작품: 100화 단위 권으로 만든다 (자동 검사가 고친 청크 파일도 화 캐시에 반영)
+                try:
+                    def _log(msg, _t=job.title):
+                        if log_callback and not (check_i and check_i()):
+                            log_callback(f'[{_t}] {msg}')
+                    vol_ok = await asyncio.to_thread(emit_volumes, job.ai_dir, _log)
+                    if vol_ok is not None:
+                        if not vol_ok:
+                            job.epub_error = 'EPUB 일부 생성 실패'
+                        return
+                except Exception as e:
+                    job.epub_error = str(e)
+                    if log_callback and not (check_i and check_i()):
+                        log_callback(f'[{job.title}] 오류: EPUB 생성 실패 ({e})')
+                    return
+
             if job.epub_text_builder and not _is_stopped(check, check_i):
                 try:
                     epub_source = final_result
@@ -480,7 +663,7 @@ async def run_multi_translation_batch(
                             pass
                     epub_text = job.epub_text_builder(epub_source)
                     if not _is_stopped(check, check_i):
-                        epub_ok = await asyncio.to_thread(down.create_epub_from_merged_txt, txt_value=epub_text, RAW=job.raw)
+                        epub_ok = await asyncio.to_thread(emit_translation_output, epub_text, job.raw)
                         if log_callback and not (check_i and check_i()):
                             if epub_ok:
                                 log_callback(f'[{job.title}] EPUB 생성 완료')
@@ -508,14 +691,15 @@ async def run_multi_translation_batch(
 
         if item.check_disk_cache and os.path.exists(file_path):
             try:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    saved_text = f.read()
+                saved_text = strip_new_terms_block(read_chunk_cache(
+                    file_path, item.source_text or item.orig_text, strict=bool(getattr(item, 'ep_meta', None))))
                 if saved_text and not saved_text.startswith('[번역 실패'):
                     if log_callback and not (check_i and check_i()):
                         log_callback(f'[{job.title}] [{g_idx} - {worker.model_name}] 이미 저장된 파일 존재 → 건너뜀')
                     if chunk_callback:
                         chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx, 'status': '완료', 'result': saved_text})
                     should_finalize = False
+                    _harvest(job.work, item, saved_text, log_callback, check_i, label=f'[{job.title}] ')
                     async with lock:
                         job.translated_parts[pos] = saved_text
                         job.original_chunks[pos] = item.orig_text
@@ -564,23 +748,32 @@ async def run_multi_translation_batch(
                     ai_target=worker.ai_target,
                     semaphore=worker.semaphore,
                     concurrency=max(1, min(worker.max_concurrent, pending_items or total_items)) if int(worker.ai_target) == int(AiTarget.PLAYGROUND) else worker.max_concurrent,
-                    session_id=batch_id
+                    session_id=batch_id,
+                    term_collector=job.term_collector
                 )
 
                 if result_ignore or result_text is None or _is_stopped(check, check_i):
                     result_ignore_back = True
+                    if handoff.try_requeue(worker, (job, pos, item), queue, check, check_i):
+                        if chunk_callback:
+                            chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx, 'status': '대기중'})
+                        if log_callback and not (check_i and check_i()):
+                            log_callback(f'[{job.title}] [{g_idx} - {worker.model_name}] 이 AI는 멈춤 -> 다른 AI가 이어서 처리합니다')
+                        return
                     async with lock:
                         job.ignored = True
                     return
 
             _is_stopped(check, check_i)
+            result_text = strip_new_terms_block(result_text)  # 출력 전 최종 안전장치
 
             try:
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    f.write(result_text)
+                write_chunk_cache(file_path, result_text, item.source_text or item.orig_text)
             except Exception as save_err:
                 if log_callback and not (check_i and check_i()):
                     log_callback(f'[{job.title}] [{g_idx}번 청크] 파일 저장 실패: {save_err}')
+            if item.pre_translated is None:
+                _harvest(job.work, item, result_text, log_callback, check_i, label=f'[{job.title}] ')
 
             async with lock:
                 job.translated_parts[pos] = result_text
@@ -597,7 +790,7 @@ async def run_multi_translation_batch(
             if chunk_callback:
                 chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx, 'status': '완료', 'result': result_text})
             if item.pre_translated is None and log_callback and not (check_i and check_i()):
-                log_callback(f'[{job.title}] [{item.idx}/{job_total}] [{worker.model_name}] 청크 번역 완료: 성공')
+                log_callback(f'[{job.title}] [{item.idx}/{job_total}] [{worker.model_name}] 청크 번역 완료: 성공{claude_run.cost_suffix()}')
 
         except (ForceStopException, asyncio.CancelledError):
             result_ignore_back = True
@@ -633,11 +826,11 @@ error 청크 next
                     pass
             else:
                 result_text = item.source_text
-                try:
-                    with open(file_path, 'w', encoding='utf-8') as f_out:
-                        f_out.write(result_text)
-                except Exception:
-                    pass
+                if not isinstance(e, ChunkFailedError):  # 실패한 청크의 원문을 '번역됨'으로 캐시하지 않는다(다시 실행하면 재번역)
+                    try:
+                        write_chunk_cache(file_path, result_text, item.source_text or item.orig_text)
+                    except Exception:
+                        pass
                 async with lock:
                     job.translated_parts[pos] = result_text
                     job.original_chunks[pos] = item.orig_text
@@ -658,19 +851,42 @@ error 청크 next
                 _schedule_finalize(job)
 
     async def model_worker(worker, worker_number):
-        while True:
-            if _is_stopped(check, check_i):
-                return
-            try:
-                job, pos, item = queue.get_nowait()
-            except asyncio.QueueEmpty:
-                return
-            try:
-                await process_item(job, pos, item, worker)
-            finally:
-                queue.task_done()
+        try:
+            while True:
+                if _is_stopped(check, check_i) or handoff.blocked(worker):
+                    return
+                try:
+                    job, pos, item = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    if handoff.should_wait(worker):
+                        await asyncio.sleep(handoff.IDLE_POLL)
+                        continue
+                    return
+                handoff.begin(worker)
+                try:
+                    await process_item(job, pos, item, worker)
+                finally:
+                    handoff.end(worker)
+                    queue.task_done()
+        finally:
+            handoff.leave(worker)
 
-    await run_worker_pool(workers, model_worker, check_i)
+    try:
+        await run_worker_pool(workers, model_worker, check_i)
+        if not queue.empty():
+            # 모든 AI가 크레딧 소진·비용 상한으로 멈춰 큐에 청크가 남았다: 해당 작품은 미완료로 처리
+            left = queue.qsize()
+            while not queue.empty():
+                job, _, _ = queue.get_nowait()
+                job.ignored = True
+            if log_callback and not (check_i and check_i()):
+                log_callback(f'중지: 남은 청크 {left}개는 요청하지 않았습니다. 같은 설정으로 다시 실행하면 이어서 번역합니다.')
+    finally:
+        unique_collectors = {id(j.term_collector): j.term_collector for j in jobs if j.term_collector is not None}
+        for collector in unique_collectors.values():
+            collector.finish()  # 완료·중지·오류 모두에서 새 용어 저장
+        if claude_run.requests:
+            _run_log(claude_run.summary())
     if finalize_tasks:
         await asyncio.gather(*finalize_tasks, return_exceptions=True)
     _is_stopped(check, check_i)

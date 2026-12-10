@@ -13,6 +13,8 @@ import system.v as vsc
 import main.epub_setting as ep
 import main.update as im
 import system.data as data_iteam
+from system import trans_log
+from UI import ui_codes
 
 
 def export_env_settings(settings_dict):
@@ -163,6 +165,22 @@ class SettingComboBox(BaseSettingItem):
             self.combo.setCurrentIndex(idx)
 
 
+class SettingLogLinesCombo(SettingComboBox):
+    """직접 입력도 받는 줄 수 콤보. 값은 trans_log 규칙(최솟값 포함)으로 정리해 int로 돌려준다."""
+
+    def __init__(self, key, label_text="", parent=None):
+        items = ['1000', '3000', '5000', '10000', '20000']
+        super().__init__(key, label_text=label_text, items=items,
+                         default=str(trans_log.DEFAULT_MAX_LINES), stretch=True, parent=parent)
+        self.combo.setEditable(True)
+
+    def get_value(self):
+        return trans_log.parse_max_lines(self.combo.currentText())
+
+    def set_value(self, value):
+        self.combo.setCurrentText(str(trans_log.parse_max_lines(value if value is not None else self.default)))
+
+
 class SettingTextEdit(BaseSettingItem):
     def __init__(self, key, default="", placeholder="", min_height=70, parent=None):
         super().__init__(key, default)
@@ -228,6 +246,21 @@ class GeneralTab(BaseSettingsTab):
         self._refresh_theme_items()
         theme_layout.addWidget(self.theme_item.widget)
         layout.addWidget(theme_group)
+
+        log_group = QGroupBox("번역 로그 파일")
+        log_group.setObjectName('group_box')
+        log_layout = QVBoxLayout(log_group)
+        self.log_lines_item = self.register_item(
+            SettingLogLinesCombo("translate_log_max_lines", label_text="최대 줄 수:", parent=self)
+        )
+        self.log_lines_item.combo.setToolTip(
+            f'번역 로그를 파일로 저장합니다: {trans_log.LOG_DIR}\\{trans_log.CURRENT_NAME}\n'
+            '이 줄 수에 도달하면 시작·종료 날짜와 시간을 붙여 백업(translate_시작_종료.log)하고 새 파일에 이어 씁니다.\n'
+            f'로그 창에는 최근 100줄만 표시됩니다. 최솟값 {trans_log.MIN_MAX_LINES}.')
+        # 나중에 추가된 입력칸: 기존 UI 코드가 밀리지 않도록 맨 뒤 번호를 받는다
+        self.log_lines_item.combo.setProperty(ui_codes.LAST, True)
+        log_layout.addWidget(self.log_lines_item.widget)
+        layout.addWidget(log_group)
 
         layout.addStretch()
 

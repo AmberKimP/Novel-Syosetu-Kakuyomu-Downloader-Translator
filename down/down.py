@@ -16,7 +16,12 @@ def print_progress(current, total, prefix="진행", width=30):
     percent = current / total
     filled = int(width * percent)
     bar = "█" * filled + "░" * (width - filled)
-    print(f"\r[{prefix}] [{bar}] {percent * 100:6.2f}% ({current}/{total})", end="", flush=True)
+    # 콘솔 진행 표시일 뿐이다. 표준 출력이 cp949 등이라 막대 문자를 못 쓰면 EPUB 변환 전체가
+    # UnicodeEncodeError로 중단됐다(콘솔/파이프에 연결해 실행한 exe). 출력 실패는 무시한다.
+    try:
+        print(f"\r[{prefix}] [{bar}] {percent * 100:6.2f}% ({current}/{total})", end="", flush=True)
+    except (UnicodeError, OSError, ValueError):
+        pass
 
 def print_ai_progress(current, total):
     print_progress(current, total, "AI 문단 분석")

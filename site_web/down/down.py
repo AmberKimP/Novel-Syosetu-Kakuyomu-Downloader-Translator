@@ -79,11 +79,22 @@ def Download(
     if not os.path.exists(outfolder):
         os.makedirs(outfolder, exist_ok=True)
 
+    out_txt = f"{outfolder}/{clean_title}.txt"
     create_merged_txt(
         trs_path,
-        f"{outfolder}/{clean_title}.txt",
+        out_txt,
         book_title
     )
+
+    # 회차 범위가 다른 파일도 같은 용어집을 쓰도록 작품 ID를 기록한다 (txt 내용은 그대로)
+    try:
+        from glossary.glossary_key import record_download
+        record_download(
+            out_txt, site, title or book_title.split("|")[0].strip(),
+            fallback_key=f"work:{handler.site_name}:{clean_site}"
+        )
+    except Exception as e:
+        print(f"작품 ID 기록 실패: {e}")
 
     shutil.rmtree(trs_path, ignore_errors=True)
 

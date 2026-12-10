@@ -9,6 +9,7 @@ from ai import AiRoute, AiTarget
 from system.load_save import load_data, save_data
 import trans.trans_ai as trans_ai
 from .ui_factory import create_layout, create_button, create_label, clear_layout
+from UI import ui_codes
 
 
 class ApiManagerDialog(QDialog):
@@ -168,6 +169,7 @@ class ApiManagerDialog(QDialog):
 
         for i, key in enumerate(self.api_keys):
             row_widget = QWidget()
+            row_widget.setProperty(ui_codes.LATE, True)
             row_widget.setObjectName("object_api")
             row_layout = create_layout('h', (4, 4, 4, 4), spacing=8, parent=row_widget)
 
@@ -232,8 +234,10 @@ class ApiManagerDialog(QDialog):
 
         single_k, list_k, idx_k = self._get_key_names()
 
-        if self.ai_target == int(AiTarget.GEMINI):
-            trans_ai.set_api_keys(self.api_keys, self.selected_index)
+        trans_ai.set_target_keys(self.ai_target, self.api_keys, self.selected_index)
+        # 중복 제거·인덱스 보정이 반영된 목록으로 화면/저장값을 맞춘다.
+        self.api_keys = list(trans_ai.get_keys(self.ai_target))
+        self.selected_index = trans_ai.get_active_index(self.ai_target)
 
         data = load_data()
         data[list_k] = self.api_keys

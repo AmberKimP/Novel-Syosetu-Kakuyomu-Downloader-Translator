@@ -71,6 +71,58 @@ def _get_route(model: Optional[str] = None, ai_target: Optional[int] = None):
     return route, target, resolved_model
 
 
+def _target_api_key(target):
+    """타깃별 활성 API 키. 키가 필요 없는 타깃(Playground/Ollama)은 None."""
+    if not AiRoute.requires_key(target):
+        return None
+    try:
+        from trans.trans_ai import config as trans_config
+    except ImportError:
+        return None
+    return trans_config.get_active_key(target) or None
+
+
+class _NoUsableKey(Exception):
+    """사용 가능한 API 키가 모두 제외되어 추출을 계속할 수 없다."""
+
+
+async def _rotate_on_key_error(err, target, failed_key, route, session_id, log_callback, prefix):
+    """인증/일일 할당량 오류면 키를 제외하고 다음 키로 옮긴다(번역과 같은 정책).
+
+    반환: None(키 오류 아님), True(전환됨/이미 전환됨 -> 현재 키로 재시도).
+    사용 가능한 키가 없으면 _NoUsableKey를 던진다.
+    """
+    from trans.trans_ai import config as trans_config
+    if not AiRoute.requires_key(target) or not failed_key:
+        return None
+
+    if route.is_auth_error(err, target=target):
+        permanent = route.is_permanent_auth_error(err, target=target)
+        trans_config.block_key(target, failed_key, None if permanent else trans_config.PERMISSION_BLOCK_SEC)
+        reason = f"인증 실패: {err}"
+    elif route.is_rate_limit_error(err, target=target) and route.is_daily_quota_error(err, target=target):
+        trans_config.block_key(target, failed_key, trans_config.DAILY_QUOTA_BLOCK_SEC)
+        reason = "일일 할당량 소진"
+    else:
+        return None
+
+    # 같은 죽은 키로 동시에 실패한 다른 청크는 이미 옮겨진 키로 그냥 재시도한다(전환은 락 안에서 한 번만).
+    was_active = trans_config.get_active_key(target) == failed_key
+    has_key, new_idx = await trans_config.switch_away_from_key(failed_key, target=target)
+    if not has_key:
+        if log_callback:
+            log_callback(f"{prefix} 에러: 유효한 API 키 없음 ({reason}) -> 용어집 추출 중단")
+        raise _NoUsableKey()
+    if was_active:
+        try:
+            route.refresh_client(trans_config.get_active_key(target), session_id=session_id, target=target)
+        except Exception:
+            pass
+        if log_callback:
+            log_callback(f"{prefix} 경고: {reason} -> 해당 키를 제외하고 [{new_idx}]번 키로 재시도")
+    return True
+
+
 def _split_glossary_text(text, chunk):
     if not text:
         return []
@@ -306,6 +358,7 @@ async def _call_chunk_api_once(
     session_id=None,
     check=None,
     chunk_callback=None,
+    concurrency=1,
 ):
     if check and check():
         return False, None, False
@@ -313,48 +366,57 @@ async def _call_chunk_api_once(
     if check and check():
         return False, None, False
     route, target, model_name = _get_route(model, ai_target)
+    prefix = f"[용어집 {chunk_idx}/{total_chunks}]"
 
-    setting = {
-        "ai_target": target,
-        "model_name": model_name,
-        "system_instruction": SYSTEM_PROMPT_EXTRACTION,
-        "temperature": 0.1,
-        "top_p": 0.8,
-        "safety_settings": get_safety_settings(),
-        "session_id": session_id,
-    }
+    while True:
+        api_key = _target_api_key(target)
+        setting = {
+            "ai_target": target,
+            "model_name": model_name,
+            "system_instruction": SYSTEM_PROMPT_EXTRACTION,
+            "temperature": 0.1,
+            "top_p": 0.8,
+            "safety_settings": get_safety_settings(),
+            "session_id": session_id,
+            "api_key": api_key,
+            # Playground는 동일 session_id 안에서 풀(pool)로 동시 요청을 처리한다. 다른 타깃은 무시한다.
+            "concurrency": concurrency,
+        }
 
-    try:
-        response = await route.send_text(
-            message=f"다음 일본어 본문에서 용어집을 추출하십시오.\n\n{chunk_text}",
-            setting=setting
-        )
+        try:
+            response = await route.send_text(
+                message=f"다음 일본어 본문에서 용어집을 추출하십시오.\n\n{chunk_text}",
+                setting=setting
+            )
 
-        if _is_blocked_by_safety(response=response):
+            if _is_blocked_by_safety(response=response):
+                if log_callback:
+                    log_callback(f"{prefix} 안전 검열에 의해 차단됨 -> 영구 포기")
+                return False, None, True
+
+            if not response or not response.text:
+                return False, None, False
+
+            parsed = _parse_glossary_response(response.text, log_callback, chunk_text=chunk_text)
+            return True, parsed, False
+
+        except Exception as e:
+            if _is_blocked_by_safety(exception=e):
+                if log_callback:
+                    log_callback(f"{prefix} 검열 예외 감지 ({e}) -> 영구 포기")
+                return False, None, True
+
+            if await _rotate_on_key_error(e, target, api_key, route, session_id, log_callback, prefix):
+                continue
+
+            if route.is_connection_error(e, target=target):
+                route.refresh_client(_target_api_key(target), session_id=session_id, target=target)
+                if log_callback:
+                    log_callback(f"{prefix} 세션 연결 끊김 -> 재연결 완료")
+
             if log_callback:
-                log_callback(f"[용어집 {chunk_idx}/{total_chunks}] 안전 검열에 의해 차단됨 -> 영구 포기")
-            return False, None, True
-
-        if not response or not response.text:
+                log_callback(f"{prefix} 일시 오류: {e} (다른 청크로 순서 양보)")
             return False, None, False
-
-        parsed = _parse_glossary_response(response.text, log_callback, chunk_text=chunk_text)
-        return True, parsed, False
-
-    except Exception as e:
-        if _is_blocked_by_safety(exception=e):
-            if log_callback:
-                log_callback(f"[용어집 {chunk_idx}/{total_chunks}] 검열 예외 감지 ({e}) -> 영구 포기")
-            return False, None, True
-
-        if route.is_connection_error(e):
-            route.refresh_client(session_id=session_id)
-            if log_callback:
-                log_callback(f"[용어집 {chunk_idx}/{total_chunks}] 세션 연결 끊김 -> 재연결 완료")
-
-        if log_callback:
-            log_callback(f"[용어집 {chunk_idx}/{total_chunks}] 일시 오류: {e} (다른 청크로 순서 양보)")
-        return False, None, False
 
 
 def _parse_filter_keywords(raw_text):
@@ -390,6 +452,7 @@ async def _filter_system_and_terms_async(
     items = list(terms_to_check.items())
     batch_size = 80
     remove_keywords = set()
+    stop_filter = False
 
     for start in range(0, len(items), batch_size):
         if check and check():
@@ -402,37 +465,51 @@ async def _filter_system_and_terms_async(
             break
         route, target, model_name = _get_route(model, ai_target)
 
-        setting = {
-            "ai_target": target,
-            "model_name": model_name,
-            "system_instruction": FILTER_SYSTEM_PROMPT,
-            "temperature": 0.0,
-            "top_p": 0.8,
-            "safety_settings": get_safety_settings(),
-            "session_id": session_id,
-        }
+        while True:
+            api_key = _target_api_key(target)
+            setting = {
+                "ai_target": target,
+                "model_name": model_name,
+                "system_instruction": FILTER_SYSTEM_PROMPT,
+                "temperature": 0.0,
+                "top_p": 0.8,
+                "safety_settings": get_safety_settings(),
+                "session_id": session_id,
+                "api_key": api_key,
+            }
 
-        try:
-            response = await route.send_text(
-                message=f"다음 목록 중 제외할 너무 당연한 일반 단어를 골라내십시오.\n\n{terms_list_str}",
-                setting=setting
-            )
+            try:
+                response = await route.send_text(
+                    message=f"다음 목록 중 제외할 너무 당연한 일반 단어를 골라내십시오.\n\n{terms_list_str}",
+                    setting=setting
+                )
 
-            if _is_blocked_by_safety(response=response):
+                if _is_blocked_by_safety(response=response):
+                    if log_callback:
+                        log_callback("[2차 검증] 검열 차단됨 (해당 항목 원본 유지)")
+                    break
+
+                if not response or not response.text:
+                    break
+
+                raw_text = response.text.strip()
+                if raw_text:
+                    remove_keywords.update(_parse_filter_keywords(raw_text))
+                break
+
+            except Exception as e:
+                try:
+                    if await _rotate_on_key_error(e, target, api_key, route, session_id, log_callback, "[2차 검증]"):
+                        continue
+                except _NoUsableKey:
+                    stop_filter = True  # 더 호출할 수 없다. 남은 항목은 원본 유지
+                    break
                 if log_callback:
-                    log_callback("[2차 검증] 검열 차단됨 (해당 항목 원본 유지)")
-                continue
+                    log_callback(f"[2차 검증 오류] {e} (해당 항목 원본 유지)")
+                break
 
-            if not response or not response.text:
-                continue
-
-            raw_text = response.text.strip()
-            if raw_text:
-                remove_keywords.update(_parse_filter_keywords(raw_text))
-
-        except Exception as e:
-            if log_callback:
-                log_callback(f"[2차 검증 오류] {e} (해당 항목 원본 유지)")
+        if stop_filter:
+            break
 
     filtered = {k: v for k, v in terms_to_check.items() if k not in remove_keywords}
     removed_count = len(terms_to_check) - len(filtered)
@@ -451,7 +528,7 @@ def _select_best_category(categories):
     )
 
 
-async def _extract_glossary_async(
+async def _extract_glossary_body(
     all_text,
     paserent,
     chunk,
@@ -463,6 +540,8 @@ async def _extract_glossary_async(
     session_id=None,
     check=None,
     chunk_callback=None,
+    max_chunks=None,
+    concurrency=1,
 ):
     if not all_text:
         if log_callback:
@@ -479,11 +558,29 @@ async def _extract_glossary_async(
     except (TypeError, ValueError):
         chunk_value = 5000
 
+    try:
+        concurrency_value = max(1, min(5, int(concurrency)))
+    except (TypeError, ValueError):
+        concurrency_value = 1
+
+    max_chunks_value = None
+    if max_chunks is not None:
+        try:
+            max_chunks_value = max(1, int(max_chunks))
+        except (TypeError, ValueError):
+            max_chunks_value = None
+
+    if max_chunks_value is not None:
+        # 청크 수 -> 글자 예산(%)으로 환산. 문장 단위 샘플링은 그대로 유지한다.
+        paserent_value = min(100.0, max_chunks_value * max(1, chunk_value) / len(all_text) * 100.0)
+
     sample_text = _extract_glossary_sample(all_text, paserent_value)
     if not sample_text:
         return {}
 
     chunks = _split_glossary_text(sample_text, chunk_value)
+    if max_chunks_value is not None:
+        chunks = chunks[:max_chunks_value]
     if not chunks:
         return {}
 
@@ -512,54 +609,78 @@ async def _extract_glossary_async(
     pending_queue = list(enumerate(chunks, 1))
 
     glossary_raw_data = {}
+    no_key = False
 
     for round_num in range(1, max_retries + 2):
-        if not pending_queue or (check and check()):
+        if not pending_queue or no_key or (check and check()):
             break
 
         failed_queue = []
         if round_num > 1 and log_callback:
             log_callback(f"[재시도 {round_num - 1}] 남은 실패 청크 {len(pending_queue)}개 후순위 재시도 시작")
 
-        for idx, chunk_text in pending_queue:
-            if check and check():
-                break
-            if chunk_callback:
-                chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": idx, "status": "진행중"})
-            if log_callback:
-                log_callback(f"[용어집 {idx}/{total_chunks}] 추출 요청 중...")
+        semaphore = asyncio.Semaphore(concurrency_value)
 
-            success, parsed_dict, is_censored = await _call_chunk_api_once(
-                chunk_text=chunk_text,
-                chunk_idx=idx,
-                total_chunks=total_chunks,
-                rate_limiter=rate_limiter,
-                log_callback=log_callback,
-                model=resolved_model,
-                ai_target=target,
-                session_id=session_id,
-                check=check,
-            )
-
-            if is_censored:
-                continue
-
-            if success and parsed_dict is not None:
+        async def _run_one(idx, chunk_text):
+            # 반환: None(미실행/검열 포기), (True, parsed), (False, None)
+            nonlocal no_key
+            async with semaphore:
+                if no_key or (check and check()):
+                    return None
                 if chunk_callback:
-                    formatted_terms = "\n".join(f"{src} -> {tgt} ({cat})" for src, (tgt, cat) in parsed_dict.items())
-                    chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": idx, "status": "완료", "result": formatted_terms})
+                    chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": idx, "status": "진행중"})
                 if log_callback:
-                    log_callback(f"[용어집 {idx}/{total_chunks}] {len(parsed_dict)}개 단어 추출 완료")
+                    log_callback(f"[용어집 {idx}/{total_chunks}] 추출 요청 중...")
 
-                for src, (tgt, cat) in parsed_dict.items():
-                    if src not in glossary_raw_data:
-                        glossary_raw_data[src] = {"targets": [], "categories": []}
-                    glossary_raw_data[src]["targets"].append(tgt)
-                    glossary_raw_data[src]["categories"].append(cat)
-            else:
+                try:
+                    success, parsed_dict, is_censored = await _call_chunk_api_once(
+                        chunk_text=chunk_text,
+                        chunk_idx=idx,
+                        total_chunks=total_chunks,
+                        rate_limiter=rate_limiter,
+                        log_callback=log_callback,
+                        model=resolved_model,
+                        ai_target=target,
+                        session_id=session_id,
+                        check=check,
+                        concurrency=concurrency_value,
+                    )
+                except _NoUsableKey:
+                    no_key = True
+                    if chunk_callback:
+                        chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": idx, "status": "오류", "result": ""})
+                    return None
+
+                if is_censored:
+                    return None
+
+                if success and parsed_dict is not None:
+                    if chunk_callback:
+                        formatted_terms = "\n".join(f"{src} -> {tgt} ({cat})" for src, (tgt, cat) in parsed_dict.items())
+                        chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": idx, "status": "완료", "result": formatted_terms})
+                    if log_callback:
+                        log_callback(f"[용어집 {idx}/{total_chunks}] {len(parsed_dict)}개 단어 추출 완료")
+                    return True, parsed_dict
+
                 if chunk_callback:
                     chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": idx, "status": "오류", "result": ""})
+                return False, None
+
+        results = await asyncio.gather(*(_run_one(idx, text) for idx, text in pending_queue))
+
+        # 완료 순서와 무관하게 청크 번호 순으로 병합해 Counter 동률 결과를 결정적으로 유지한다.
+        for (idx, chunk_text), res in zip(pending_queue, results):
+            if res is None:
+                continue
+            ok, parsed_dict = res
+            if not ok:
                 failed_queue.append((idx, chunk_text))
+                continue
+            for src, (tgt, cat) in parsed_dict.items():
+                if src not in glossary_raw_data:
+                    glossary_raw_data[src] = {"targets": [], "categories": []}
+                glossary_raw_data[src]["targets"].append(tgt)
+                glossary_raw_data[src]["categories"].append(cat)
 
         pending_queue = failed_queue
 
@@ -607,15 +728,18 @@ async def _extract_glossary_async(
     if chunk_callback:
         chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": total_chunks + 1, "status": "진행중"})
 
-    filtered_terms = await _filter_system_and_terms_async(
-        terms_to_check=check_glossary,
-        rate_limiter=rate_limiter,
-        log_callback=log_callback,
-        model=resolved_model,
-        ai_target=target,
-        session_id=session_id,
-        check=check,
-    )
+    if no_key:
+        filtered_terms = dict(check_glossary)  # 키가 없어 2차 검증 불가: 모인 결과를 그대로 돌려준다
+    else:
+        filtered_terms = await _filter_system_and_terms_async(
+            terms_to_check=check_glossary,
+            rate_limiter=rate_limiter,
+            log_callback=log_callback,
+            model=resolved_model,
+            ai_target=target,
+            session_id=session_id,
+            check=check,
+        )
 
     if chunk_callback:
         chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": total_chunks + 1, "status": "완료", "result": ""})
@@ -626,6 +750,19 @@ async def _extract_glossary_async(
         log_callback(f"최종 용어집 확정: 총 {len(final_glossary)}개 (확정 {len(safe_glossary)}개 + 검증 통과 {len(filtered_terms)}개)")
 
     return final_glossary
+
+
+async def _extract_glossary_async(*args, **kwargs):
+    """키가 필요한 타깃이면 시작 전 사용 가능한 키를 확인하고, 끝나면 로테이션된 키 상태를 저장한다."""
+    from trans.trans_ai import config as trans_config
+    _, target, _ = _get_route(kwargs.get("model"), kwargs.get("ai_target"))
+    missing = trans_config.prepare_target_keys([target])
+    if missing:
+        raise RuntimeError(f"{missing} API 키가 설정되지 않았거나 사용 가능한 키가 없습니다.")
+    try:
+        return await _extract_glossary_body(*args, **kwargs)
+    finally:
+        trans_config.persist_key_state()
 
 
 def extract_glossary(
@@ -639,9 +776,13 @@ def extract_glossary(
     session_id=None,
     check=None,
     chunk_callback=None,
+    max_chunks=None,
+    concurrency=1,
 ):
     return asyncio.run(
         _extract_glossary_async(
+            max_chunks=max_chunks,
+            concurrency=concurrency,
             all_text=all_text,
             paserent=paserent,
             chunk=chunk,

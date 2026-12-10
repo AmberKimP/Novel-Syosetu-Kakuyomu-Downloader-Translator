@@ -10,8 +10,9 @@ from google.oauth2 import service_account
 
 from ai.registry import AiRegistry, register_ai
 from ai.targets import AiTarget
+from ai import usage
 from .base import BaseAiModel, AiResponse
-from .gemini import build_thinking_config
+from .gemini import build_thinking_config, to_ai_response
 
 VERTEX_SCOPES = [
     "https://www.googleapis.com/auth/generative-language",
@@ -253,11 +254,20 @@ class VertexModel(BaseAiModel):
 
         config_obj = types.GenerateContentConfig(**config_params)
 
-        response = await client.aio.models.generate_content(
-            model=model_name,
-            contents=message,
-            config=config_obj
-        )
+        # 진행 중 요청의 추정 비용을 잡아 두어 동시 요청이 비용 상한을 크게 넘지 않게 한다
+        run = usage.current_run()
+        reserved = usage.estimate_cost(model_name, len(system_instruction or ""), len(message or ""))
+        if run is not None:
+            run.reserve(reserved, AiTarget.VERTEX)
+        try:
+            response = await client.aio.models.generate_content(
+                model=model_name,
+                contents=message,
+                config=config_obj
+            )
+        finally:
+            if run is not None:
+                run.release(reserved, AiTarget.VERTEX)
+        usage.record(model_name, getattr(response, "usage_metadata", None), target=AiTarget.VERTEX)
 
-        res_text = response.text if response and response.text else ""
-        return AiResponse(text=res_text, raw_response=response)
+        return to_ai_response(response)

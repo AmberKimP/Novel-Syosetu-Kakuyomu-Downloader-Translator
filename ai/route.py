@@ -2,7 +2,7 @@ import asyncio
 import inspect
 from typing import Any, Dict, List, Optional, Tuple
 
-from .registry import AiRegistry, register_ai
+from .registry import ALL_PARAMS, AiRegistry, register_ai
 from .targets import AiTarget
 from .models.base import BaseAiModel, AiResponse
 from . import models
@@ -59,6 +59,12 @@ class AiRoute(metaclass=_AiRouteMeta):
         return AiRegistry.detect_target(model_name)
 
     @classmethod
+    def requires_key(cls, target: int) -> bool:
+        """API 키가 필요한 타깃인지 (Ollama/Playground는 False)."""
+        info = AiRegistry.get(target)
+        return info.requires_key if info else True
+
+    @classmethod
     def get_target_name(cls, target: int) -> str:
         info = AiRegistry.get(target)
         return info.name if info else "AI"
@@ -83,6 +89,13 @@ class AiRoute(metaclass=_AiRouteMeta):
             "isno_x": False,
             "thinking_budget": "기본값"
         }
+
+    @classmethod
+    def get_used_params(cls, target: Optional[int] = None) -> frozenset:
+        """해당 타깃이 실제로 사용하는 매개변수 키 집합 (기본: 전체)."""
+        t = cls.DEFAULT_TARGET if target is None else int(target)
+        info = AiRegistry.get(t)
+        return info.used_params if info else ALL_PARAMS
 
     @classmethod
     def get_popular_models(cls, target: Optional[int] = None) -> List[str]:
@@ -133,8 +146,8 @@ class AiRoute(metaclass=_AiRouteMeta):
             return self._models[t]
         return self._models[AiRoute.DEFAULT_TARGET]
 
-    def refresh_client(self, api_key: Optional[str] = None, session_id: Optional[str] = None):
-        model = self.get_model()
+    def refresh_client(self, api_key: Optional[str] = None, session_id: Optional[str] = None, target: Optional[int] = None):
+        model = self.get_model(target)
         try:
             params = inspect.signature(model.refresh_client).parameters
             if "session_id" in params:
@@ -143,8 +156,8 @@ class AiRoute(metaclass=_AiRouteMeta):
             pass
         return model.refresh_client(api_key)
 
-    def get_raw_client(self, api_key: Optional[str] = None) -> Any:
-        return self.get_model().get_raw_client(api_key)
+    def get_raw_client(self, api_key: Optional[str] = None, target: Optional[int] = None) -> Any:
+        return self.get_model(target).get_raw_client(api_key)
 
     async def send_text(self, message: str, setting: Optional[Dict[str, Any]] = None) -> AiResponse:
         setting = setting or {}
@@ -159,14 +172,41 @@ class AiRoute(metaclass=_AiRouteMeta):
     def send_text_sync(self, message: str, setting: Optional[Dict[str, Any]] = None) -> AiResponse:
         return asyncio.run(self.send_text(message, setting))
 
-    def is_rate_limit_error(self, err: Exception) -> bool:
-        return self.get_model().is_rate_limit_error(err)
+    def is_rate_limit_error(self, err: Exception, target: Optional[int] = None) -> bool:
+        return self.get_model(target).is_rate_limit_error(err)
 
-    def extract_retry_delay(self, err: Exception) -> float:
-        return self.get_model().extract_retry_delay(err)
+    def extract_retry_delay(self, err: Exception, target: Optional[int] = None) -> float:
+        return self.get_model(target).extract_retry_delay(err)
 
-    def is_connection_error(self, err: Exception) -> bool:
-        return self.get_model().is_connection_error(err)
+    def is_busy_error(self, err: Exception, target: Optional[int] = None) -> bool:
+        return self.get_model(target).is_busy_error(err)
+
+    def is_fatal_error(self, err: Exception, target: Optional[int] = None) -> bool:
+        return self.get_model(target).is_fatal_error(err)
+
+    def is_too_long_error(self, err: Exception, target: Optional[int] = None) -> bool:
+        return self.get_model(target).is_too_long_error(err)
+
+    def is_overload_error(self, err: Exception, target: Optional[int] = None) -> bool:
+        return self.get_model(target).is_overload_error(err)
+
+    def is_connection_error(self, err: Exception, target: Optional[int] = None) -> bool:
+        return self.get_model(target).is_connection_error(err)
+
+    def is_auth_error(self, err: Exception, target: Optional[int] = None) -> bool:
+        return self.get_model(target).is_auth_error(err)
+
+    def is_permanent_auth_error(self, err: Exception, target: Optional[int] = None) -> bool:
+        return self.get_model(target).is_permanent_auth_error(err)
+
+    def is_daily_quota_error(self, err: Exception, target: Optional[int] = None) -> bool:
+        return self.get_model(target).is_daily_quota_error(err)
+
+    def is_billing_error(self, err: Exception, target: Optional[int] = None) -> bool:
+        return self.get_model(target).is_billing_error(err)
+
+    def is_batch_unavailable_error(self, err: Exception, target: Optional[int] = None) -> bool:
+        return self.get_model(target).is_batch_unavailable_error(err)
     
     def SetLogin(self, api_key: Optional[str] = None, target: Optional[int] = None, **kwargs) -> bool:
         model = self.get_model(target)

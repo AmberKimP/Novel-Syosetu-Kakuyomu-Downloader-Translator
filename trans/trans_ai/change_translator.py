@@ -10,7 +10,8 @@ from trans.trans_ai_utils import (
 import down.down as down
 from .json_translator import _parse_json_title_metadata
 from .config import ForceStopException
-from .chunk_utils import _is_stopped
+from .chunk_utils import _is_stopped, emit_translation_output
+from .episode_cache import emit_volumes, plan_chunk_files, chunk_matches_plan
 
 def _find_backup_dir(file_path: str, chunk=None):
     out = down.downin.base_data.OUTFOLDER + '/'
@@ -99,6 +100,11 @@ def Change_file(
             if m:
                 chunk_files.append((int(m.group(1)), os.path.join(backup_dir, fname)))
 
+        # 화 캐시 계획이 있으면 지금 계획의 청크만 쓴다 (같은 폴더에 남은 예전 실행의 청크 파일 제외)
+        planned = plan_chunk_files(backup_dir)
+        if planned is not None:
+            chunk_files = [c for c in chunk_files if c[0] in planned and chunk_matches_plan(c[1], planned[c[0]])]
+
         if not chunk_files:
             return ''
 
@@ -186,7 +192,10 @@ def Change_file(
                 normal_header.append(episode)
             epub_text = '\n'.join(normal_header) + f'\n+---+\n{final_result}'
 
-        epub_ok = down.create_epub_from_merged_txt(txt_value=epub_text, RAW=raw)
+        # 화 번호를 아는 작품은 고친 청크를 화 캐시에 반영하고 100화 단위 권으로 다시 만든다
+        epub_ok = emit_volumes(backup_dir)
+        if epub_ok is None:
+            epub_ok = emit_translation_output(epub_text, raw)
         if not epub_ok:
             return ''
 
@@ -216,5 +225,7 @@ def Change_file(
 
     except (ForceStopException, asyncio.CancelledError):
         return ''
-    except Exception as e:
+    except Exception:
+        from system import debug_log
+        debug_log.get_logger("epub").exception(f"EPUB 재생성 실패: {file_path}")
         return ''

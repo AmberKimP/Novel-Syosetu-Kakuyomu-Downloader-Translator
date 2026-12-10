@@ -4,7 +4,8 @@ import os
 import asyncio
 import re
 
-from ai import AiTarget
+from ai import AiRoute, AiTarget
+from ai import usage as ai_usage
 from trans.prom import (
     SYSTEM_PROMPT,
     SYSTEM_PROMPT_NO_SPLIT,
@@ -16,7 +17,8 @@ from trans.prom import (
     IMG_PROMPT_RULE,
     RUBY_PROMPT_RULE,
     CENSOR_PROMPT_RULE,
-    GLOSSARY_CONTEXT
+    GLOSSARY_CONTEXT,
+    NEW_TERMS_PROMPT_RULE
 )
 from trans.prompt_sanitizer import (
     assemble_final_text,
@@ -36,7 +38,97 @@ from trans.trans_ai_utils import (
 from . import config
 from .config import ForceStopException
 from .chunk_utils import _is_stopped, adjust_split_mid
+
+# 서버 혼잡(503 등): 시도 횟수에 넣지 않고 점점 길게 기다린다. 청크를 나눠도 풀리지 않으므로 나누지 않는다.
+OVERLOAD_BASE_WAIT = 10.0      # 첫 대기(초), 이후 2배씩
+OVERLOAD_MAX_WAIT = 300.0      # 한 번 대기 최대(초)
+OVERLOAD_MAX_RETRIES = 6       # 이만큼 기다려도 계속 혼잡이면 이 청크는 번역 실패로 남긴다 (약 10분)
+SOFT_OVERLOAD_WAITS = 2        # 500·504(원문이 너무 길어서일 수도 있음)는 이만큼만 기다리고 일반 재시도·분할로 넘긴다
+CONN_MAX_RETRIES = 5           # 연결 오류 재연결 최대 횟수: 넘으면 이 AI를 멈춘다(인터넷·방화벽·로컬 서버 확인)
+RATE_LIMIT_MAX_WAITS = 10      # 요청 한도(429) 대기 최대 횟수: 시도 횟수·분할에는 넣지 않는다
+
+
+class ChunkFailedError(RuntimeError):
+    """이 청크를 번역하지 못함. 원문(일본어)으로 채우지 않고 번역 실패로 남긴다(다시 실행하면 재번역)."""
+
+
+class ServerOverloadError(ChunkFailedError):
+    """서버 혼잡이 계속돼 포기한 청크."""
+
+
+def _err_text(e):
+    """로그용 오류 문구: 메시지가 비면(asyncio.TimeoutError 등) 예외 이름이라도 남긴다."""
+    text = str(e).strip()
+    return f'{type(e).__name__}: {text}' if text else type(e).__name__
+
+
+def _halt(ai_target, reason):
+    """이 AI의 남은 요청을 모두 멈춘다(다른 AI가 있으면 그쪽이 이어 받는다). 처음 멈춘 호출이면 True."""
+    run = ai_usage.current_run()
+    return run.halt(ai_target, reason) if run is not None else True
+
+
+TIMEOUT_SPLIT_MAX_DEPTH = 2   # 응답 시간 초과로 나누는 최대 깊이: 그 뒤에도 시간 초과면 서버가 멈춘 것으로 보고 이 AI를 멈춘다
+CONN_BASE_WAIT = 2.0          # 연결 오류 대기: 2·4·8·16·32초(합계 약 1분)로 늘려 짧은 Wi-Fi 끊김 정도는 버틴다
+CONN_MAX_WAIT = 60.0
+
+
+def conn_delay(hit):
+    return min(CONN_MAX_WAIT, CONN_BASE_WAIT * (2 ** max(0, hit - 1)))
+
+
+def _thinking_set(val):
+    """추론 설정을 실제로 바꿨는가('기본값'이면 요청에 아무것도 넣지 않으므로 뺄 것도 없다)."""
+    return val is not None and str(val).strip().upper() not in ('', '기본값', 'NONE', 'DEFAULT')
+
+
+def overload_delay(hit):
+    return min(OVERLOAD_MAX_WAIT, OVERLOAD_BASE_WAIT * (2 ** max(0, hit - 1)))
+
+
+async def _sleep_unless_stopped(seconds, check, check_i):
+    """seconds 동안 기다린다. 그사이 중지되면 False."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + seconds
+    while True:
+        if _is_stopped(check, check_i):
+            return False
+        left = end - loop.time()
+        if left <= 0:
+            return True
+        await asyncio.sleep(min(1.0, left))
 from .validator import validate_translation_ratios, reset_or_retry_censor
+from .new_terms import split_new_terms
+
+_QUOTA_ID_RE = re.compile(r"""['"]quotaId['"]\s*:\s*['"]([^'"]+)['"]""")
+_QUOTA_VALUE_RE = re.compile(r"""['"]quotaValue['"]\s*:\s*['"]?(\d+)""")
+
+
+def rate_limit_detail(err, ai_target=None, key=None) -> str:
+    """한도 오류의 원인을 로그용 짧은 문구로 만든다: 어느 키가 어떤 한도에 걸렸는지.
+
+    Gemini/Vertex 429는 quotaId(예: GenerateRequestsPerDayPerProjectPerModel-FreeTier)와
+    quotaValue를 알려 준다. PerDay/PerMinute, PerProject(키가 아니라 프로젝트 단위)인지 여기서 보인다.
+    """
+    parts = []
+    try:
+        keys = config.get_keys(ai_target)
+        if key in keys:
+            parts.append(f'[{keys.index(key)}]번 키')
+    except Exception:
+        pass
+    text = str(err)
+    ids = list(dict.fromkeys(_QUOTA_ID_RE.findall(text)))
+    if ids:
+        values = _QUOTA_VALUE_RE.findall(text)
+        quota = ', '.join(ids)
+        if len(ids) == 1 and values:
+            quota += f' = {values[0]}'
+        parts.append(f'한도: {quota}')
+    else:
+        msg = ' '.join(text.split())
+        parts.append(f'오류: {msg[:200]}{"…" if len(msg) > 200 else ""}')
+    return ' (' + ' / '.join(parts) + ')'
 
 
 class _NullAsyncContext:
@@ -47,8 +139,41 @@ class _NullAsyncContext:
         pass
 
 
-def _build_chunk_system_prompt(current_chunk, masked_chunk, raw, expected_img_count, is_censored, dicts, log_callback, prefix_log, check_i):
+async def _wait_budget(ai_target, prefix_log, log_callback, check, check_i):
+    """이 AI로 요청해도 되는지 확인한다. 진행 중 요청 때문에 판단이 보류되면 끝날 때까지 기다린다.
+
+    크레딧 소진으로 멈춘 AI이거나, 비용 상한이 걸린 AI가 상한에 도달하면 False:
+    호출자는 이 청크를 보내지 않고 중단 처리한다(파이프라인이 다른 AI 워커로 넘길 수 있다).
+    상한이 걸리지 않은 AI(무료·로컬 등)는 항상 True.
+    """
+    run = ai_usage.current_run()
+    if run is None:
+        return True
+    if run.is_halted(ai_target):
+        return False  # 사유는 halt를 처음 건 쪽이 이미 기록했다
+    if not run.is_capped(ai_target):
+        return True
+    while True:
+        state_ = run.budget_state()
+        if state_ == 'ok':
+            return True
+        if state_ == 'exceeded':
+            if run.claim_budget_notice() and log_callback and not (check_i and check_i()):
+                log_callback(
+                    f'{prefix_log} 중지: AI 비용 상한 ${run.budget_usd:g} 도달 (상한 대상 누적 약 ${run.capped_cost:.2f}) '
+                    f'-> 이 AI로는 남은 청크를 요청하지 않습니다(다른 AI가 있으면 그쪽이 이어서 처리). '
+                    f'[설정 -> 유료 AI 비용 상한]에서 바꿀 수 있습니다.'
+                )
+            return False
+        if _is_stopped(check, check_i):
+            return False
+        await asyncio.sleep(1.0)
+
+
+def _build_chunk_system_prompt(current_chunk, masked_chunk, raw, expected_img_count, is_censored, dicts, log_callback, prefix_log, check_i, term_collector=None):
     data = state.get("minedown_setting_miniprom", "False") == "True"
+    if term_collector is not None:
+        dicts = term_collector.snapshot()  # 다른 청크가 추가한 새 용어까지 반영한 복사본
     if raw:
         system_prompt = SYSTEM_PROMPT_RAW_MINI if data else SYSTEM_PROMPT_RAW
     else:
@@ -82,6 +207,9 @@ def _build_chunk_system_prompt(current_chunk, masked_chunk, raw, expected_img_co
             if log_callback and not (check_i and check_i()):
                 log_callback(f'{prefix_log} 용어집 사용: {glossary_log}')
 
+    if term_collector is not None and config.AUTO_NEW_TERMS and not is_censored:
+        system_prompt += '\n\n' + NEW_TERMS_PROMPT_RULE
+
     return system_prompt
 
 
@@ -105,7 +233,8 @@ async def translate_chunk_safe_async(
     ai_target=AiTarget.GEMINI,
     semaphore=None,
     concurrency=4,
-    session_id=None
+    session_id=None,
+    term_collector=None
 ):
     if dicts is None:
         dicts = {}
@@ -151,6 +280,13 @@ async def translate_chunk_safe_async(
     censor_attempt = 0
     max_censor_attempts = 3
     rate_limit_hits = 0
+    overload_hits = 0
+    overload_wait = 0.0
+    conn_hits = 0
+    rl_waits = 0
+    last_exc = None        # 마지막 실패가 예외(응답 없음)였는가: 분할 한계에서 원문 대신 번역 실패로 남긴다
+    split_for_length = False
+    got_response = True    # 직전 회차에 실제 응답을 받았는가(세분화 검열 시도 횟수는 응답이 있을 때만 센다)
     cur_thinking_budget = thinking_budget
 
     while not force_split:
@@ -159,6 +295,15 @@ async def translate_chunk_safe_async(
                 log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 중지: 다음 API 요청을 실행하지 않습니다.')
             return None, 0, True
 
+        if overload_wait:
+            # 동시 작업 슬롯(semaphore)을 잡지 않은 채 기다린다: 다른 청크는 그동안 계속 진행할 수 있다
+            if not await _sleep_unless_stopped(overload_wait, check, check_i):
+                return None, 0, True
+            overload_wait = 0.0
+
+        if is_censored and config.USE_ADVANCED_CENSOR and censor_attempt and not got_response:
+            censor_attempt -= 1  # 직전 회차는 응답 없이(혼잡·연결·키·한도 오류) 넘어갔다: 검열 시도로 세지 않는다
+        got_response = False
         if is_censored and config.USE_ADVANCED_CENSOR:
             if censor_attempt >= max_censor_attempts:
                 if log_callback and not (check_i and check_i()):
@@ -172,7 +317,7 @@ async def translate_chunk_safe_async(
             censored_label = '검열' if is_censored else ''
             prefix_log = f'[{chunk_idx} - {model_name}{(" - " + censored_label) if censored_label else ""}] [{depth}] [시도 {attempt}/{max_retries}]'
 
-        cur_used_key = config.API
+        cur_used_key = config.get_active_key(ai_target)
         response = None
 
         try:
@@ -185,11 +330,14 @@ async def translate_chunk_safe_async(
                         log_callback(f'{prefix_log} 중지: API 호출 직전 작업 중지')
                     return None, 0, True
 
-                cur_used_key = config.API
+                cur_used_key = config.get_active_key(ai_target)
+
+                if not await _wait_budget(ai_target, prefix_log, log_callback, check, check_i):
+                    return None, 0, True
 
                 system_prompt = _build_chunk_system_prompt(
                     current_chunk, masked_chunk, raw, expected_img_count,
-                    is_censored, dicts, log_callback, prefix_log, check_i
+                    is_censored, dicts, log_callback, prefix_log, check_i, term_collector
                 )
 
                 setting = {
@@ -213,56 +361,162 @@ async def translate_chunk_safe_async(
                         message=f'번역:\n{current_chunk}',
                         setting=setting
                     )
+                    got_response = True
+                    last_exc = None
                 except asyncio.CancelledError:
                     raise ForceStopException()
                 except Exception as api_err:
                     _is_stopped(check, check_i)
-                    if int(ai_target) != int(AiTarget.PLAYGROUND) and config.ai_route.is_connection_error(api_err):
+                    if config.ai_route.is_batch_unavailable_error(api_err, target=ai_target):
+                        # 배치 생성 거절은 재시도·분할로 풀리지 않는다: 이 AI의 요청을 모두 멈춘다
+                        run = ai_usage.current_run()
+                        first = run.halt(ai_target, '배치 사용 불가') if run is not None else True
+                        if first and log_callback and not (check_i and check_i()):
+                            name = AiRoute.get_target_name(ai_target)
+                            log_callback(
+                                f'{prefix_log} 중지: 이 API 키로는 {name} 배치를 쓸 수 없습니다 '
+                                f'(결제가 연결되지 않은 무료 등급 키일 수 있습니다) -> 이 AI로는 남은 청크를 요청하지 않습니다'
+                                f'(다른 AI가 있으면 그쪽이 이어서 처리). '
+                                f'배치 모드를 끄고 다시 실행하면 완료된 청크는 건너뜁니다. ({api_err})'
+                            )
+                        return None, 0, True
+                    needs_key = AiRoute.requires_key(ai_target)
+                    if config.ai_route.is_billing_error(api_err, target=ai_target):
+                        # 크레딧·지출 한도는 재시도·분할로 풀리지 않는다. 결제는 키(프로젝트·조직)마다 따로라
+                        # 이 키만 이번 세션에서 빼고, 남은 키가 없을 때 이 AI의 요청을 모두 멈춘다.
+                        has_key, new_idx = False, None
+                        if needs_key:
+                            config.block_key(ai_target, cur_used_key, None)
+                            has_key, new_idx = await config.switch_away_from_key(cur_used_key, target=ai_target)
+                        if has_key:
+                            if log_callback and not (check_i and check_i()):
+                                log_callback(f'{prefix_log} 경고: 이 API 키의 크레딧(잔액)·지출 한도 소진 -> 이번 세션에서 제외하고 [{new_idx}]번 키로 재시도 ({_err_text(api_err)})')
+                            continue
+                        if _halt(ai_target, '크레딧 소진') and log_callback and not (check_i and check_i()):
+                            log_callback(
+                                f'{prefix_log} 중지: API 크레딧(잔액)·지출 한도가 소진되었습니다 -> 이 AI로는 남은 청크를 요청하지 않습니다'
+                                f'(다른 AI가 있으면 그쪽이 이어서 처리). '
+                                f'충전·한도 조정 후 같은 설정으로 다시 실행하면 완료된 청크는 건너뜁니다. ({api_err})'
+                            )
+                        return None, 0, True
+                    if needs_key and config.ai_route.is_auth_error(api_err, target=ai_target):
+                        permanent = config.ai_route.is_permanent_auth_error(api_err, target=ai_target)
+                        config.block_key(ai_target, cur_used_key, None if permanent else config.PERMISSION_BLOCK_SEC)
+                        has_key, new_idx = await config.switch_away_from_key(cur_used_key, target=ai_target)
+                        if not has_key:
+                            if _halt(ai_target, '유효한 API 키 없음') and log_callback and not (check_i and check_i()):
+                                log_callback(f'{prefix_log} 에러: 유효한 API 키 없음 (인증 실패: {api_err}) -> 이 AI로는 남은 청크를 요청하지 않습니다(다른 AI가 있으면 그쪽이 이어서 처리)')
+                            return None, 0, True
                         if log_callback and not (check_i and check_i()):
-                            log_callback(f'{prefix_log} 알림: 세션 재연결 중...')
-                        config.ai_route.refresh_client(cur_used_key)
+                            scope = '이번 세션에서' if permanent else f'{int(config.PERMISSION_BLOCK_SEC // 60)}분간'
+                            log_callback(f'{prefix_log} 경고: API 키 인증 실패 -> {scope} 제외하고 [{new_idx}]번 키로 재시도')
                         continue
-                    elif cur_thinking_budget is not None and any(kw in str(api_err).lower() for kw in ("thinking", "unsupported", "invalid argument")):
+                    if needs_key and config.ai_route.is_rate_limit_error(api_err, target=ai_target) and config.ai_route.is_daily_quota_error(api_err, target=ai_target):
+                        rl = rate_limit_detail(api_err, ai_target, cur_used_key)
+                        config.block_key(ai_target, cur_used_key, config.DAILY_QUOTA_BLOCK_SEC)
+                        has_key, new_idx = await config.switch_away_from_key(cur_used_key, target=ai_target)
+                        if not has_key:
+                            if _halt(ai_target, '일일 할당량 소진') and log_callback and not (check_i and check_i()):
+                                log_callback(f'{prefix_log} 에러: 유효한 API 키 없음 (모든 키 일일 할당량 소진){rl} -> 이 AI로는 남은 청크를 요청하지 않습니다(다른 AI가 있으면 그쪽이 이어서 처리)')
+                            return None, 0, True
+                        if log_callback and not (check_i and check_i()):
+                            log_callback(f'{prefix_log} 경고: 일일 할당량 소진(또는 이 모델의 할당량 0){rl} -> 해당 키를 {int(config.DAILY_QUOTA_BLOCK_SEC // 60)}분간 제외하고 [{new_idx}]번 키로 재시도')
+                        continue
+                    if config.ai_route.is_fatal_error(api_err, target=ai_target):
+                        if _halt(ai_target, '복구 불가 오류') and log_callback and not (check_i and check_i()):
+                            log_callback(
+                                f'{prefix_log} 중지: 재시도로 해결되지 않는 오류입니다 ({_err_text(api_err)}) '
+                                f'-> 이 AI로는 남은 청크를 요청하지 않습니다(다른 AI가 있으면 그쪽이 이어서 처리). '
+                                f'모델 이름·지역·로그인·로컬 서버 상태를 확인한 뒤 다시 실행하면 완료된 청크는 건너뜁니다.')
+                        return None, 0, True
+                    if config.ai_route.is_too_long_error(api_err, target=ai_target):
+                        if getattr(api_err, 'timeout', False) and depth >= TIMEOUT_SPLIT_MAX_DEPTH:
+                            # 나눈 뒤에도 시간 초과: 크기 문제가 아니라 서버가 멈춘 것으로 본다(계속 나누면 청크마다 몇 시간씩 걸린다)
+                            if _halt(ai_target, '응답 시간 초과') and log_callback and not (check_i and check_i()):
+                                log_callback(
+                                    f'{prefix_log} 중지: 청크를 나눠도 응답 시간 초과가 계속됩니다 ({_err_text(api_err)}) '
+                                    f'-> 이 AI로는 남은 청크를 요청하지 않습니다. 서버·모델 상태를 확인한 뒤 다시 실행하면 이어서 번역합니다.')
+                            return None, 0, True
+                        if log_callback and not (check_i and check_i()):
+                            log_callback(f'{prefix_log} 경고: 요청 또는 응답이 너무 김 ({_err_text(api_err)}) -> 같은 크기로 다시 보내지 않고 바로 청크 분할')
+                        last_exc = api_err
+                        split_for_length = True
+                        break
+                    if config.ai_route.is_connection_error(api_err, target=ai_target):
+                        conn_hits += 1
+                        if conn_hits > CONN_MAX_RETRIES:
+                            if _halt(ai_target, '연결 불가') and log_callback and not (check_i and check_i()):
+                                log_callback(
+                                    f'{prefix_log} 중지: 서버에 연결할 수 없습니다 ({_err_text(api_err)}) -> 이 AI로는 남은 청크를 요청하지 않습니다. '
+                                    f'인터넷·방화벽·로컬 서버를 확인한 뒤 다시 실행하면 이어서 번역합니다.')
+                            return None, 0, True
+                        if int(ai_target) != int(AiTarget.PLAYGROUND):
+                            config.ai_route.refresh_client(cur_used_key, target=ai_target)
+                        overload_wait = conn_delay(conn_hits)
+                        if log_callback and not (check_i and check_i()):
+                            log_callback(f'{prefix_log} 알림: 연결 오류 ({_err_text(api_err)}) -> 재연결 후 {int(overload_wait)}초 뒤 재시도 ({conn_hits}/{CONN_MAX_RETRIES})')
+                        continue
+                    elif config.ai_route.is_rate_limit_error(api_err, target=ai_target):
+                        delay = config.ai_route.extract_retry_delay(api_err, target=ai_target)
+                        rl = rate_limit_detail(api_err, ai_target, cur_used_key)
+                        if not needs_key:
+                            rl_waits += 1
+                            if rl_waits > RATE_LIMIT_MAX_WAITS:
+                                raise ChunkFailedError(f'요청 한도 초과가 계속됨 ({_err_text(api_err)})')
+                            if log_callback and not (check_i and check_i()):
+                                log_callback(f'{prefix_log} 경고: Rate Limit 감지{rl} (대기 시간: {int(delay)}초) -> {int(delay)}초 대기 후 재시도 (한도 대기 {rl_waits}/{RATE_LIMIT_MAX_WAITS}, 분할 안 함)')
+                            overload_wait = delay
+                            continue
+                        can_retry, new_idx, is_leader, wrapped = await config.switch_api_key_safe(cur_used_key, delay, log_callback, target=ai_target)
+                        if can_retry:
+                            rate_limit_hits += 1
+                            unique_key_count = max(1, len(config.get_usable_keys(ai_target)))
+                            if wrapped or rate_limit_hits >= unique_key_count:
+                                rate_limit_hits = 0
+                                rl_waits += 1  # 모든 키가 한 바퀴 막힘: 시도 횟수 대신 한도 대기로 센다(분할하지 않는다)
+                                if rl_waits > RATE_LIMIT_MAX_WAITS:
+                                    raise ChunkFailedError(f'모든 키의 요청 한도 초과가 계속됨 ({_err_text(api_err)})')
+                            if log_callback and not (check_i and check_i()):
+                                if is_leader and wrapped:
+                                    wait_sec = int(delay) if delay and float(delay) > 0 else 5
+                                    log_callback(f'{prefix_log} 경고: 모든 API 키 Rate Limit 감지{rl} -> [{new_idx}]번 키로 순환 및 {wait_sec}초 쿨다운 적용')
+                                elif is_leader:
+                                    log_callback(f'{prefix_log} 경고: Rate Limit 감지{rl} -> 전체 API 키를 [{new_idx}]번으로 전환했습니다.')
+                                elif wrapped:
+                                    rem_sec = int(config.get_cooldown_remaining(ai_target))
+                                    if rem_sec > 0:
+                                        log_callback(f'{prefix_log} 경고: Rate Limit 감지{rl} -> 쿨다운 대기({rem_sec}초) 적용 ([{new_idx}]번 키)')
+                                    else:
+                                        log_callback(f'{prefix_log} 경고: Rate Limit 감지{rl} -> [{new_idx}]번 키로 재시도합니다.')
+                                else:
+                                    log_callback(f'{prefix_log} 경고: Rate Limit 감지{rl} -> 이미 [{new_idx}]번 키로 전환되어 재시도합니다.')
+                            continue
+                        else:
+                            rl_waits += 1
+                            if rl_waits > RATE_LIMIT_MAX_WAITS:
+                                raise ChunkFailedError(f'요청 한도 초과가 계속됨 ({_err_text(api_err)})')
+                            if log_callback and not (check_i and check_i()):
+                                log_callback(f'{prefix_log} 경고: Rate Limit 발생{rl} (대기 시간: {int(delay)}초) -> {int(delay)}초 대기 후 재시도 (한도 대기 {rl_waits}/{RATE_LIMIT_MAX_WAITS}, 분할 안 함)')
+                            overload_wait = delay
+                            continue
+                    elif config.ai_route.is_overload_error(api_err, target=ai_target):
+                        overload_hits += 1
+                        if overload_hits > SOFT_OVERLOAD_WAITS and not config.ai_route.is_busy_error(api_err, target=ai_target):
+                            raise api_err  # 500·504가 계속되면 원문 크기 문제일 수 있다: 일반 재시도·분할로
+                        if overload_hits > OVERLOAD_MAX_RETRIES:
+                            raise ServerOverloadError(
+                                f'서버 혼잡이 계속되어 {OVERLOAD_MAX_RETRIES}번 기다린 뒤 포기 ({api_err})')
+                        overload_wait = overload_delay(overload_hits)
+                        if log_callback and not (check_i and check_i()):
+                            log_callback(
+                                f'{prefix_log} 경고: 서버 혼잡/일시 장애 ({api_err}) -> {int(overload_wait)}초 후 재시도 '
+                                f'(혼잡 대기 {overload_hits}/{OVERLOAD_MAX_RETRIES}, 시도 횟수·청크 분할에 포함 안 함)')
+                        continue
+                    elif _thinking_set(cur_thinking_budget) and any(kw in str(api_err).lower() for kw in ("thinking", "budget")):
                         if log_callback and not (check_i and check_i()):
                             log_callback(f'{prefix_log} 알림: 모델이 해당 추론 설정을 미지원하여 제외 후 일반 모드로 재시도합니다.')
                         cur_thinking_budget = None
                         continue
-                    elif config.ai_route.is_rate_limit_error(api_err):
-                        delay = config.ai_route.extract_retry_delay(api_err)
-                        if int(ai_target) in (int(AiTarget.PLAYGROUND), int(AiTarget.OLLAMA)):
-                            if log_callback and not (check_i and check_i()):
-                                log_callback(f'{prefix_log} 경고: Rate Limit 감지 (대기 시간: {int(delay)}초) -> {int(delay)}초 대기 후 재시도')
-                            await asyncio.sleep(delay)
-                            attempt += 1
-                            continue
-                        can_retry, new_idx, is_leader, wrapped = await config.switch_api_key_safe(cur_used_key, delay, log_callback)
-                        if can_retry:
-                            rate_limit_hits += 1
-                            unique_key_count = max(1, len(set(config.API_KEYS)))
-                            if wrapped or rate_limit_hits >= unique_key_count:
-                                rate_limit_hits = 0
-                                attempt += 1
-                            if log_callback and not (check_i and check_i()):
-                                if is_leader and wrapped:
-                                    wait_sec = int(delay) if delay and float(delay) > 0 else 5
-                                    log_callback(f'{prefix_log} 경고: 모든 API 키 Rate Limit 감지 -> [{new_idx}]번 키로 순환 및 {wait_sec}초 쿨다운 적용')
-                                elif is_leader:
-                                    log_callback(f'{prefix_log} 경고: Rate Limit 감지 -> 전체 API 키를 [{new_idx}]번으로 전환했습니다.')
-                                elif wrapped:
-                                    rem_sec = int(config.get_cooldown_remaining())
-                                    if rem_sec > 0:
-                                        log_callback(f'{prefix_log} 경고: Rate Limit 감지 -> 쿨다운 대기({rem_sec}초) 적용 ([{new_idx}]번 키)')
-                                    else:
-                                        log_callback(f'{prefix_log} 경고: Rate Limit 감지 -> [{new_idx}]번 키로 재시도합니다.')
-                                else:
-                                    log_callback(f'{prefix_log} 경고: Rate Limit 감지 -> 이미 [{new_idx}]번 키로 전환되어 재시도합니다.')
-                            continue
-                        else:
-                            if log_callback and not (check_i and check_i()):
-                                log_callback(f'{prefix_log} 경고: Rate Limit 발생 (대기 시간: {int(delay)}초) -> {int(delay)}초 대기 후 재시도')
-                            await asyncio.sleep(delay)
-                            attempt += 1
-                            continue
                     else:
                         raise api_err
 
@@ -271,6 +525,8 @@ async def translate_chunk_safe_async(
             if response and response.text:
                 res_text = response.text.strip()
                 res_text = res_text.replace('「', '“').replace('」', '”').replace('｢', '“').replace('｣', '”')
+                # 새 용어 블록은 검증·캐시 전에 항상 잘라낸다 (옵션이 꺼져 있어도 방어적으로)
+                res_text, new_term_pairs = split_new_terms(res_text)
 
                 if is_censored and config.USE_ADVANCED_CENSOR and censor_data:
                     valid, err_msg = check_statrt_stain(censor_data, res_text)
@@ -338,6 +594,8 @@ async def translate_chunk_safe_async(
                         res_text = trans_format_to_ruby(res_text)
 
                     _is_stopped(check, check_i)
+                    if term_collector is not None and new_term_pairs:
+                        term_collector.offer(new_term_pairs, chunk, chunk_label=f'청크 {chunk_idx}')
                     if log_callback and not (check_i and check_i()):
                         if raw:
                             log_callback(f'{prefix_log} -> 성공: (줄바꿈 보존율: {line_ratio:.2f}%)')
@@ -354,23 +612,29 @@ async def translate_chunk_safe_async(
                 current_chunk, is_censored, censor_data, attempt = reset_or_retry_censor(masked_chunk, is_censored, attempt)
 
             else:
+                # 빈 응답의 이유 (모델이 알려 준 경우): 검열 때문인지 다른 이유인지 로그에서 구분한다
+                why = getattr(response, 'reason', '') if response is not None else ''
+                why = f' (사유: {why})' if why else ''
+
                 if isno_x:
                     if log_callback and not (check_i and check_i()):
-                        log_callback(f'{prefix_log} 경고: API 응답이 비어있음 -> 검열 우회 설정으로 즉시 분할 실행')
+                        log_callback(f'{prefix_log} 경고: API 응답이 비어있음{why} -> 검열 우회 설정으로 즉시 분할 실행')
                     break
 
                 if is_censored:
                     if config.USE_ADVANCED_CENSOR:
                         if log_callback and not (check_i and check_i()):
-                            log_callback(f'{prefix_log} 경고: 세분화 검열 중에도 응답 비어있음 -> 청크 분할')
+                            log_callback(f'{prefix_log} 경고: 세분화 검열 중에도 응답 비어있음{why} -> 청크 분할')
                         break
                     else:
+                        if log_callback and not (check_i and check_i()):
+                            log_callback(f'{prefix_log} 경고: 검열 후에도 응답 비어있음{why} -> 청크 분할')
                         attempt += 1
                         break
 
                 if config.USE_ADVANCED_CENSOR:
                     if log_callback and not (check_i and check_i()):
-                        log_callback(f'{prefix_log} 경고: API 응답 비어있음 -> 세분화 검열 모드 진입 (최대 {max_censor_attempts}회 시도)')
+                        log_callback(f'{prefix_log} 경고: API 응답 비어있음{why} -> 세분화 검열 모드 진입 (최대 {max_censor_attempts}회 시도)')
                     is_censored = True
                     censor_attempt = 0
                     censor_data, current_chunk = make_statrt_stain(
@@ -382,13 +646,18 @@ async def translate_chunk_safe_async(
                     continue
                 else:
                     if log_callback and not (check_i and check_i()):
-                        log_callback(f'{prefix_log} 경고: API 응답 비어있음 -> 기본 검열 실행')
+                        log_callback(f'{prefix_log} 경고: API 응답 비어있음{why} -> 기본 검열 실행')
                     current_chunk = x_making(masked_chunk)
                     is_censored = True
                     attempt += 1
 
         except (ForceStopException, asyncio.CancelledError):
             raise ForceStopException()
+        except ChunkFailedError as e:
+            # 원문 유지(일본어)로 넘기지 않는다: 호출부가 '번역 실패'로 남겨 다시 실행할 때 이 청크만 재번역한다
+            if log_callback and not (check_i and check_i()):
+                log_callback(f'{prefix_log} 오류: {e} -> 이 청크는 번역 실패로 남깁니다 (다시 실행하면 이어서 번역)')
+            raise
         except Exception as e:
             if check_i and check_i():
                 raise ForceStopException()
@@ -397,14 +666,23 @@ async def translate_chunk_safe_async(
                     log_callback(f'{prefix_log} 중지: 현재 API 요청 종료 후 중지')
                 return None, 0, True
 
-            if int(ai_target) != int(AiTarget.PLAYGROUND) and config.ai_route.is_connection_error(e):
-                config.ai_route.refresh_client(cur_used_key)
+            if config.ai_route.is_connection_error(e, target=ai_target):
+                conn_hits += 1
+                if conn_hits > CONN_MAX_RETRIES:
+                    if _halt(ai_target, '연결 불가') and log_callback and not (check_i and check_i()):
+                        log_callback(f'{prefix_log} 중지: 서버에 연결할 수 없습니다 ({_err_text(e)}) -> 이 AI로는 남은 청크를 요청하지 않습니다.')
+                    return None, 0, True
+                if int(ai_target) != int(AiTarget.PLAYGROUND):
+                    config.ai_route.refresh_client(cur_used_key, target=ai_target)
+                overload_wait = conn_delay(conn_hits)
                 if log_callback and not (check_i and check_i()):
-                    log_callback(f'{prefix_log} 세션 재연결 완료 -> 재시도')
+                    log_callback(f'{prefix_log} 세션 재연결 -> {int(overload_wait)}초 뒤 재시도 ({conn_hits}/{CONN_MAX_RETRIES})')
                 continue
 
+            got_response = True  # 세분화 검열 중 일반 예외는 검열 시도로 센다(끝없이 돌지 않게)
+            last_exc = e
             if log_callback and not (check_i and check_i()):
-                log_callback(f'{prefix_log} 오류: API 호출 중 예외 발생: {e} -> 재시도 (3배 대기)')
+                log_callback(f'{prefix_log} 오류: API 호출 중 예외 발생: {_err_text(e)} -> 재시도 (3배 대기)')
 
             await rate_limiter.wait()
             await rate_limiter.wait()
@@ -429,6 +707,12 @@ async def translate_chunk_safe_async(
         max_split_depth = max(0, min(8, int(config.MAX_SPLIT_DEPTH)))
     except (ValueError, TypeError):
         max_split_depth = 4
+    if last_exc is not None and (len(lines) <= 2 or depth >= max_split_depth or (depth >= 1 and not split_for_length)):
+        # 응답 없이 예외로만 실패: 일본어 원문을 성공처럼 돌려주지 않는다. (원인 모를 예외는 한 번만 나눠 본다)
+        if log_callback and not (check_i and check_i()):
+            log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 오류: 재시도·분할로도 실패 ({_err_text(last_exc)}) -> 번역 실패로 남깁니다')
+        raise ChunkFailedError(f'청크 번역 실패: {_err_text(last_exc)}')
+
     if len(lines) <= 2 or depth >= max_split_depth:
         if log_callback and not (check_i and check_i()):
             log_callback(f'[{chunk_idx} - {model_name}] [{depth}] 오류: [최대초과] 분할 한계 도달 -> 원문 유지')
@@ -465,7 +749,8 @@ async def translate_chunk_safe_async(
             ai_target=ai_target,
             semaphore=semaphore,
             concurrency=concurrency,
-            session_id=session_id
+            session_id=session_id,
+            term_collector=term_collector
         )
     )
 
@@ -490,7 +775,8 @@ async def translate_chunk_safe_async(
             ai_target=ai_target,
             semaphore=semaphore,
             concurrency=concurrency,
-            session_id=session_id
+            session_id=session_id,
+            term_collector=term_collector
         )
     )
 
@@ -501,6 +787,12 @@ async def translate_chunk_safe_async(
         task2.cancel()
         await asyncio.gather(task1, task2, return_exceptions=True)
         raise ForceStopException()
+    except Exception:
+        # 한쪽이 서버 혼잡 등으로 포기하면 다른 쪽도 멈추고 같은 오류로 올린다 (남은 쪽이 혼자 계속 돌지 않게)
+        task1.cancel()
+        task2.cancel()
+        await asyncio.gather(task1, task2, return_exceptions=True)
+        raise
 
     if part1_ignore or part2_ignore:
         return None, 0, True

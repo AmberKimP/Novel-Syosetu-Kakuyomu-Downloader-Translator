@@ -5,9 +5,10 @@ import json
 import os
 import re
 import uuid
+from collections import deque
 from typing import Any, Dict, List, Optional, Set
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -27,6 +28,9 @@ from PySide6.QtWidgets import (
 from system.BasicUi import SmoothScrollArea
 from system.data import return_theme
 from .ui_factory import create_button, create_label, create_layout
+from UI import ui_codes
+
+CARD_LOG_LINES = 100  # 청크 카드 로그 창 최대 줄 수
 
 
 class EpubRebuildWorker(QThread):
@@ -66,6 +70,27 @@ class EpubRebuildWorker(QThread):
                 self.finished_signal.emit(False, "백업 폴더에서 EPUB을 재생성할 수 없습니다.")
         except Exception as e:
             self.finished_signal.emit(False, str(e))
+
+
+class _RetryKeyNotifier(QObject):
+    """재시도 중 키 로테이션이 저장되면 알린다(번역 창이 API 키 화면을 갱신하는 용도)."""
+    keys_persisted = Signal()
+
+
+_retry_key_notifier = None
+
+
+def get_retry_key_notifier():
+    """알림 객체를 처음 쓸 때 만든다.
+
+    load.py는 main.main을 백그라운드 스레드에서 미리 import한다. 모듈 import 시점에 QObject를 만들면
+    QApplication보다 먼저, 다른 스레드에 붙은 Qt 객체가 생겨 QApplication 생성 시 프로그램이 죽는다
+    (access violation). 그래서 모듈 수준에서 Qt 객체를 만들지 않는다.
+    """
+    global _retry_key_notifier
+    if _retry_key_notifier is None:
+        _retry_key_notifier = _RetryKeyNotifier()
+    return _retry_key_notifier
 
 
 class ChunkRetryWorker(QThread):
@@ -111,7 +136,7 @@ class ChunkRetryWorker(QThread):
                 ai_target = self.retry_config.get("ai_target")
 
                 async def _run_glossary():
-                    limiter = AsyncRateLimiter(rpm=rpm)
+                    limiter = AsyncRateLimiter(rpm=rpm, target=ai_target)
                     return await _call_chunk_api_once(
                         chunk_text=self.source_text,
                         chunk_idx=self.idx,
@@ -154,7 +179,7 @@ class ChunkRetryWorker(QThread):
             dicts = dict(self.retry_config.get("dicts") or {})
 
             async def _run_trans():
-                limiter = AsyncRateLimiter(rpm=rpm)
+                limiter = AsyncRateLimiter(rpm=rpm, target=ai_target)
                 return await translate_chunk_safe_async(
                     chunk=self.source_text,
                     model_name=model_name,
@@ -176,13 +201,20 @@ class ChunkRetryWorker(QThread):
                     session_id=retry_sid,
                 )
 
-            result_text, _, ignored = loop.run_until_complete(_run_trans())
+            try:
+                result_text, _, ignored = loop.run_until_complete(_run_trans())
+            finally:
+                from trans.trans_ai import config as trans_config
+                if trans_config.persist_key_state():
+                    get_retry_key_notifier().keys_persisted.emit()
             if ignored or result_text is None:
                 _emit_log(f"[{self.idx}] 재번역 결과를 받지 못했습니다.")
                 self.finished_signal.emit(False, "", "재번역 결과를 받지 못했습니다.")
                 return
+            from trans.trans_ai.new_terms import strip_new_terms_block
             _emit_log(f"[{self.idx}] 재번역 완료")
-            self.finished_signal.emit(True, str(result_text), "")
+            # 단일 재번역은 새 용어를 추가하지 않고, 혹시 남은 새 용어 블록만 지운다
+            self.finished_signal.emit(True, strip_new_terms_block(str(result_text)), "")
         except Exception as e:
             _emit_log(f"[{self.idx}] 재시도 오류: {e}")
             self.finished_signal.emit(False, "", str(e))
@@ -387,7 +419,7 @@ class ChunkCardWidget(QFrame):
         self.source_text = source_text or ""
         self.status = status or "대기중"
         self.result_text = result_text or ""
-        self._logs: List[str] = []
+        self._logs = deque(maxlen=CARD_LOG_LINES)  # 청크별 최근 로그만 (전체는 번역 로그 파일)
         self._expanded = False
 
         self.setObjectName("CardFrame_ui")
@@ -445,6 +477,7 @@ class ChunkCardWidget(QFrame):
         self.log_box.viewport().setStyleSheet("background: transparent;")
         self.log_box.setReadOnly(True)
         self.log_box.setFixedHeight(104)
+        self.log_box.document().setMaximumBlockCount(CARD_LOG_LINES)
         self.log_box.setPlaceholderText("이 청크의 로그가 여기에 표시됩니다.")
         log_lay.addWidget(self.log_box)
 
@@ -509,6 +542,7 @@ class ChunkSessionWidget(QWidget):
         self.title = title
         self.session_context = dict(session_context or {})
         self.cards: Dict[int, ChunkCardWidget] = {}
+        self._chunk_labels: Dict[int, str] = {}
         self._retry_workers: Dict[int, ChunkRetryWorker] = {}
         self._epub_worker: Optional[EpubRebuildWorker] = None
         self.init_ui()
@@ -582,11 +616,14 @@ class ChunkSessionWidget(QWidget):
                 w.deleteLater()
         self.cards.clear()
         chunk_metas = {}
+        self._chunk_labels.clear()
 
         for ch in chunks:
             idx = int(ch.get("idx", 0))
             if idx <= 0:
                 continue
+            if ch.get("label"):
+                self._chunk_labels[idx] = str(ch["label"])
             if ch.get("meta"):
                 chunk_metas[idx] = ch["meta"]
             card = self._create_card(
@@ -602,7 +639,7 @@ class ChunkSessionWidget(QWidget):
         self.session_context["chunk_metas"] = chunk_metas
         self._refresh_counts()
 
-    def update_chunk(self, idx: int, status: str, result_text: Optional[str] = None, source_text: Optional[str] = None):
+    def update_chunk(self, idx: int, status: str, result_text: Optional[str] = None, source_text: Optional[str] = None, label: str = ""):
         card = self.cards.get(idx)
         if card is None:
             card = self._create_card(
@@ -610,6 +647,7 @@ class ChunkSessionWidget(QWidget):
                 source_text=source_text or "",
                 status=status,
                 result_text=result_text or "",
+                label=label or self._chunk_labels.get(idx, ""),
             )
             self.cards[idx] = card
             self.cards_layout.insertWidget(self.cards_layout.count() - 1, card)
@@ -802,6 +840,7 @@ class ChunkBoardWidget(QWidget):
 
     def _add_session_pill(self, sid: str, tab_title: str):
         wrap = QFrame(self.pill_bar)
+        wrap.setProperty(ui_codes.LATE, True)
         wrap.setObjectName("floatingPillWrap")
         wrap.setProperty("active", "false")
         wlay = QHBoxLayout(wrap)
@@ -861,6 +900,7 @@ class ChunkBoardWidget(QWidget):
                     session_context=event,
                     parent=self.session_stack,
                 )
+                widget.setProperty(ui_codes.LAST, True)
                 widget._board_ref = self
                 self.sessions[sid] = widget
                 self.session_stack.addWidget(widget)
@@ -887,6 +927,7 @@ class ChunkBoardWidget(QWidget):
                     status=str(event.get("status") or "대기중"),
                     result_text=event.get("result"),
                     source_text=event.get("source"),
+                    label=str(event.get("label") or ""),
                 )
 
     def _find_target_session(self, raw_text: str) -> Optional[ChunkSessionWidget]:

@@ -44,10 +44,40 @@ class FilePanel(QWidget):
             '지원 파일 (*.txt *.json)'
         )
         if paths:
-            self.set_files(paths)
+            self.add_files(paths)
 
     def set_file(self, path):
         self.set_files([path])
+
+    def add_files(self, paths):
+        """목록 뒤에 파일을 더한다 (이미 있는 파일은 건너뜀). 번역 중에도 목록만 바뀌고
+        진행 중인 번역은 시작할 때의 목록 그대로 간다."""
+        have = {os.path.abspath(e['path']) for e in self.file_entries}
+        new = [p for p in (paths or []) if p and os.path.abspath(p) not in have]
+        if not new:
+            if paths:
+                QMessageBox.information(self, '알림', '이미 번역 목록에 있는 파일입니다.')
+            return
+        self.set_files([e['path'] for e in self.file_entries] + new)
+
+    def remove_files(self, paths):
+        """목록에서 파일을 뺀다. 다 빠지면 목록을 비운다."""
+        drop = {os.path.abspath(p) for p in (paths or [])}
+        remain = [e['path'] for e in self.file_entries if os.path.abspath(e['path']) not in drop]
+        if len(remain) == len(self.file_entries):
+            return
+        if remain:
+            self.set_files(remain)
+        else:
+            self.clear_files()
+
+    def clear_files(self):
+        self.file_entries = []
+        self.file_path = ''
+        self.file_title = ''
+        self.file_edit.clear()
+        self.drop_label.setText('TXT 또는 JSON 파일을 여기에 드래그하세요 (다중 선택 가능)')
+        self.files_selected.emit([])
 
     def set_files(self, paths):
         valid_paths = []

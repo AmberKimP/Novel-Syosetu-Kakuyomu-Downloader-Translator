@@ -12,6 +12,7 @@ from PySide6.QtGui import QAction
 from system.load_save import load_data, save_data
 
 from system.config import USER_TAGS_SRC
+from UI import ui_codes
 
 class FlowLayout(QLayout):
     def __init__(self, parent=None, margin=0, spacing=4):
@@ -350,6 +351,7 @@ class UserTagWidget(QWidget):
             self.container_layout.addWidget(cat_label)
 
             tag_container = QWidget()
+            tag_container.setProperty(ui_codes.LATE, True)
             tag_container.setObjectName('tag_container')
             flow_layout = FlowLayout(tag_container, margin=0, spacing=4)
 

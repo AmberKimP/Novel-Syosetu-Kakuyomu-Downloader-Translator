@@ -14,6 +14,39 @@ from app_state import state
 from system.data import load_data, save_data, open_folder
 import main.thread_pyqt as thread_pyqt
 from .dialogs import EditTitleDialog, EditTitleRawDialog, EditActDialog, DownloadDetailDialog
+from UI import ui_codes
+
+def find_downloaded_txt(title_text, raw_title, site_url=None, outfolder=None):
+    """다운로드로 생성된 병합 txt 중 해당 작품의 가장 최근 파일 경로를 반환 (없으면 None)."""
+    from site_web.down.utils import clean_raw_title
+    outfolder = outfolder or state.get("minedown_setting_src", "./out/")
+    if not os.path.isdir(outfolder):
+        return None
+
+    def sanitize(s):
+        return re.sub(r'[\\/:*?"<>|]', '_', s).strip()
+
+    prefixes = set()
+    for t in (title_text, raw_title, clean_raw_title(raw_title or "")):
+        t = (t or "").strip()
+        if t:
+            prefixes.add(f"{sanitize(t)} _ ")
+            try:
+                prefixes.add(f"{sanitize(down.downin.base_data.sanitize_file_name(t))} _ ")
+            except Exception:
+                pass
+
+    best, best_mtime = None, -1.0
+    for name in os.listdir(outfolder):
+        full = os.path.join(outfolder, name)
+        if not name.lower().endswith(".txt") or not os.path.isfile(full):
+            continue
+        if any(name.startswith(p) for p in prefixes):
+            mtime = os.path.getmtime(full)
+            if mtime > best_mtime:
+                best, best_mtime = full, mtime
+    return best
+
 
 class AddressRowWidget(QWidget):
     status_updated = Signal()
@@ -46,6 +79,7 @@ class AddressRowWidget(QWidget):
         self.init_ui()
 
     def init_ui(self):
+        self.setProperty(ui_codes.LATE, True)
         self.main_frame = QFrame()
         self.main_frame.setObjectName("CardFrame")
 
@@ -119,12 +153,18 @@ class AddressRowWidget(QWidget):
         self.select_btn.setFixedSize(95, 32)
         self.select_btn.clicked.connect(self.open_detail_dialog)
 
+        self.trans_btn = QPushButton("번역")
+        self.trans_btn.setObjectName("secondaryBtn")
+        self.trans_btn.setFixedSize(65, 32)
+        self.trans_btn.clicked.connect(self.open_translate_dialog)
+
         self.del_btn = QPushButton("삭제")
         self.del_btn.setFixedSize(65, 32)
         self.del_btn.setObjectName("del")
         self.del_btn.hide()
 
         button_layout.addWidget(self.select_btn)
+        button_layout.addWidget(self.trans_btn)
         button_layout.addWidget(self.del_btn)
 
         card_layout.addLayout(info_layout, stretch=1)
@@ -227,6 +267,13 @@ class AddressRowWidget(QWidget):
                 dictionary[new_title] = dictionary.pop(self.title_text)
 
             data["dictionary"] = dictionary
+
+            # 작품 ID 용어집은 키가 그대로라 표시 이름만 바꾼다
+            from glossary.glossary_key import work_key_from_url
+            work_key = work_key_from_url(self.site_url)
+            titles = data.get("dictionary_titles")
+            if work_key and isinstance(titles, dict) and work_key in titles:
+                titles[work_key] = new_title
             save_data(data)
 
             self.title_text = new_title
@@ -275,6 +322,36 @@ class AddressRowWidget(QWidget):
             self.site_url, self.title_text, self.last, self, self.now,
             self.act_massage, self, self.title_raw_text, main_win
         )
+        dialog.show()
+
+    def _raw_title_for_search(self):
+        raw = (self.title_raw_text or "").strip()
+        if not raw:
+            raw = (load_data().get("list", {}).get(self.title_text, {}).get("original_title", "") or "").strip()
+        return raw
+
+    def open_translate_dialog(self):
+        if self.is_empty:
+            return
+        path = find_downloaded_txt(self.title_text, self._raw_title_for_search(), self.site_url)
+        if not path:
+            folder = state.get("minedown_setting_src", "./out/")
+            QMessageBox.information(
+                self,
+                "알림",
+                f"다운로드된 번역 대상 파일을 찾지 못했습니다.\n먼저 '다운로드'를 진행해 주세요.\n검색 폴더: {folder}"
+            )
+            return
+        # 예전에 받은 파일도 이 작품의 용어집을 쓰도록 작품 ID를 기록해 둔다
+        try:
+            from glossary.glossary_key import record_download
+            record_download(path, self.site_url, self.title_text)
+        except Exception:
+            pass
+        from UI import trans_view
+        main_win = self.main_window if self.main_window else self.window()
+        dialog = trans_view.TranslateDialog(main_win)
+        dialog.preselect_files([path])
         dialog.show()
 
     def open_backup_folder(self):

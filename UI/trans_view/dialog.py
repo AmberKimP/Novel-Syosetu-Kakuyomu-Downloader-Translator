@@ -6,13 +6,17 @@ from PySide6.QtWidgets import (
     QDialog, QWidget, QSizePolicy, QProgressBar, QMessageBox
 )
 
-from system.data import open_folder, load_data, save_data
+from system.data import open_folder, load_data
+from system.load_save import update_data
 from main.thread_pyqt import TranslateThread, trans_ai
+from trans.trans_ai import new_terms
 from glossary.trans_glossary import DictionaryDialog
+from glossary import glossary_key
 from .model_utils import TARGET_NAMES
 
 from .elided_label import ElidedLabel
 from .ui_factory import create_layout, create_button, create_label
+from .chunk_log_ui import get_retry_key_notifier
 from .log_panel import LogPanel
 from .file_panel import FilePanel
 from .model_panel import ModelPanel
@@ -33,7 +37,9 @@ class TranslateDialog(QDialog):
         self.file_entries = []
         self.current_dictionary = {}
         self.global_dictionary = {}
-        self.dictionaries_by_title = {}
+        self.dictionaries_by_title = {}  # 용어집 키(작품 단위) -> 용어집
+        self.dictionary_names = {}  # 용어집 키 -> 화면 표시 이름
+        self.file_key = ''
         self.dict_dialogs = {}
         self.thread = None
         self.current_run_id = None
@@ -115,6 +121,7 @@ class TranslateDialog(QDialog):
         self.settings_panel.preset_save_btn.clicked.connect(self.save_preset)
         self.settings_panel.preset_load_btn.clicked.connect(self.load_preset)
 
+        get_retry_key_notifier().keys_persisted.connect(self._sync_api_widgets)
         self.model_panel.log_requested.connect(self.log_panel.add_log)
         self.settings_panel.log_requested.connect(self.log_panel.add_log)
         self.model_panel.status_requested.connect(self.status_label.setText)
@@ -152,17 +159,35 @@ class TranslateDialog(QDialog):
     def set_file(self, path):
         self.file_panel.set_file(path)
 
+    def preselect_files(self, paths):
+        self.file_panel.set_files(list(paths or []))
+
     def on_files_selected(self, entries):
         self.file_entries = list(entries or [])
         if not self.file_entries:
+            self.file_path = ''
+            self.file_title = ''
+            self.file_key = ''
+            self.current_dictionary = {}
+            self.dictionaries_by_title = {}
+            self.dictionary_names = {}
+            if not self.is_trans:
+                self.status_label.setText('파일을 선택하세요.')
+            self.log_panel.add_log('번역 목록이 비었습니다.')
+            self.settings_panel.set_dictionary_titles([], self.open_dictionary_dialog)
             return
+
+        if self.is_trans:
+            self.log_panel.add_log('번역 목록 변경: 진행 중인 번역에는 영향 없음 (다음 번역 시작 때 적용)')
 
         first = self.file_entries[0]
         self.file_path = first['path']
         self.file_title = first['title']
 
         if len(self.file_entries) == 1:
-            if self.file_title:
+            if self.is_trans:
+                pass  # 번역 중에는 상태 줄이 진행 상황을 보여 준다
+            elif self.file_title:
                 self.status_label.setText(f"{first['kind']}  ·  {self.file_title}")
             else:
                 self.status_label.setText(first['kind'])
@@ -173,7 +198,8 @@ class TranslateDialog(QDialog):
             else:
                 self.log_panel.add_log('작품명을 찾지 못했습니다.')
         else:
-            self.status_label.setText(f"다중 번역  ·  {len(self.file_entries)}개 파일")
+            if not self.is_trans:
+                self.status_label.setText(f"다중 번역  ·  {len(self.file_entries)}개 파일")
             self.log_panel.add_log(f"다중 파일 선택 ({len(self.file_entries)}개):")
             for e in self.file_entries:
                 t_disp = e['title'] or '작품명 미정'
@@ -189,34 +215,44 @@ class TranslateDialog(QDialog):
 
     def load_dictionary_for_title(self):
         data = load_data()
-        dictionary = data.get('dictionary', {}) if isinstance(data, dict) else {}
-        if not isinstance(dictionary, dict):
-            dictionary = {}
-        global_dict = data.get('global_dictionary', {}) if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
+        global_dict = data.get('global_dictionary', {})
         self.global_dictionary = dict(global_dict) if isinstance(global_dict, dict) else {}
 
+        # 용어집은 파일이 아니라 작품 단위: 같은 작품의 회차별 파일은 같은 키를 쓴다
         self.dictionaries_by_title = {}
-        unique_titles = []
-        seen_titles = set()
-        for e in (self.file_entries or [{'title': self.file_title}]):
-            t = e.get('title', '')
-            if t not in seen_titles:
-                seen_titles.add(t)
-                unique_titles.append(t)
+        self.dictionary_names = {}
+        targets = []
+        for e in (self.file_entries or [{'path': self.file_path, 'title': self.file_title}]):
+            key, display, names = glossary_key.resolve(e.get('path', ''), e.get('title', ''), data)
+            e['key'] = key
+            if key not in self.dictionary_names:
+                self.dictionary_names[key] = display
+                targets.append((key, display, names))
+        self.file_key = (self.file_entries[0].get('key', '') if self.file_entries else '')
 
         titles_info = []
-        for t in unique_titles:
-            d = dictionary.get(t, {}) if t else {}
-            if not isinstance(d, dict):
-                d = {}
-            self.dictionaries_by_title[t] = dict(d)
-            titles_info.append((t, len(d)))
+        for key, display, names in targets:
+            d = glossary_key.load_glossary(key, names, display, data) if key else {}
+            self.dictionaries_by_title[key] = dict(d)
+            titles_info.append((key, len(d), display))
 
-        self.current_dictionary = dict(self.dictionaries_by_title.get(self.file_title, {}))
-        self.settings_panel.set_dictionary_titles(titles_info, self.open_dictionary_dialog)
+        self.current_dictionary = dict(self.dictionaries_by_title.get(self.file_key, {}))
+        self.settings_panel.set_dictionary_titles(
+            titles_info, self.open_dictionary_dialog, self.remove_work_from_list)
+
+    def remove_work_from_list(self, key):
+        """용어집 탭 '제거': 그 작품(용어집 키)의 파일을 번역 목록에서 뺀다."""
+        paths = [e['path'] for e in self.file_entries if e.get('key', '') == key]
+        if not paths:
+            return
+        name = self.dictionary_names.get(key) or key or '작품명 미정'
+        self.log_panel.add_log(f"번역 목록에서 제거: {name} ({len(paths)}개 파일)")
+        self.file_panel.remove_files(paths)
 
     def open_dictionary_dialog(self, target_title=None):
-        title = self.file_title if (target_title is None or target_title is False) else target_title
+        title = self.file_key if (target_title is None or target_title is False) else target_title
         if not title:
             QMessageBox.warning(self, '알림', '먼저 번역할 파일을 선택하세요.\nTXT 파일은 첫 줄을 작품명으로 사용합니다.')
             return
@@ -242,24 +278,41 @@ class TranslateDialog(QDialog):
                     pass
 
             cur_dict = dict(self.dictionaries_by_title.get(title, {}))
-            dialog = DictionaryDialog(self, title, cur_dict, model_name, rpm, ai_target=ai_target)
+            opened_snapshot = dict(cur_dict)  # 창이 cur_dict를 직접 고칠 수 있어 따로 보관
+            name = self.dictionary_names.get(title) or title
+            # AI 용어집은 이 작품(용어집 키)에 속한 파일들만 분석한다 (목록의 첫 파일이 아니라)
+            source_paths = [e['path'] for e in self.file_entries if e.get('key', '') == title]
+            dialog = DictionaryDialog(self, name, cur_dict, model_name, rpm, ai_target=ai_target,
+                                      source_paths=source_paths)
             dialog.setModal(False)
             dialog.setWindowModality(Qt.WindowModality.NonModal)
             dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
             self.dict_dialogs[title] = dialog
 
-            def _on_accepted(dlg=dialog, t=title):
+            def _on_accepted(dlg=dialog, t=title, opened=opened_snapshot, name=name):
                 new_dict = dict(dlg.dictionary)
+
+                def _apply(data):
+                    if not isinstance(data.get('dictionary'), dict):
+                        data['dictionary'] = {}
+                    saved = data['dictionary'].get(t)
+                    if isinstance(saved, dict):
+                        # 창을 연 뒤 번역 중 자동 추가된 용어는 유지한다 (창에서 지운 용어는 opened에 있으므로 되살리지 않음)
+                        for k, v in saved.items():
+                            if k not in opened and k not in new_dict:
+                                new_dict[k] = v
+                    data['dictionary'][t] = new_dict
+
+                try:
+                    update_data(_apply)
+                except OSError as e:
+                    self.log_panel.add_log(f"용어집 저장 실패: {name} ({e})")
+                    return
                 self.dictionaries_by_title[t] = new_dict
-                if t == self.file_title:
+                if t == self.file_key:
                     self.current_dictionary = new_dict
-                data = load_data()
-                if not isinstance(data.get('dictionary'), dict):
-                    data['dictionary'] = {}
-                data['dictionary'][t] = new_dict
-                save_data(data)
                 self.settings_panel.update_dictionary_title_count(t, len(new_dict))
-                self.log_panel.add_log(f"용어집 저장 완료: {t} ({len(new_dict)}개)")
+                self.log_panel.add_log(f"용어집 저장 완료: {name} ({len(new_dict)}개)")
 
             def _on_destroyed(t=title, dlg=dialog):
                 if self.dict_dialogs.get(t) is dlg:
@@ -302,10 +355,11 @@ class TranslateDialog(QDialog):
             QMessageBox.warning(self, '알림', 'TXT 또는 JSON 파일을 선택하세요.')
             return
 
-        model_configs = self.model_panel.get_model_configs()
-        if not model_configs:
-            QMessageBox.warning(self, '알림', '최소 하나의 모델을 추가하세요.')
+        active_config = self.model_panel.get_active_model_config()
+        if active_config is None:
+            QMessageBox.warning(self, '알림', '번역에 사용할 모델을 추가하고 [선택]을 누르세요.')
             return
+        model_configs = [active_config]  # '선택'(●)한 모델만 사용한다
 
         try:
             max_chars = int(self.settings_panel.chars_combo.currentText())
@@ -334,7 +388,8 @@ class TranslateDialog(QDialog):
                     dict_data[t] = merged
             else:
                 dict_data = {}
-            target_arg = [{'path': e['path'], 'title': e['title']} for e in self.file_entries]
+            # 번역기는 title을 용어집 키로만 쓴다 (dicts_by_title 조회, 새 용어 저장 위치)
+            target_arg = [{'path': e['path'], 'title': e.get('key', '')} for e in self.file_entries]
         else:
             if self.settings_panel.glossary_enabled:
                 dict_data = dict(self.global_dictionary)
@@ -370,9 +425,14 @@ class TranslateDialog(QDialog):
             self.log_panel.add_log(f"작품명: {self.file_title}")
         self.log_panel.add_log(f"청크 글자수: {max_chars}")
         self.log_panel.add_log('용어집: ' + ('활성' if self.settings_panel.glossary_enabled else '비활성'))
+        auto_terms = self.settings_panel.glossary_enabled and self.settings_panel.auto_new_terms_enabled
+        self.log_panel.add_log('새 용어 자동 추가: ' + ('활성' if auto_terms else '비활성'))
         self.log_panel.add_log('=' * 55)
 
         self.current_run_id = uuid.uuid4().hex[:10]
+        if auto_terms:
+            # 다중 번역은 파일별 용어집 키를 쓰므로 비워 둔다
+            new_terms.register_session(self.current_run_id, '' if is_multi else self.file_key)
 
         thread_kwargs = {
             'session_id': self.current_run_id,
@@ -382,6 +442,8 @@ class TranslateDialog(QDialog):
             'br_start': br_starts,
             'isno_x': isno_xs,
             'thinking_budget': thinking_budgets,
+            # 단일 파일도 용어집과 같은 작품 키로 화 캐시를 공유한다 (다중은 항목별 title 이 그 키)
+            'work_key': None if is_multi else self.file_key,
         }
 
         try:
@@ -402,6 +464,7 @@ class TranslateDialog(QDialog):
             self.thread.start()
         except NameError:
             self.log_panel.add_log('TranslateThread 실행 실패: 모듈을 찾을 수 없습니다.')
+            new_terms.unregister_session(self.current_run_id)
             self.is_trans = False
             self.start_btn.setText('번역 시작')
 
@@ -438,7 +501,37 @@ class TranslateDialog(QDialog):
         self.percent_label.setText(f"{percent}%")
         self.status_label.setText(str(message))
 
+    def _sync_api_widgets(self):
+        """로테이션으로 바뀐 활성 키를 설정 화면에 반영한다.
+
+        반영하지 않으면 다음 시작/닫기 때 save_app_settings가 화면의 옛 키로 인덱스를 되돌린다.
+        """
+        try:
+            from ai import AiRoute
+            trans_ai.persist_key_state()
+            for target in self.settings_panel.api_edits:
+                if not AiRoute.requires_key(target):
+                    continue
+                keys = trans_ai.get_keys(target)
+                if not keys:
+                    continue
+                self.settings_panel.set_api_key(target, trans_ai.get_active_key(target))
+                self.settings_panel.update_api_status_display(target, len(keys), trans_ai.get_active_index(target))
+        except Exception as e:
+            self.log_panel.add_log(f'API 키 표시 갱신 실패: {e}')
+
+    def _refresh_dictionaries(self):
+        """번역 중 자동 추가된 새 용어를 화면의 용어집 사본에 반영한다.
+
+        반영하지 않으면 다음 번역/저장이 옛 사본으로 새 용어를 덮어쓴다.
+        """
+        try:
+            self.load_dictionary_for_title()
+        except Exception as e:
+            self.log_panel.add_log(f'용어집 표시 갱신 실패: {e}')
+
     def on_finished(self, success, message, output_dir):
+        self._sync_api_widgets()
         self.start_btn.setEnabled(True)
         self.start_btn.setText('번역 시작')
         self.is_trans = False
@@ -447,7 +540,9 @@ class TranslateDialog(QDialog):
         run_id = self.current_run_id
         self.current_run_id = None
         if run_id:
+            new_terms.unregister_session(run_id)
             threading.Thread(target=PlaygroundModel.close_session, args=(run_id,), daemon=True).start()
+        self._refresh_dictionaries()
 
         if success:
             self.progress_bar.setValue(100)

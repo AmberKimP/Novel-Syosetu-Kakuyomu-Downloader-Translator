@@ -132,9 +132,11 @@ class TranslateThread(QThread):
         isno_x,
         thinking_budget=None,
         ai_target=None,
-        session_id=None
+        session_id=None,
+        work_key=None
     ):
         super().__init__()
+        self.work_key = work_key  # 단일 파일 번역: 용어집과 같은 작품 키 (화 캐시 공유)
         self.file_path = file_path
         self.model_name = model_name
         self.rpm = rpm
@@ -199,6 +201,7 @@ class TranslateThread(QThread):
             self.log_changed.emit("=" * 60)
             
             json = ""
+            multi_saved = []
 
             if is_multi:
                 file_entries = [
@@ -211,7 +214,7 @@ class TranslateThread(QThread):
                     if not self.check():
                         self._run_auto_check_for_json(json_path)
 
-                trans_ai.TransAi_Multi(
+                multi_saved = trans_ai.TransAi_Multi(
                     file_entries,
                     max_chars=self.max_chars,
                     model_name=self.model_name,
@@ -288,10 +291,21 @@ class TranslateThread(QThread):
                     thinking_budget=self.thinking_budget,
                     ai_target=self.ai_target,
                     session_id=self.session_id,
-                    chunk_callback=self.chunk_changed.emit
+                    chunk_callback=self.chunk_changed.emit,
+                    work_key=self.work_key
                 )
 
-            if not self.check():
+            # 번역기가 결과를 못 만들었는데(크레딧 소진·비용 상한·오류로 남은 청크) 사용자가 멈춘 것도 아니면
+            # '완료'가 아니라 '미완료'로 알린다
+            incomplete = (not multi_saved) if is_multi else (json == "")
+            if not self.check() and incomplete:
+                self.log_changed.emit("=" * 60)
+                self.log_changed.emit("번역 미완료: 처리되지 않은 청크가 있습니다 (위 로그의 중지·오류 원인 확인)")
+                self.log_changed.emit("같은 설정으로 다시 실행하면 완료된 청크는 건너뛰고 이어서 번역합니다.")
+                self.log_changed.emit("=" * 60)
+                self.finished_signal.emit(
+                    False, "번역이 끝나지 않았습니다. 로그에서 중지 원인(크레딧 소진·비용 상한·오류)을 확인한 뒤 다시 실행하세요.", "")
+            elif not self.check():
                 if not is_multi and json != "":
                     if self._run_auto_check_for_json(json):
                         trans_ai.Change_file(json, self.max_chars, self.check, self.check_i)
@@ -341,10 +355,12 @@ class GlossaryExtractThread(QThread):
     chunk_signal = Signal(dict)
     finished_signal = Signal(dict, str)
 
-    def __init__(self, all_text, paserent, chunk, model, rpm, parent=None, ai_target=None, session_id=None, check=None):
+    def __init__(self, all_text, paserent, chunk, model, rpm, parent=None, ai_target=None, session_id=None, check=None, max_chunks=None, concurrency=1):
         super().__init__(parent)
         self.all_text = all_text
         self.paserent = paserent
+        self.max_chunks = max_chunks
+        self.concurrency = concurrency
         self.chunk = chunk
         self.model = model
         self.rpm = rpm
@@ -357,12 +373,18 @@ class GlossaryExtractThread(QThread):
             def log_callback(text):
                 self.log_signal.emit(str(text))
 
+            if self.max_chunks is None:
+                scope_text = f"분석 비율: {self.paserent}%"
+            else:
+                scope_text = f"분석 청크 수: {self.max_chunks}"
             self.log_signal.emit(
-                f"AI 용어집 분석 시작 / 분석 비율: {self.paserent}% / 청크: {self.chunk}"
+                f"AI 용어집 분석 시작 / {scope_text} / 청크: {self.chunk} / 동시 작업 수: {self.concurrency}"
             )
 
             result = trans_ai.extract_glossary(
                 self.all_text,
+                max_chunks=self.max_chunks,
+                concurrency=self.concurrency,
                 paserent=self.paserent,
                 chunk=self.chunk,
                 log_callback=log_callback,
@@ -381,6 +403,22 @@ class GlossaryExtractThread(QThread):
 
         except Exception as e:
             self.finished_signal.emit({}, str(e))
+
+
+# 실행 중인 용어집 스레드 강한 참조 (다이얼로그가 닫혀도 완료 전 파괴 방지)
+_running_glossary_threads = set()
+
+
+def start_glossary_thread(thread):
+    """부모 없는 GlossaryExtractThread를 finished 시점까지 유지하며 시작한다."""
+    _running_glossary_threads.add(thread)
+
+    def _cleanup():
+        _running_glossary_threads.discard(thread)
+        thread.deleteLater()
+
+    thread.finished.connect(_cleanup)
+    thread.start()
 
 
 class TitleTranslateWorker(QThread):

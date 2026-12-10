@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from qr.make_qr import Make_Qrcode
+from UI import ui_codes
 
 down = None
 
@@ -475,6 +476,7 @@ class EpisodeListDialog(QDialog):
                     file_type=item.get('type', 'EPUB'),
                     parent=self,
                 )
+                file_card.setProperty(ui_codes.LATE, True)
                 self.cards_layout.addWidget(file_card)
         finally:
             self.container.setUpdatesEnabled(True)
@@ -610,6 +612,7 @@ class QRViewDialog(QDialog):
             for group_name, file_list in self.groups_data.items():
                 latest_mtime = max((f['mtime'] for f in file_list), default=0)
                 card = GroupCardWidget(group_name, len(file_list), latest_mtime, self)
+                card.setProperty(ui_codes.LATE, True)
                 card.clicked.connect(self.open_detail_dialog)
                 self.group_widgets.append(card)
 

@@ -4,10 +4,11 @@ import os
 from typing import Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QTabWidget, QWidget, QLineEdit, QComboBox, QSizePolicy, QFileDialog, QMessageBox, QScrollArea, QFrame
+    QTabWidget, QWidget, QLineEdit, QComboBox, QSizePolicy, QFileDialog, QMessageBox, QScrollArea, QFrame, QCheckBox
 )
 from ai import AiRoute, AiTarget
-from system.load_save import load_data, save_data
+from UI import ui_codes
+from system.load_save import load_data, save_data, update_data
 import trans.trans_ai as trans_ai
 from trans.trans_ai_utils import inspect_json_japanese
 import trans.trans_check_jp as check_jp
@@ -17,6 +18,7 @@ from .ui_factory import (
 )
 from .api_dialog import ApiManagerDialog
 from .api_dialog_playground import PlaygroundLoginThread
+from UI import ui_codes
 
 
 class SettingsPanel(QTabWidget):
@@ -38,15 +40,59 @@ class SettingsPanel(QTabWidget):
         self.pg_login_thread = None
 
         self.model_panel = None
+        self._used_params = None   # None: 아직 모델 미선택(모두 보임)
+        self._cost_target = None
+        self._cost_model = ''
 
         self.init_tabs()
 
     def set_model_panel(self, model_panel):
         self.model_panel = model_panel
 
-    def set_thinking_visible(self, visible: bool):
-        self.thinking_label.setVisible(bool(visible))
-        self.thinking_combo.setVisible(bool(visible))
+    def update_cost_options(self, target, model_name=''):
+        """선택(●)한 모델이 쓸 수 있는 비용 옵션만 보인다.
+
+        비용 상한: 유료 AI(Claude·Gemini·Vertex). Gemini·Vertex 포함 체크: Gemini·Vertex.
+        Claude 배치: Claude. Gemini 배치: gemini-* 모델(Gemma·Vertex 제외).
+        """
+        t = int(target) if target is not None else -1
+        paid = t in (int(AiTarget.CLAUDE), int(AiTarget.GEMINI), int(AiTarget.VERTEX))
+        google = t in (int(AiTarget.GEMINI), int(AiTarget.VERTEX))
+        gemini_batch = t == int(AiTarget.GEMINI) and str(model_name or '').strip().lower().startswith('gemini')
+        self.budget_label.setVisible(paid)
+        self.claude_budget_combo.setVisible(paid)
+        self.budget_gemini_check.setVisible(google)
+        self.claude_batch_check.setVisible(t == int(AiTarget.CLAUDE))
+        self.gemini_batch_check.setVisible(gemini_batch)
+        self._cost_target = None if target is None else t
+        self._cost_model = str(model_name or '')
+        self._apply_param_visibility()
+
+    # 배치 모드에서는 요청이 배치로 묶여 나가 RPM·동시 작업 설정이 쓰이지 않는다 (model_worker.apply_batch_mode)
+    _BATCH_UNUSED_PARAMS = ('rpm', 'concurrency')
+
+    def batch_active_for_selected(self):
+        """선택(●)한 모델이 배치 모드로 번역되는지."""
+        t = self._cost_target
+        if t == int(AiTarget.CLAUDE):
+            return self.claude_batch_check.isChecked()
+        if t == int(AiTarget.GEMINI):
+            return (self.gemini_batch_check.isChecked()
+                    and self._cost_model.strip().lower().startswith('gemini'))
+        return False
+
+    def _apply_param_visibility(self):
+        batch = self.batch_active_for_selected()
+        for key, (label, combo) in self.param_widgets.items():
+            visible = self._used_params is None or key in self._used_params
+            if batch and key in self._BATCH_UNUSED_PARAMS:
+                visible = False
+            label.setVisible(visible)
+            combo.setVisible(visible)
+
+    def set_used_params(self, used):
+        self._used_params = set(used)
+        self._apply_param_visibility()
 
     def _tab(self, title, obj):
         tab = QWidget()
@@ -63,6 +109,7 @@ class SettingsPanel(QTabWidget):
         self.selected_model_edit.setReadOnly(True)
         self.selected_model_edit.setMinimumHeight(35)
         self.selected_model_edit.setPlaceholderText('위 사용 모델 목록에서 모델을 선택하세요')
+        self.selected_model_edit.setToolTip('번역에 쓸 모델입니다 (목록에서 ● 표시).\n아래 매개변수는 이 모델 기준으로 편집·저장됩니다.')
         row.addWidget(self.selected_model_edit, 1)
         tl.addLayout(row)
 
@@ -76,19 +123,102 @@ class SettingsPanel(QTabWidget):
             ('검열하기', 'censor_combo', ['사용', '사용 안함'], '사용')
         ]
 
+        # 매개변수에 마우스를 잠시 올리면 보이는 설명 (라벨·입력칸 모두)
+        tips = {
+            'rpm_combo': 'RPM (분당 요청 수)\n'
+                         '이 모델로 1분에 보낼 수 있는 최대 요청 수입니다.\n'
+                         'API 키 등급의 한도보다 높으면 429(요청 한도 초과) 오류가 납니다.\n'
+                         '배치 모드에서는 쓰이지 않아 숨겨집니다.',
+            'temp_combo': 'Temperature (창의성)\n'
+                          '낮을수록 같은 원문에 일관된 번역, 높을수록 표현이 다양해집니다.\n'
+                          '번역에는 0.0~0.3을 권장합니다. Claude는 이 값을 쓰지 않습니다.',
+            'concurrency_combo': '동시 작업\n'
+                                 '이 모델로 동시에 번역할 청크 수입니다.\n'
+                                 '높이면 빨라지지만 RPM 한도에 더 빨리 닿습니다.\n'
+                                 '배치 모드에서는 남은 청크를 한 번에 보내므로 쓰이지 않아 숨겨집니다.',
+            'chars_combo': '청크 글자수\n'
+                           '원문을 이 글자수 단위로 나눠 한 번에 하나씩 AI에 보냅니다.\n'
+                           '크면 요청 수가 줄고 문맥이 잘 이어지지만, 응답이 잘리거나 검열에 걸릴 확률이 커집니다.\n'
+                           '모든 모델에 공통으로 적용됩니다.',
+            'br_start_combo': '분할 시작\n'
+                              '청크를 처음부터 이 횟수만큼 반으로 나눈 뒤 보냅니다 (1 = 2조각, 2 = 4조각 ...).\n'
+                              '0이면 나누지 않고 보내고, 검열·출력 한도로 실패했을 때만 나눕니다.\n'
+                              '검열이 잦은 작품이나 출력이 짧은 모델에 유용합니다.',
+            'censor_combo': '검열하기\n'
+                            '사용: 안전 필터에 막히면 문제 표현을 가리는 검열 우회를 먼저 시도한 뒤, 그래도 실패하면 청크를 나눕니다.\n'
+                            '사용 안 함: 검열 우회를 건너뛰고 바로 청크를 나눕니다.',
+        }
+
+        param_keys = {'rpm_combo': 'rpm', 'temp_combo': 'temperature', 'concurrency_combo': 'concurrency',
+                      'br_start_combo': 'br_start', 'censor_combo': 'isno_x'}
+        self.param_widgets = {}
         for i, (label, attr, items, current) in enumerate(options):
             r, c = divmod(i, 2)
-            grid.addWidget(create_label(label, 'optionLabel'), r, c * 2)
+            lbl = create_label(label, 'optionLabel')
+            grid.addWidget(lbl, r, c * 2)
             setattr(self, attr, create_combo(items, current, self.notify_params_changed))
             grid.addWidget(getattr(self, attr), r, c * 2 + 1)
+            if attr in tips:
+                lbl.setToolTip(tips[attr])
+                getattr(self, attr).setToolTip(tips[attr])
+            if attr in param_keys:
+                self.param_widgets[param_keys[attr]] = (lbl, getattr(self, attr))
 
-        self.censor_combo.setToolTip('사용: 검열 시도 후 분할 / 사용 안함: 검열 건너뛰고 바로 분할')
 
         self.thinking_label = create_label('추론', 'optionLabel')
         grid.addWidget(self.thinking_label, 3, 0)
         self.thinking_combo = create_combo(['기본값', 'minimal', 'low', 'medium', 'high', 'xhigh'], '기본값', self.notify_params_changed)
         grid.addWidget(self.thinking_combo, 3, 1, 1, 3)
+        self.param_widgets['thinking_budget'] = (self.thinking_label, self.thinking_combo)
+        thinking_tip = ('추론\n'
+                        '답하기 전에 모델이 얼마나 생각할지 정합니다. 높을수록 품질이 오를 수 있지만 느리고,\n'
+                        '추론 토큰도 출력 요금으로 청구됩니다. 번역에는 낮은 값으로 충분한 경우가 많습니다.\n'
+                        '기본값: Gemini는 모델 기본값, Claude는 low로 요청합니다.')
+        self.thinking_label.setToolTip(thinking_tip)
+        self.thinking_combo.setToolTip(thinking_tip)
         tl.addLayout(grid)
+
+        row = create_layout('h', spacing=7)
+        self.budget_label = create_label('유료 AI 비용 상한($)', 'optionLabel')
+        row.addWidget(self.budget_label)
+        self.claude_budget_combo = create_combo(
+            ['0 (무제한)', '1', '3', '5', '10', '20', '30', '50', '100', '200'], '20', None)
+        self.claude_budget_combo.setEditable(True)
+        self.claude_budget_combo.setToolTip(
+            '번역 실행 1회의 유료 AI(Claude, 아래를 켜면 Gemini·Vertex 포함) 추정 비용(정가 기준)이\n'
+            '이 금액에 도달하면 해당 AI로는 남은 청크를 요청하지 않습니다.\n'
+            '진행 중이던 요청 몇 건만큼 조금 넘을 수 있습니다. 0이면 무제한.')
+        row.addWidget(self.claude_budget_combo, 1)
+        self.budget_label.setToolTip(self.claude_budget_combo.toolTip())
+        tl.addLayout(row)
+
+        self.claude_batch_check = QCheckBox('Claude 배치 모드 (50% 할인 · 결과까지 수 분~수 시간)')
+        self.claude_batch_check.setToolTip(
+            'Claude 번역 요청을 Message Batches API로 묶어 보냅니다. 비용은 절반이지만 결과가 늦게 옵니다.\n'
+            '배치 모드에서는 RPM·동시 작업 설정이 쓰이지 않아 숨겨지고, 남은 청크를 한 번에 제출합니다.')
+        tl.addWidget(self.claude_batch_check)
+        self.claude_batch_check.toggled.connect(lambda _=None: self._apply_param_visibility())
+
+        self.gemini_batch_check = QCheckBox('Gemini 배치 모드 (50% 할인 · 결과까지 수 분~수 시간)')
+        self.gemini_batch_check.setToolTip(
+            'Gemini 번역 요청을 Batch API로 묶어 보냅니다. 비용은 절반이지만 결과가 늦게 옵니다.\n'
+            'gemini-* 모델만 지원합니다 (Gemma 제외). 배치 모드에서는 RPM·동시 작업 설정이 쓰이지 않아 숨겨지고, 남은 청크를 한 번에 제출합니다.')
+        tl.addWidget(self.gemini_batch_check)
+        self.gemini_batch_check.toggled.connect(lambda _=None: self._apply_param_visibility())
+
+        self.budget_gemini_check = QCheckBox('Gemini·Vertex 비용도 상한에 포함')
+        self.budget_gemini_check.setChecked(True)
+        self.budget_gemini_check.setToolTip(
+            'Gemini·Vertex 요청도 유료 정가로 계산해 비용 상한에 더합니다.\n'
+            '무료 등급 키만 쓴다면 끄세요 (무료 요청도 정가로 계산되어 상한에 걸릴 수 있습니다).')
+        tl.addWidget(self.budget_gemini_check)
+
+        # 나중에 추가된 위젯: 기존 UI 코드(10-xx)가 밀리지 않도록 맨 뒤 번호를 받는다
+        self.claude_budget_combo.setProperty(ui_codes.LAST, True)
+        self.claude_batch_check.setProperty(ui_codes.LAST, True)
+        self.budget_gemini_check.setProperty(ui_codes.LAST, True)
+        self.gemini_batch_check.setProperty(ui_codes.LAST, True)
+        self.update_cost_options(None, '')
         tl.addStretch(1)
 
         tab, tl = self._tab('용어집', 'no_back-tabDict')
@@ -117,6 +247,11 @@ class SettingsPanel(QTabWidget):
         self.glossary_toggle_btn = create_button('', self.toggle_glossary, w=78, checkable=True)
         row.addWidget(self.glossary_toggle_btn)
         tl.addLayout(row)
+
+        self.auto_new_terms_check = QCheckBox('번역 중 새 용어 자동 추가')
+        self.auto_new_terms_check.setChecked(True)
+        self.auto_new_terms_check.setToolTip('번역하면서 AI가 찾은 새 고유명사(인물·지명·단체·스킬)를 해당 작품 용어집에 자동으로 추가합니다.\n용어집 사용이 활성일 때만 동작합니다.')
+        tl.addWidget(self.auto_new_terms_check)
 
         self.set_dictionary_titles([], lambda _t: self.dictionary_btn.click())
 
@@ -185,6 +320,12 @@ class SettingsPanel(QTabWidget):
             srow.addWidget(more_btn)
 
             sl.addLayout(srow)
+            # 타깃별 API 행은 설치된 AI 제공자 수에 따라 늘고 줄어든다.
+            # 디버그 코드(ui_codes)에서 뒤로 보내 다른 버튼·입력칸 번호가 환경에 따라 밀리지 않게 한다.
+            for i in range(srow.count()):
+                row_widget = srow.itemAt(i).widget()
+                if row_widget is not None:
+                    row_widget.setProperty(ui_codes.LATE, True)
 
             status_lbl = create_label('', 'secondaryInfo')
             sl.addWidget(status_lbl)
@@ -322,31 +463,37 @@ class SettingsPanel(QTabWidget):
             self.api_sub_tabs.setCurrentIndex(idx)
 
     def on_api_key_changed(self, target: int, text: str):
-        if target in (int(AiTarget.OLLAMA), int(AiTarget.PLAYGROUND)):
+        if not AiRoute.requires_key(target):
             return
         clean_text = text.strip()
-        data = load_data()
         single_k, list_k, idx_k = AiRoute.get_storage_keys(target)
-        keys_val = data.get(list_k, [])
-        if not isinstance(keys_val, list):
-            keys_val = []
 
-        if clean_text:
-            if clean_text not in keys_val:
-                keys_val.insert(0, clean_text)
-                idx = 0
+        def _apply(data):
+            keys_val = data.get(list_k, [])
+            if not isinstance(keys_val, list):
+                keys_val = []
+
+            if clean_text:
+                if clean_text not in keys_val:
+                    keys_val.insert(0, clean_text)
+                    idx = 0
+                else:
+                    idx = keys_val.index(clean_text)
             else:
-                idx = keys_val.index(clean_text)
-        else:
-            idx = 0
+                idx = 0
 
-        data[single_k] = clean_text
-        data[list_k] = keys_val
-        data[idx_k] = idx
-        save_data(data)
+            data[single_k] = clean_text
+            data[list_k] = keys_val
+            data[idx_k] = idx
+            return keys_val, idx
 
-        if target == AiRoute.DEFAULT_TARGET:
-            trans_ai.set_api_keys(keys_val, idx)
+        try:
+            keys_val, idx = update_data(_apply)
+        except OSError as e:
+            self.log_requested.emit(f'API 키 저장 실패: {e}')
+            return
+
+        trans_ai.set_target_keys(target, keys_val, idx)
 
         self.update_api_status_display(target, len(keys_val), idx)
 
@@ -432,6 +579,26 @@ class SettingsPanel(QTabWidget):
         self.glossary_enabled = bool(checked)
         self.update_glossary_button()
 
+    @property
+    def claude_budget_usd(self):
+        return trans_ai.config.parse_budget(self.claude_budget_combo.currentText())
+
+    @property
+    def claude_batch_enabled(self):
+        return self.claude_batch_check.isChecked()
+
+    @property
+    def budget_include_gemini(self):
+        return self.budget_gemini_check.isChecked()
+
+    @property
+    def gemini_batch_enabled(self):
+        return self.gemini_batch_check.isChecked()
+
+    @property
+    def auto_new_terms_enabled(self):
+        return self.auto_new_terms_check.isChecked()
+
     def update_glossary_button(self):
         self.glossary_toggle_btn.setText('활성' if self.glossary_enabled else '비활성')
         self.glossary_toggle_btn.setChecked(self.glossary_enabled)
@@ -480,8 +647,11 @@ class SettingsPanel(QTabWidget):
             self.log_requested.emit(f"일본어 검사 실패: {e}")
             QMessageBox.critical(self, '검사 실패', f"일본어 검사 중 오류가 발생했습니다: {e}")
 
-    def set_dictionary_titles(self, titles_info, on_open_callback):
+    def set_dictionary_titles(self, titles_info, on_open_callback, on_remove_callback=None):
+        """용어집 탭의 작품 목록. on_remove_callback(키)가 있으면 각 줄 '설정' 옆에
+        그 작품의 파일을 번역 목록에서 빼는 '제거' 버튼을 둔다."""
         self.dictionary_rows = {}
+        self.dictionary_names = {}
         while self.dict_list_layout.count() > 0:
             item = self.dict_list_layout.takeAt(0)
             w = item.widget()
@@ -496,6 +666,7 @@ class SettingsPanel(QTabWidget):
 
         if not titles_info:
             row_w = QWidget()
+            row_w.setProperty(ui_codes.LATE, True)
             row_w.setObjectName('no_back-dictRow')
             rl = create_layout('h', (0, 0, 0, 0), 6, row_w)
             lbl = create_label('선택된 작품 없음')
@@ -507,12 +678,17 @@ class SettingsPanel(QTabWidget):
             self.dict_list_layout.addWidget(row_w)
             self.dictionary_status = lbl
         else:
-            for idx, (title, count) in enumerate(titles_info):
+            for idx, info in enumerate(titles_info):
+                # (용어집 키, 용어 수[, 표시 이름]) — 키가 작품 ID일 수 있어 화면에는 표시 이름을 쓴다
+                title, count = info[0], info[1]
+                name = (info[2] if len(info) > 2 else '') or title
+                self.dictionary_names[title] = name
                 row_w = QWidget()
+                row_w.setProperty(ui_codes.LATE, True)
                 row_w.setObjectName('no_back-dictRow')
                 rl = create_layout('h', (0, 0, 0, 0), 6, row_w)
                 if title:
-                    txt = f"{title} ({count}개)" if count > 0 else f"{title} (등록된 용어 없음)"
+                    txt = f"{name} ({count}개)" if count > 0 else f"{name} (등록된 용어 없음)"
                 else:
                     txt = '작품명을 찾을 수 없습니다.'
                 lbl = create_label(txt)
@@ -521,6 +697,10 @@ class SettingsPanel(QTabWidget):
                 btn = create_button('설정', lambda _, t=title: on_open_callback(t), w=58)
                 rl.addWidget(lbl, 1)
                 rl.addWidget(btn)
+                if on_remove_callback is not None:
+                    rm = create_button('제거', lambda _, t=title: on_remove_callback(t), w=58)
+                    rm.setToolTip(f"'{name}' 파일을 번역 목록에서 뺍니다 (진행 중인 번역에는 영향 없음)")
+                    rl.addWidget(rm)
                 self.dict_list_layout.addWidget(row_w)
                 self.dictionary_rows[title] = lbl
                 if idx == 0:
@@ -531,5 +711,6 @@ class SettingsPanel(QTabWidget):
     def update_dictionary_title_count(self, title, count):
         lbl = self.dictionary_rows.get(title)
         if lbl is not None:
-            txt = f"{title} ({count}개)" if count > 0 else f"{title} (등록된 용어 없음)"
+            name = getattr(self, 'dictionary_names', {}).get(title) or title
+            txt = f"{name} ({count}개)" if count > 0 else f"{name} (등록된 용어 없음)"
             lbl.setText(txt)

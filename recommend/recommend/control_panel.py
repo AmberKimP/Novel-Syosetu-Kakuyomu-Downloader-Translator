@@ -282,7 +282,7 @@ class RecommendControlPanel(QWidget):
 
     def on_api_key_changed(self):
         key = self.api_key_edit.text().strip()
-        if len(key) >= 20 and self.get_current_target() not in (int(AiTarget.OLLAMA), int(AiTarget.PLAYGROUND)):
+        if len(key) >= 20 and AiRoute.requires_key(self.get_current_target()):
             self.api_timer.start()
 
     def toggle_api_visibility(self, checked: bool):

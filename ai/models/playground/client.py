@@ -43,6 +43,7 @@ from .storage import (
 @register_ai(
     target=AiTarget.PLAYGROUND,
     name="Playground",
+    requires_key=False,
     default_model="gemini-4-hydrogen",
     popular_models=[
         "gemini-4-hydrogen",
@@ -750,6 +751,12 @@ class PlaygroundModel(BaseAiModel):
             return True
         msg = str(err).lower()
         return any(k in msg for k in ("too many requests", "limit reached"))
+
+    def is_fatal_error(self, err: Exception) -> bool:
+        # 로그인 만료는 다시 로그인하기 전에는 풀리지 않는다
+        if "로그인이 필요하거나 세션이 만료" in str(err):
+            return True
+        return super().is_fatal_error(err)
 
     def is_connection_error(self, err: Exception) -> bool:
         if super().is_connection_error(err):

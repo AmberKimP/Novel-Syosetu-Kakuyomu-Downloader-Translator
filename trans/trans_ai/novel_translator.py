@@ -3,7 +3,7 @@ import os
 import re
 import down.down as down
 from trans.trans_ai_utils import (
-    split_text_by_lines,
+    split_text_by_episodes,
     detect_raw_text,
     prepare_raw_text,
     expand_dot_ruby_tags
@@ -11,9 +11,50 @@ from trans.trans_ai_utils import (
 from . import config
 from .config import ForceStopException
 from .model_worker import _create_model_workers
-from .chunk_utils import repair_chunk_boundaries, _is_stopped
+from .chunk_utils import repair_chunk_boundaries, _is_stopped, emit_translation_output, prepare_output_paths
 from .pipeline import TranslationItem, MultiTranslationJob, run_translation_batch, run_multi_translation_batch
+from .episode_cache import WorkCache, emit_volumes
 import ai.targets as t
+
+
+def _open_work(work_key, raw, book_title, range_line, log_callback=None, check_i=None, label=''):
+    """작품 화 캐시를 연다. 실패하면 None (예전처럼 화 캐시 없이 번역)."""
+    try:
+        return WorkCache.for_work(work_key, raw, book_title=book_title, range_line=range_line)
+    except Exception as e:
+        if log_callback and not (check_i and check_i()):
+            log_callback(f'{label}화 캐시를 열지 못해 캐시 없이 번역합니다: {e}')
+        return None
+
+
+def _plan_items(text, max_chars, raw, work, log_callback=None, check_i=None, label=''):
+    """번역할 청크 목록. 작품 화 캐시가 있으면 이미 번역된 화는 '기존 번역' 청크로 넣어 다시 번역하지 않는다."""
+    if work is None:
+        chunks = repair_chunk_boundaries(split_text_by_episodes(text, max_chars=max_chars, raw=raw), raw=raw)
+        return [
+            TranslationItem(idx=i, source_text=chunk, orig_text=chunk, check_disk_cache=True, on_error='novel')
+            for i, chunk in enumerate(chunks, 1)
+        ]
+    items = []
+    total = cached = 0
+    for i, (src, pre, meta) in enumerate(work.plan(text, max_chars), 1):
+        n_eps = len(meta.get('eps') or []) or (1 if meta.get('part', {}).get('i') == 0 else 0)
+        total += n_eps
+        if pre is None:
+            items.append(TranslationItem(idx=i, source_text=src, orig_text=src, check_disk_cache=True,
+                                         on_error='novel', ep_meta=meta))
+        else:
+            cached += n_eps
+            items.append(TranslationItem(idx=i, source_text=None, orig_text=src, pre_translated=pre,
+                                         check_disk_cache=False, on_error='novel', ep_meta=meta))
+    if log_callback and not (check_i and check_i()):
+        msg = f'{label}작품 화 캐시: 전체 {total}화 중 {cached}화는 이미 번역됨 → {total - cached}화만 번역'
+        if work.numbered:
+            msg += f' (EPUB은 {work.range[0]}~{work.range[1]}화가 속한 100화 단위 권으로 생성)'
+        else:
+            msg += ' (회차 범위를 알 수 없어 EPUB은 이 파일 한 권으로 생성)'
+        log_callback(msg)
+    return items
 
 
 async def _translate_light_novel_async(
@@ -35,15 +76,16 @@ async def _translate_light_novel_async(
     thinking_budget=None,
     ai_target=None,
     session_id=None,
-    chunk_callback=None
+    chunk_callback=None,
+    work=None
 ):
     target = config.AI_TARGET if ai_target is None else ai_target
 
     target_list = target if isinstance(target, (list, tuple)) else [target]
-    needs_api_key = any(int(x) not in (int(t.AiTarget.OLLAMA), int(t.AiTarget.PLAYGROUND)) for x in target_list)
-    if config.API == '' and needs_api_key:
+    missing = config.prepare_target_keys(target_list)
+    if missing:
         if log_callback:
-            log_callback('에러: API 키가 설정되지 않았습니다.')
+            log_callback(f'에러: {missing} API 키가 설정되지 않았습니다.')
         return 'error', ''
 
     try:
@@ -55,11 +97,8 @@ async def _translate_light_novel_async(
             log_callback(f'에러: 모델 설정 오류: {e}')
         return 'error', ''
 
-    chunks = repair_chunk_boundaries(split_text_by_lines(text, max_chars=max_chars), raw=raw)
-    items = [
-        TranslationItem(idx=i, source_text=chunk, orig_text=chunk, check_disk_cache=True, on_error='novel')
-        for i, chunk in enumerate(chunks, 1)
-    ]
+    items = _plan_items(text, max_chars, raw, work, log_callback, check_i)
+    chunks = items
 
     out = down.downin.base_data.OUTFOLDER + '/'
     
@@ -110,7 +149,8 @@ async def _translate_light_novel_async(
         log_callback=log_callback,
         raw_txt_info=raw_txt_info,
         session_id=session_id,
-        chunk_callback=chunk_callback
+        chunk_callback=chunk_callback,
+        work=work
     )
 
 
@@ -133,10 +173,11 @@ def translate_light_novel(
     thinking_budget=None,
     ai_target=None,
     session_id=None,
-    chunk_callback=None
+    chunk_callback=None,
+    work=None
 ):
-    return asyncio.run(
-        _translate_light_novel_async(
+    try:
+        return asyncio.run(_translate_light_novel_async(
             text,
             max_chars,
             model_name,
@@ -155,9 +196,11 @@ def translate_light_novel(
             thinking_budget,
             ai_target=ai_target,
             session_id=session_id,
-            chunk_callback=chunk_callback
-        )
-    )
+            chunk_callback=chunk_callback,
+            work=work
+        ))
+    finally:
+        config.persist_key_state()
 
 
 def TransAi_All(
@@ -177,8 +220,19 @@ def TransAi_All(
     thinking_budget=None,
     ai_target=None,
     session_id=None,
-    chunk_callback=None
+    chunk_callback=None,
+    work_key=None
 ):
+    """work_key: 용어집과 같은 작품 키. 같은 작품은 화 캐시를 같이 써서 이미 번역한 화를 건너뛴다."""
+    def _emit(epub_text, raw, title):
+        # 화 번호를 알면 100화 단위 권으로, 모르면 예전처럼 이 파일 한 권으로
+        if work is not None and work.numbered:
+            vol = emit_volumes(prepare_output_paths(title, max_chars)[2], log_callback)
+            if vol is not None:
+                return
+        emit_translation_output(epub_text, raw, log_callback)
+
+    work = None
     try:
         raw = detect_raw_text(txt)
 
@@ -188,6 +242,7 @@ def TransAi_All(
             author = lines[1].strip() if len(lines) > 1 else ''
 
             raw_text, raw_title = prepare_raw_text(txt)
+            work = _open_work(work_key, True, book_title, author, log_callback, check_i)
 
             if log_callback and not (check_i and check_i()):
                 log_callback(
@@ -214,7 +269,8 @@ def TransAi_All(
                 thinking_budget=thinking_budget,
                 ai_target=ai_target,
                 session_id=session_id,
-                chunk_callback=chunk_callback
+                chunk_callback=chunk_callback,
+                work=work
             )
 
             if trans_out in ('ignore', 'error') or not saved_json_path:
@@ -226,10 +282,7 @@ def TransAi_All(
             if _is_stopped(check, check_i):
                 return ''
 
-            down.create_epub_from_merged_txt(
-                txt_value=epub_text,
-                RAW=True
-            )
+            _emit(epub_text, True, raw_title)
 
             if _is_stopped(check, check_i):
                 return ''
@@ -251,6 +304,9 @@ def TransAi_All(
             t = f
         else:
             t = f[:first_newline] + '_' + f[first_newline + 1:]
+        hdr_lines = f.splitlines()
+        work = _open_work(work_key, False, hdr_lines[0].strip() if hdr_lines else '',
+                          hdr_lines[1].strip() if len(hdr_lines) > 1 else '', log_callback, check_i)
 
         if log_callback and not (check_i and check_i()):
             log_callback(
@@ -277,7 +333,8 @@ def TransAi_All(
             thinking_budget=thinking_budget,
             ai_target=ai_target,
             session_id=session_id,
-            chunk_callback=chunk_callback
+            chunk_callback=chunk_callback,
+            work=work
         )
 
         if trans_out in ('ignore', 'error') or not saved_json_path:
@@ -294,10 +351,7 @@ def TransAi_All(
         if _is_stopped(check, check_i):
             return ''
 
-        down.create_epub_from_merged_txt(
-            txt_value=epub_text,
-            RAW=False
-        )
+        _emit(epub_text, False, t)
 
         if _is_stopped(check, check_i):
             return ''
@@ -340,10 +394,10 @@ async def _TransAi_Multi_async(
 
     target = config.AI_TARGET if ai_target is None else ai_target
     target_list = target if isinstance(target, (list, tuple)) else [target]
-    needs_api_key = any(int(x) not in (int(t.AiTarget.OLLAMA), int(t.AiTarget.PLAYGROUND)) for x in target_list)
-    if config.API == '' and needs_api_key:
+    missing = config.prepare_target_keys(target_list)
+    if missing:
         if log_callback:
-            log_callback('에러: API 키가 설정되지 않았습니다.')
+            log_callback(f'에러: {missing} API 키가 설정되지 않았습니다.')
         return []
 
     try:
@@ -466,7 +520,8 @@ async def _TransAi_Multi_async(
                 dicts=job_dicts,
                 raw_txt_info=raw_txt_info,
                 epub_text_builder=_make_json_builder(raw, restored_book_title, author, episode),
-                on_completed=on_file_completed
+                on_completed=on_file_completed,
+                glossary_title=dict_title
             ))
         else:
             with open(fpath, 'r', encoding='utf-8') as f:
@@ -491,11 +546,9 @@ async def _TransAi_Multi_async(
                     unique_title = f'{raw_title}_{idx + 1}'
                 used_titles.add(unique_title)
 
-                chunks = repair_chunk_boundaries(split_text_by_lines(raw_text, max_chars=max_chars), raw=True)
-                items = [
-                    TranslationItem(idx=i, source_text=chunk, orig_text=chunk, check_disk_cache=True, on_error='novel')
-                    for i, chunk in enumerate(chunks, 1)
-                ]
+                label = f'[{unique_title}] '
+                work = _open_work(dict_title, True, book_title, author, log_callback, check_i, label)
+                items = _plan_items(raw_text, max_chars, True, work, log_callback, check_i, label)
                 safe = re.sub(r'[\\/:*?"<>|]', '_', unique_title).strip()
                 json_path = os.path.join(out, 'trs', f'save_{safe} _ {max_chars}.json')
                 txt_path = os.path.join(out, "epub", "raw_txt", f"{safe}.txt")
@@ -518,7 +571,9 @@ async def _TransAi_Multi_async(
                     dicts=job_dicts,
                     raw_txt_info=(txt_path, r_title),
                     epub_text_builder=_make_raw_builder(book_title, author),
-                    on_completed=on_file_completed
+                    on_completed=on_file_completed,
+                    glossary_title=dict_title,
+                    work=work
                 ))
             else:
                 A = '_번역\n'
@@ -537,11 +592,11 @@ async def _TransAi_Multi_async(
                     unique_title = f'{t_name}_{idx + 1}'
                 used_titles.add(unique_title)
 
-                chunks = repair_chunk_boundaries(split_text_by_lines(g_body, max_chars=max_chars), raw=False)
-                items = [
-                    TranslationItem(idx=i, source_text=chunk, orig_text=chunk, check_disk_cache=True, on_error='novel')
-                    for i, chunk in enumerate(chunks, 1)
-                ]
+                label = f'[{unique_title}] '
+                hdr_lines = f_hdr.splitlines()
+                work = _open_work(dict_title, False, hdr_lines[0].strip() if hdr_lines else '',
+                                  hdr_lines[1].strip() if len(hdr_lines) > 1 else '', log_callback, check_i, label)
+                items = _plan_items(g_body, max_chars, False, work, log_callback, check_i, label)
                 safe = re.sub(r'[\\/:*?"<>|]', '_', unique_title).strip()
                 json_path = os.path.join(out, 'trs', f'save_{safe} _ {max_chars}.json')
 
@@ -566,7 +621,9 @@ async def _TransAi_Multi_async(
                     dicts=job_dicts,
                     raw_txt_info=None,
                     epub_text_builder=_make_norm_builder(f_hdr, A),
-                    on_completed=on_file_completed
+                    on_completed=on_file_completed,
+                    glossary_title=dict_title,
+                    work=work
                 ))
 
     if not jobs:
@@ -639,3 +696,5 @@ def TransAi_Multi(
         if log_callback:
             log_callback(f'다중 번역 오류 발생: {e}')
         return []
+    finally:
+        config.persist_key_state()

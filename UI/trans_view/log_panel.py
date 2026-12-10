@@ -1,12 +1,18 @@
 import datetime
 import html
 import time
+from collections import deque
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QStackedWidget, QTextEdit, QWidget
 from system.BasicUi import ToggleSwitch
 from system.data import return_theme
+from system import trans_log
 from .chunk_log_ui import ChunkBoardWidget
 from .ui_factory import create_button, create_combo, create_label, create_layout
+
+
+DISPLAY_LINES = 100   # 로그 창에 보이는 최대 줄 수
+HISTORY_LINES = 1000  # 필터 전환용으로 메모리에 들고 있는 최근 로그 수 (전체 기록은 파일에 남는다)
 
 
 def get_brightness(hex_color):
@@ -75,7 +81,7 @@ class LogPanel(QWidget):
         super().__init__(parent)
         self.setObjectName('no_back-logPanel')
         self.startTime = time.time()
-        self.log_history = []
+        self.log_history = deque(maxlen=HISTORY_LINES)
         self.log_follow_enabled = True
         self.init_ui()
 
@@ -122,6 +128,7 @@ class LogPanel(QWidget):
         self.log_edit.setPlaceholderText('번역 로그가 여기에 표시됩니다.')
         self.log_edit.setObjectName('detail_description')
         self.log_edit.viewport().setStyleSheet('background: transparent;')
+        self.log_edit.document().setMaximumBlockCount(DISPLAY_LINES)  # 넘치면 오래된 줄부터 지운다
         text_lay.addWidget(self.log_edit, 1)
 
         self.view_stack.addWidget(self.chunk_board)
@@ -161,6 +168,7 @@ class LogPanel(QWidget):
         if not text:
             return
         log_type = determine_log_type(text)
+        trans_log.write(str(text))
 
         elapsed_seconds = int(time.time() - self.startTime)
         formatted_time = str(datetime.timedelta(seconds=elapsed_seconds))
@@ -179,9 +187,9 @@ class LogPanel(QWidget):
 
     def filter_logs(self, filter_text):
         self.log_edit.clear()
-        for log_type, formatted_html in self.log_history:
-            if matches_log_filter(log_type, filter_text):
-                self.log_edit.append(formatted_html)
+        matched = [h for t, h in self.log_history if matches_log_filter(t, filter_text)]
+        for formatted_html in matched[-DISPLAY_LINES:]:
+            self.log_edit.append(formatted_html)
         self.scroll_to_bottom()
 
     def clear_logs(self):

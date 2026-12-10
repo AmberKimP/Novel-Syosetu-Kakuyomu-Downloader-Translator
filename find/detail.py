@@ -11,6 +11,7 @@ from PySide6.QtGui import QCursor, QDesktopServices
 from find.site_list import Sites, get_search_class, site_point_text
 from trans.trans import Translator
 import find.tag as tag_ui
+from UI import ui_codes
 
 DOWN = None
 
@@ -355,6 +356,7 @@ class DetailDialog(QDialog):
         for index, original_tag in enumerate(original_tags):
             display_text = translated_tags[index] if index < len(translated_tags) else original_tag
             button = CopyTagButton(display_text, original_tag)
+            button.setProperty(ui_codes.LATE, True)
             button.setObjectName('detail_tag_btn')
             self.tags_layout.addWidget(button)
 
