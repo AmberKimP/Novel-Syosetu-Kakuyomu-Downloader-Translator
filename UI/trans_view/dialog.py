@@ -71,7 +71,8 @@ class TranslateDialog(QDialog):
         self.settings_panel = SettingsPanel(left)
         self.settings_panel.set_model_panel(self.model_panel)
         ll.addWidget(self.settings_panel, 1)
-        ll.addWidget(create_button('설정 전체 저장', self.save_settings))
+        self.save_all_btn = create_button('설정 전체 저장', self.save_settings)
+        ll.addWidget(self.save_all_btn)
 
         right = QWidget()
         right.setObjectName('no_back-rightWidget')
@@ -123,6 +124,17 @@ class TranslateDialog(QDialog):
         self.model_panel.log_requested.connect(self.log_panel.add_log)
         self.settings_panel.log_requested.connect(self.log_panel.add_log)
         self.model_panel.status_requested.connect(self._on_model_status)
+
+    def _set_settings_locked(self, locked):
+        """번역 중에는 모델·매개변수·API 키·프리셋 불러오기·설정 저장을 잠근다.
+
+        저장하면 trans_ai 의 전역값(대상 AI, 비용 상한, 배치 등)이 실행 도중에 바뀌기 때문이다.
+        """
+        tip = '번역 중에는 바꿀 수 없습니다. 번역이 끝나거나 중지한 뒤 바꾸세요.' if locked else ''
+        for w in (self.model_panel, self.save_all_btn):
+            w.setEnabled(not locked)
+            w.setToolTip(tip)
+        self.settings_panel.set_run_locked(locked)
 
     def _on_model_status(self, text):
         # 번역 중에는 상태 줄이 진행 상황을 보여 주므로 모델 조회 상태는 로그로만 남긴다
@@ -414,6 +426,7 @@ class TranslateDialog(QDialog):
         self.is_trans = True
         self.is_stop = False
         self.is_stop_i = False
+        self._set_settings_locked(True)
         self.start_btn.setText('번역 중지')
         self.progress_bar.setValue(0)
         self.percent_label.setText('0%')
@@ -440,6 +453,7 @@ class TranslateDialog(QDialog):
         self.log_panel.add_log('용어집: ' + ('활성' if self.settings_panel.glossary_enabled else '비활성'))
         auto_terms = self.settings_panel.glossary_enabled and self.settings_panel.auto_new_terms_enabled
         self.log_panel.add_log('새 용어 자동 추가: ' + ('활성' if auto_terms else '비활성'))
+        self.log_panel.add_log('번역 중에는 모델·매개변수·API 키·프리셋 불러오기가 잠깁니다.')
         self.log_panel.add_log('=' * 55)
 
         self.current_run_id = uuid.uuid4().hex[:10]
@@ -484,6 +498,7 @@ class TranslateDialog(QDialog):
             self.is_trans = False
             self.is_stop = False
             self.is_stop_i = False
+            self._set_settings_locked(False)
             self.start_btn.setEnabled(True)
             self.start_btn.setText('번역 시작')
             self.status_label.setText('번역 시작 실패')
@@ -560,6 +575,7 @@ class TranslateDialog(QDialog):
         self.is_trans = False
         self.is_stop = False
         self.is_stop_i = False
+        self._set_settings_locked(False)
         run_id = self.current_run_id
         self.current_run_id = None
         if run_id:

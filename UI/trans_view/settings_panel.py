@@ -102,6 +102,7 @@ class SettingsPanel(QTabWidget):
 
     def init_tabs(self):
         tab, tl = self._tab('매개변수', 'no_back-tabParams')
+        self.params_page = tab
         row = create_layout('h')
         row.addWidget(create_label('선택 모델', 'optionLabel'))
         self.selected_model_edit = QLineEdit()
@@ -271,6 +272,7 @@ class SettingsPanel(QTabWidget):
         tl.addStretch(1)
 
         tab, tl = self._tab('API 설정', 'no_back-tabApi')
+        self.api_page = tab
         self.api_sub_tabs = QTabWidget()
         self.api_sub_tabs.setObjectName('apiSubTabs')
 
@@ -456,6 +458,16 @@ class SettingsPanel(QTabWidget):
         else:
             self.update_api_status_display(target, len(profiles), idx)
             QMessageBox.critical(self, "로그인 실패", msg)
+
+    def set_run_locked(self, locked: bool):
+        """번역 중 잠금: 실행 중인 번역이 쓰는 전역값(모델 매개변수·API 키·비용 상한·배치)을 바꾸지 못하게 한다.
+
+        탭 전환·용어집 편집·프리셋 저장·검사는 실행에 영향이 없어 그대로 둔다.
+        """
+        tip = '번역 중에는 바꿀 수 없습니다. 번역이 끝나거나 중지한 뒤 바꾸세요.' if locked else ''
+        for w in (self.params_page, self.api_page, self.preset_load_btn):
+            w.setEnabled(not locked)
+            w.setToolTip(tip)
 
     def focus_api_sub_tab(self, target: int):
         idx = self.api_sub_tab_indices.get(int(target))

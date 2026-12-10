@@ -175,3 +175,33 @@ def test_drop_adds_to_list(no_popups, tmp_path):
     d.preselect_files([str(a)])
     d.file_panel.add_files([str(b)])
     assert len(d.file_entries) == 2
+
+
+def test_settings_locked_during_translation(no_popups, monkeypatch, tmp_path):
+    src = tmp_path / "a.txt"
+    src.write_text("작품\n작가\n+---+\n본문", encoding="utf-8")
+    d = dlg_mod.TranslateDialog()
+    d.preselect_files([str(src)])
+    monkeypatch.setattr(d.model_panel, "get_active_model_config", lambda: {
+        "model": "m", "rpm": 15, "temperature": 0.1, "concurrency": 1, "br_start": 0,
+        "isno_x": False, "ai_target": 0})
+    monkeypatch.setattr(dlg_mod.trans_ai.config, "prepare_target_keys", lambda t: None)
+
+    class FakeThread:
+        def __init__(self, *a, **k):
+            class S:
+                def connect(self, *a, **k): pass
+            self.progress_changed = self.log_changed = self.chunk_changed = self.finished_signal = S()
+        def start(self): pass
+
+    monkeypatch.setattr(dlg_mod, "TranslateThread", FakeThread)
+    d.start_translate()
+    sp = d.settings_panel
+    assert d.is_trans
+    assert not d.model_panel.isEnabled() and not d.save_all_btn.isEnabled()
+    assert not sp.params_page.isEnabled() and not sp.api_page.isEnabled() and not sp.preset_load_btn.isEnabled()
+    assert sp.dictionary_btn.isEnabled() and sp.preset_save_btn.isEnabled()  # 용어집 편집·프리셋 저장은 그대로
+
+    d.on_finished(False, "번역이 중지 되었습니다.", "", "stopped")
+    assert d.model_panel.isEnabled() and d.save_all_btn.isEnabled()
+    assert sp.params_page.isEnabled() and sp.api_page.isEnabled() and sp.preset_load_btn.isEnabled()
