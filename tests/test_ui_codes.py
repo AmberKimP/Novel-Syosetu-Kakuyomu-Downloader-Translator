@@ -87,9 +87,10 @@ def _describe(owner):
     """번호 고정 테스트용: LATE/LAST 가 아닌 버튼/입력칸의 (번호, 원래 글자)."""
     out = [(ui_codes.button_code(b), ui_codes._orig_text(b))
            for b in ui_codes.buttons_of(owner) if ui_codes._rank(b, owner) == 0]
-    for items in ui_codes.fields_of(owner).values():
+    fields = ui_codes.fields_of(owner)
+    for kind in ("E", "C", "L"):   # 라벨/진행 막대/탭(T/P/B)은 따로 검사한다
         out += [(ui_codes.field_code(f), f.objectName() or type(f).__name__)
-                for f in items if ui_codes._rank(f, owner) == 0]
+                for f in fields[kind] if ui_codes._rank(f, owner) == 0]
     return out
 
 
@@ -332,6 +333,40 @@ def test_combo_inner_lineedit_has_no_code(app):
     w.close()
 
 
+def test_label_progress_tab_badges(app):
+    from PySide6.QtWidgets import QProgressBar, QTabWidget
+    w = TstWin()
+    lay = QVBoxLayout(w)
+    lbl = QLabel("제목")
+    edit = QLineEdit()
+    btn = QPushButton("버튼")
+    bar = QProgressBar()
+    tabs = QTabWidget(); tabs.addTab(QLabel("탭 안 라벨"), "탭1")
+    for x in (lbl, edit, btn, bar, tabs):
+        lay.addWidget(x)
+    w.show(); QApplication.processEvents()
+    assert ui_codes.field_code(edit) == "F0-E01"         # 라벨이 생겨도 입력칸 번호는 그대로
+    assert ui_codes.field_code(lbl) == "F0-T01"
+    assert ui_codes.field_code(tabs.widget(0)) == "F0-T02"
+    assert ui_codes.field_code(bar) == "F0-P01"
+    assert ui_codes.field_code(tabs.tabBar()) == "F0-B01"
+    assert all(ui_codes.field_kind(c) is None for c in btn.findChildren(QLabel))
+    _ctrl_d(w)
+    assert _badge(lbl).text() == "F0-T01" and _badge(bar).text() == "F0-P01"
+    assert ui_codes.field_kind(_badge(lbl)) is None       # 딱지에는 딱지가 붙지 않는다
+    assert _badge(_badge(lbl)) is None
+    QApplication.clipboard().setText("")
+    QTest.mouseClick(_badge(lbl), Qt.MouseButton.LeftButton)
+    assert QApplication.clipboard().text() == "F0-T01"
+    late = QLabel("늦게 보이는 라벨")
+    lay.addWidget(late); late.show()
+    QTest.qWait(30)
+    assert _badge(late) is not None and _badge(late).text() == "F0-T03"
+    _ctrl_d(w)
+    assert w.findChildren(QLabel, ui_codes.BADGE_NAME) == []
+    w.close()
+
+
 def test_about_to_quit_removes_filter(app):
     f = ui_codes._instance
     assert f is not None
@@ -389,6 +424,8 @@ def test_pin_translate_dialog(app):
         late = [b for b in ui_codes.buttons_of(d) if ui_codes._rank(b, d)]
         n_fixed = sum(1 for c, _ in PIN_TRANSLATE if c[3:].isdigit())
         assert late and all(int(ui_codes.button_code(b)[3:]) > n_fixed for b in late)
+        # 용어집 탭 '빈 용어집 자동 생성'은 LAST: 맨 끝 번호
+        assert ui_codes.buttons_of(d)[-1] is d.settings_panel.auto_glossary_btn
         # 실제 창에서 켜고 끄기
         d.show(); QApplication.processEvents()
         btns = ui_codes.buttons_of(d)

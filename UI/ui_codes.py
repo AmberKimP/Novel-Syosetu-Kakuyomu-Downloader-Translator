@@ -1,7 +1,7 @@
 """창/버튼/입력칸 번호(UI 코드).
 
 - 창 제목 앞에 항상 `[코드]` 를 붙인다. 예: `[10] AI 번역`
-- Ctrl+D 디버그 모드: 버튼 글자가 `10-08` 같은 번호로 바뀌고, 입력칸/콤보/목록 왼쪽 위에
+- Ctrl+D 디버그 모드: 버튼 글자가 `10-08` 같은 번호로 바뀌고, 입력칸/콤보/목록/라벨/진행 막대/탭 왼쪽 위에
   `10-E01` 같은 노란 딱지가 붙는다. 이때 버튼/딱지를 누르면 번호만 클립보드에 복사되고
   원래 동작은 실행되지 않는다.
 
@@ -9,6 +9,7 @@
 - 창 코드는 WINDOW_CODES(클래스 이름 -> (코드, 이름))에서 찾는다. 창 클래스는 고치지 않는다.
 - 버튼/입력칸 번호는 그 창의 위젯 트리 순서(findChildren)로 매긴다.
 - 나타났다 사라지는 버튼은 LATE, 맨 뒤여야 하는 것은 LAST 속성을 준다.
+  LAST 가 이미 있는 창에서 그보다 더 뒤에 둘 것은 LAST 에 2, 3… 을 준다(True = 1).
   (위젯 자신이나 창 아래의 조상 위젯 어디에 줘도 된다.) 다른 번호가 밀리지 않는다.
 - 새 창을 만들면 WINDOW_CODES 와 DESIGN.md '창 번호' 표에 같이 추가한다.
 
@@ -21,7 +22,7 @@ from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (
     QAbstractButton, QAbstractItemView, QAbstractSpinBox, QApplication, QComboBox,
-    QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollBar, QTabBar,
+    QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QScrollBar, QTabBar,
     QTextEdit, QToolTip, QWidget,
 )
 
@@ -88,6 +89,12 @@ PAGE_CLASSES = ()
 
 _PREFIX_RE = re.compile(r"^\[[0-9A-F]{2}\] ?")
 _FIELD_TYPES = (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox, QAbstractItemView)
+# 딱지가 붙는 위젯 전체: 입력칸 + 라벨(T), 진행 막대(P), 탭 줄(B)
+_BADGE_TYPES = (*_FIELD_TYPES, QLabel, QProgressBar, QTabBar)
+# 딱지 종류. 종류마다 따로 번호를 매기므로 종류를 더해도 기존 번호는 밀리지 않는다(새 종류는 맨 뒤에 더한다).
+FIELD_KINDS = ("E", "C", "L", "T", "P", "B")
+# 라벨이 이 안에 있으면 부속품(버튼 글자, 표 칸 안 위젯 등)으로 보고 번호를 주지 않는다
+_LABEL_SKIP_PARENTS = (QAbstractButton, QAbstractItemView, QTabBar)
 _SUB_BUTTON_PARENTS = (QTabBar, QLineEdit, QAbstractSpinBox, QComboBox, QAbstractItemView, QScrollBar)
 _ACTIVATE_KEYS = (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter)
 _ENTER_KEYS = (Qt.Key.Key_Return, Qt.Key.Key_Enter)
@@ -143,20 +150,35 @@ def _is_internal(w):
 
 
 def field_kind(widget):
-    """E(줄/글 입력, 숫자칸), C(콤보), L(목록/표/트리). 콤보 안 입력칸 같은 부속품은 None."""
-    if _is_internal(widget) or isinstance(widget, QHeaderView):
+    """E(줄/글 입력, 숫자칸), C(콤보), L(목록/표/트리), T(라벨), P(진행 막대), B(탭 줄).
+
+    콤보 안 입력칸, 버튼/표 안 라벨, 딱지 자신 같은 부속품은 None.
+    """
+    if isinstance(widget, QHeaderView) or _is_badge(widget):
         return None
+    if _is_internal(widget) and not isinstance(widget, QTabBar):  # 탭 위젯의 탭 줄 이름은 qt_tabwidget_tabbar
+        return None
+    skip = (QComboBox, QAbstractSpinBox)
     if isinstance(widget, QComboBox):
         kind = "C"
     elif isinstance(widget, QAbstractItemView):
         kind = "L"
     elif isinstance(widget, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)):
         kind = "E"
+    elif isinstance(widget, QTabBar):
+        kind = "B"
+    elif isinstance(widget, QProgressBar):
+        kind = "P"
+    elif isinstance(widget, QLabel):
+        if widget.isWindow():  # 풍선 도움말 등
+            return None
+        kind = "T"
+        skip = (*skip, *_LABEL_SKIP_PARENTS)
     else:
         return None
     p = widget.parentWidget()
     while p is not None:
-        if isinstance(p, (QComboBox, QAbstractSpinBox)):
+        if isinstance(p, skip):
             return None
         if p.isWindow():
             break
@@ -169,12 +191,16 @@ def _is_sub_button(btn):
 
 
 def _rank(widget, owner):
-    """0: 보통, 1: LATE, 2: LAST. 위젯이나 owner 아래 조상에 붙은 속성을 본다."""
+    """0: 보통, 1: LATE, 2 이상: LAST(1 + LAST 값, True = 1). 위젯이나 owner 아래 조상에 붙은 속성을 본다."""
     rank = 0
     w = widget
     while w is not None and w is not owner:
-        if w.property(LAST):
-            return 2
+        last = w.property(LAST)
+        if last:
+            try:
+                return 1 + max(1, int(last))
+            except (TypeError, ValueError):
+                return 2
         if w.property(LATE):
             rank = 1
         w = w.parentWidget()
@@ -192,10 +218,10 @@ def buttons_of(owner):
 
 
 def fields_of(owner):
-    """owner 창의 입력칸을 종류별(E, C, L)로 번호 순서대로."""
-    out = {"E": [], "C": [], "L": []}
+    """owner 창의 딱지 위젯을 종류별(FIELD_KINDS)로 번호 순서대로."""
+    out = {k: [] for k in FIELD_KINDS}
     for w in owner.findChildren(QWidget):
-        if isinstance(w, _FIELD_TYPES):
+        if isinstance(w, _BADGE_TYPES):
             kind = field_kind(w)
             if kind:
                 out[kind].append(w)
@@ -412,7 +438,7 @@ class UiCodes(QObject):
                     self._apply_title(obj.window())
                 if (
                     self.enabled and et == QEvent.Type.Show and not _is_badge(obj)
-                    and (obj.isWindow() or isinstance(obj, (QAbstractButton, *_FIELD_TYPES)))
+                    and (obj.isWindow() or isinstance(obj, (QAbstractButton, *_BADGE_TYPES)))
                 ):
                     self._schedule(obj.window())
             return False

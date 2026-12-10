@@ -254,6 +254,15 @@ class SettingsPanel(QTabWidget):
         self.auto_new_terms_check.setToolTip('번역하면서 AI가 찾은 새 고유명사(인물·지명·단체·스킬)를 해당 작품 용어집에 자동으로 추가합니다.\n용어집 사용이 활성일 때만 동작합니다.')
         tl.addWidget(self.auto_new_terms_check)
 
+        self.auto_glossary_btn = create_button('빈 용어집 자동 생성')
+        self.auto_glossary_btn.setToolTip(
+            '번역 목록에서 용어가 하나도 없는 작품마다 AI 용어집 추출을 차례로 실행해 바로 저장합니다.\n'
+            '[AI 용어집 추가] 창의 기본값(분석 3청크·청크 5,000자·동시 3개)과 선택(●)한 모델을 씁니다.\n'
+            '진행 중에 다시 누르면 중지합니다.')
+        # 나중에 추가된 버튼: 이 창의 다른 LAST 위젯·LATE 행보다도 뒤 번호를 받도록 2 (기존 번호가 밀리지 않게)
+        self.auto_glossary_btn.setProperty(ui_codes.LAST, 2)
+        tl.addWidget(self.auto_glossary_btn)
+
         self.set_dictionary_titles([], lambda _t: self.dictionary_btn.click())
 
         tab, tl = self._tab('프리셋', 'no_back-tabPre')

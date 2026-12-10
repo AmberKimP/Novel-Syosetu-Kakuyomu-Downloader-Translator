@@ -23,6 +23,68 @@ except Exception:  # pragma: no cover
 
 logger = get_logger("glossary")
 DEFAULT_ANALYZE_CHUNKS = 3  # [21] AI 용어집 추가: 분석 청크 수 기본값
+DEFAULT_CHUNK_SIZE = 5000    # [21] 청크 글자수 기본값
+DEFAULT_CONCURRENCY = 3      # [21] 동시 작업 수 기본값
+
+
+def default_ai_values(text_length):
+    """[21] 창을 열자마자의 기본값: (분석 청크 수 또는 None=전체, 청크 글자수, 동시 작업 수).
+
+    전체 청크가 DEFAULT_ANALYZE_CHUNKS 이하이면 전체를 분석한다.
+    """
+    total = max(1, -(-max(0, int(text_length or 0)) // DEFAULT_CHUNK_SIZE))
+    max_chunks = None if total <= DEFAULT_ANALYZE_CHUNKS else DEFAULT_ANALYZE_CHUNKS
+    return max_chunks, DEFAULT_CHUNK_SIZE, DEFAULT_CONCURRENCY
+
+
+def extract_json_source_text(data):
+    """번역용 JSON 에서 원문(일본어) 문자열만 모아 이어 붙인다."""
+    texts = []
+    source_keys = {'original', 'source', 'japanese', 'jp', 'raw', 'raw_text', 'source_text', 'original_text', 'text'}
+
+    def walk(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                key_lower = str(key).lower()
+                if (key_lower in source_keys or key_lower.endswith('-j')) and isinstance(child, str):
+                    if child.strip():
+                        texts.append(child)
+                elif isinstance(child, (dict, list)):
+                    walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                if isinstance(child, (dict, list)):
+                    walk(child)
+
+    walk(data)
+    return '\n'.join(texts)
+
+
+def read_source_text(paths, log=None):
+    """파일(들)의 원문을 이어 붙인다. 읽지 못한 파일은 log(문구)로 알리고 건너뛴다."""
+    paths = [p for p in (paths or []) if p]
+    texts = []
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        try:
+            if path.lower().endswith('.txt'):
+                with open(path, 'r', encoding='utf-8-sig') as f:
+                    text = f.read()
+            elif path.lower().endswith('.json'):
+                with open(path, 'r', encoding='utf-8') as f:
+                    text = extract_json_source_text(json.load(f))
+            else:
+                continue
+        except Exception as e:
+            if log is not None:
+                log(f"AI 용어집 원문 읽기 실패: {os.path.basename(path)} ({e})")
+            continue
+        if text.strip():
+            texts.append(text)
+    logger.info("AI 용어집 원문: 파일 %d개 중 %d개 읽음 %s", len(paths), len(texts),
+                [os.path.basename(p) for p in paths])
+    return '\n'.join(texts)
 
 
 class GlossaryAiDialog(QDialog):
@@ -73,7 +135,7 @@ class GlossaryAiDialog(QDialog):
         if self.chunk_combo.itemData(self.chunk_combo.count() - 1) != 35000:
             self.chunk_combo.addItem("35,000자", 35000)
 
-        self.chunk_combo.setCurrentIndex(1)
+        self.chunk_combo.setCurrentIndex(max(0, self.chunk_combo.findData(DEFAULT_CHUNK_SIZE)))
 
         chunk_layout.addWidget(chunk_label)
         chunk_layout.addWidget(self.chunk_combo, 1)
@@ -86,7 +148,7 @@ class GlossaryAiDialog(QDialog):
         self.concurrency_combo = QComboBox()
         for value in range(1, 6):
             self.concurrency_combo.addItem(f"{value}개", value)
-        self.concurrency_combo.setCurrentIndex(2)
+        self.concurrency_combo.setCurrentIndex(max(0, self.concurrency_combo.findData(DEFAULT_CONCURRENCY)))
         self.concurrency_combo.setToolTip("한 번에 동시에 요청할 청크 수입니다. 요청 속도(RPM) 제한은 그대로 적용됩니다.")
 
         concurrency_layout.addWidget(concurrency_label)
@@ -367,57 +429,11 @@ class DictionaryDialog(QDialog):
         첫 파일은 예전에 넣은 다른 작품이라, 선택한 작품이 아닌 엉뚱한 원문으로 용어집이 만들어졌다.
         """
         parent = self.parent()
-        texts = []
-        for path in self._source_paths():
-            if not path or not os.path.exists(path):
-                continue
-            try:
-                if path.lower().endswith('.txt'):
-                    with open(path, 'r', encoding='utf-8-sig') as f:
-                        text = f.read()
-                elif path.lower().endswith('.json'):
-                    with open(path, 'r', encoding='utf-8') as f:
-                        data = json.load(f)
-                    text = self.extract_json_source_text(data)
-                else:
-                    continue
-            except Exception as e:
-                if hasattr(parent, 'log_panel'):
-                    parent.log_panel.add_log(f"AI 용어집 원문 읽기 실패: {os.path.basename(path)} ({e})")
-                continue
-            if text.strip():
-                texts.append(text)
-        logger.info("AI 용어집 원문: 파일 %d개 중 %d개 읽음 %s", len(self._source_paths()), len(texts),
-                    [os.path.basename(p) for p in self._source_paths()])
-        return '\n'.join(texts)
+        log = parent.log_panel.add_log if hasattr(parent, 'log_panel') else None
+        return read_source_text(self._source_paths(), log)
 
     def extract_json_source_text(self, data):
-        texts = []
-        source_keys = {'original', 'source', 'japanese', 'jp', 'raw', 'raw_text', 'source_text', 'original_text', 'text'}
-
-        def walk(value, key_name=''):
-            if isinstance(value, dict):
-                for key, child in value.items():
-                    key_lower = str(key).lower()
-
-                    if (key_lower in source_keys or key_lower.endswith('-j')) and isinstance(child, str):
-                        if child.strip():
-                            texts.append(child)
-
-                    elif isinstance(child, (dict, list)):
-                        walk(child, key_lower)
-
-            elif isinstance(value, list):
-                for child in value:
-                    if isinstance(child, (dict, list)):
-                        walk(child)
-
-        walk(data)
-
-        if texts:
-            return '\n'.join(texts)
-
-        return ''
+        return extract_json_source_text(data)
 
     def save_dictionary(self):
         result = {}

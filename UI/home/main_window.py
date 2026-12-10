@@ -414,8 +414,9 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def _running_threads(self):
-        """종료 전에 끝나야 하는 스레드 중 아직 도는 것 (다운로드, 제목 조회, 번역)."""
+        """종료 전에 끝나야 하는 스레드 중 아직 도는 것 (다운로드, 제목 조회, 번역, AI 용어집 추출)."""
         threads = [self._title_worker, getattr(self.download_manager, "current_thread", None)]
+        threads += list(thread_pyqt._running_glossary_threads)
         dlg = getattr(self, "_translate_dialog", None)
         try:
             threads.append(getattr(dlg, "translate_thread", None) if dlg is not None else None)
@@ -454,8 +455,24 @@ class MainWindow(QMainWindow):
         dlg = getattr(self, '_translate_dialog', None)
         try:
             translating = dlg is not None and dlg.is_trans
+            auto_glossary = dlg is not None and not translating and dlg._auto_glossary_running()
         except RuntimeError:
-            translating = False
+            translating = auto_glossary = False
+        if auto_glossary:
+            ans = QMessageBox.question(
+                self, '종료 확인',
+                '용어집 자동 생성이 진행 중입니다.\n중지하고 프로그램을 종료할까요?\n'
+                '(이미 끝난 작품의 용어집은 저장되어 있습니다)',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if ans != QMessageBox.StandardButton.Yes:
+                return False
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                dlg.stop_for_exit()
+            finally:
+                QApplication.restoreOverrideCursor()
+            return True
         if not translating:
             return True
 
