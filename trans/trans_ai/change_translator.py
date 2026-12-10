@@ -10,7 +10,7 @@ from trans.trans_ai_utils import (
 import down.down as down
 from .json_translator import _parse_json_title_metadata
 from .config import ForceStopException
-from .chunk_utils import _is_stopped, emit_translation_output
+from .chunk_utils import _is_stopped, emit_translation_output, load_failed, FAILED_KEY
 from .episode_cache import emit_volumes, plan_chunk_files, chunk_matches_plan
 
 def _find_backup_dir(file_path: str, chunk=None):
@@ -76,6 +76,67 @@ def _find_backup_dir(file_path: str, chunk=None):
     return None
 
 
+def _update_saved_json(json_path, read_pairs, backup_dir):
+    """저장 JSON이 이미 있으면 바뀐 청크 번역만 고쳐 쓴다 (원문 '-j'·실패 청크 목록 등은 그대로 둔다).
+
+    청크 파일이 없는 청크(번역 실패)는 JSON에 든 마지막 성공본·실패 표시를 그대로 둔다.
+    실패 목록은 청크 폴더 failed.json 에서 지워진 번호(다시하기로 성공)만 뺀다. 고쳐 썼으면 True.
+    """
+    if not json_path or not os.path.isfile(json_path):
+        return False
+    try:
+        with open(json_path, 'r', encoding='utf-8-sig') as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or not any(str(k).endswith('-j') for k in data):
+        return False
+    for idx, text in read_pairs:
+        if f'{idx - 1}-j' in data or str(idx - 1) in data:
+            data[str(idx - 1)] = text
+    still = set(load_failed(backup_dir))
+    failed = [n for n in (data.get(FAILED_KEY) or []) if str(n).isdigit() and int(n) in still]
+    if failed:
+        data[FAILED_KEY] = sorted(int(n) for n in failed)
+    else:
+        data.pop(FAILED_KEY, None)
+    tmp = json_path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=4)
+    os.replace(tmp, json_path)
+    return True
+
+
+def _merge_with_saved_json(json_path, read_pairs, backup_dir):
+    """청크 파일과 저장 JSON을 합친 (본문 조각들, 파일에서 읽은 (번호, 번역)들). JSON이 없으면 None.
+
+    실패 청크(파일 없음, 또는 failed.json 에 아직 남은 옛 파일)는 JSON에 든 마지막 성공본·실패 표시를 쓴다:
+    파일만 모으면 그 청크가 EPUB에서 조용히 빠지고, 옛 파일을 믿으면 다른 원문의 번역이 들어갈 수 있다.
+    """
+    if not json_path or not os.path.isfile(json_path):
+        return None
+    try:
+        with open(json_path, 'r', encoding='utf-8-sig') as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not any(str(k).endswith('-j') for k in data):
+        return None
+    indices = sorted({int(k[:-2]) if k.endswith('-j') else int(k) for k in map(str, data)
+                      if k.isdigit() or (k.endswith('-j') and k[:-2].isdigit())})
+    still_failed = set(load_failed(backup_dir))
+    files = dict(read_pairs)
+    parts, pairs = [], []
+    for i in indices:
+        n = i + 1
+        if n in files and n not in still_failed:
+            parts.append(files[n])
+            pairs.append((n, files[n]))
+        elif isinstance(data.get(str(i)), str):
+            parts.append(data[str(i)])
+    return (parts, pairs) if parts else None
+
+
 def Change_file(
     file_path: str,
     chunk=None,
@@ -111,12 +172,14 @@ def Change_file(
         chunk_files.sort(key=lambda x: x[0])
 
         parts = []
+        read_pairs = []  # (청크 번호, 번역): 저장 JSON을 고칠 때 쓴다
         for idx, fpath in chunk_files:
             if _is_stopped(check, check_i):
                 return ''
             try:
                 with open(fpath, 'r', encoding='utf-8') as f:
                     parts.append(f.read())
+                read_pairs.append((idx, parts[-1]))
             except Exception as read_err:
                 pass
 
@@ -170,6 +233,11 @@ def Change_file(
         if not title:
             title = safe
 
+        merged = _merge_with_saved_json(json_path, read_pairs, backup_dir)
+        if merged:
+            parts, read_pairs = merged
+            final_result = '\n\n'.join(p for p in parts if p)
+
         if not raw:
             raw = detect_raw_text(final_result)
 
@@ -219,7 +287,12 @@ def Change_file(
         if not json_path:
             json_path = os.path.join(out, "trs", f"save_{safe_title}_{chunk_val}_복원.json")
 
-        save_translation_json(parts, parts, chunk_val, restored_name, json_path, raw=raw)
+        try:
+            updated = _update_saved_json(json_path, read_pairs, backup_dir)
+        except OSError:
+            updated = False
+        if not updated:
+            save_translation_json(parts, parts, chunk_val, restored_name, json_path, raw=raw)
 
         return json_path
 

@@ -1,12 +1,16 @@
 import asyncio
 import os
+import time
 import down.down as down
 from ai import AiTarget
 from trans.prompt_sanitizer import get_safety_settings
 from trans.trans_ai_utils import save_translation_json, save_translation_txt, episode_range_labels
 from . import config
 from .config import ForceStopException
-from .chunk_utils import _is_stopped, prepare_output_paths, read_chunk_cache, write_chunk_cache, emit_translation_output
+from .chunk_utils import (
+    _is_stopped, prepare_output_paths, read_chunk_cache, write_chunk_cache, emit_translation_output,
+    attach_last_success, previous_failed, update_failed, is_failure_text,
+)
 from .chunk_translator import translate_chunk_safe_async, ChunkFailedError
 from .episode_cache import emit_volumes, clear_plan
 from .runner import run_worker_pool
@@ -118,8 +122,78 @@ def _write_plan(work, ai_dir, items, log_callback, check_i, label=''):
             log_callback(f'{label}화 캐시 계획 저장 실패: {e}')
 
 
+def _failure_text(item):
+    """실패한 청크 자리에 넣을 글: 마지막 성공본 → (소설) 실패 표시 → (JSON) 원문."""
+    prev = getattr(item, 'prev_translation', None)
+    if prev:
+        return prev
+    if item.on_error == 'novel':
+        return f'''
++---+
+
+[번역 실패: {item.idx}번째 청크]
+
+error+---+
+
+error 청크 next
+
+'''
+    return item.source_text
+
+
+def _drop_error_file(ai_dir, idx):
+    try:
+        os.remove(f'{ai_dir}/{idx}_error.txt')  # 예전 실행의 실패 원문 (이번에 성공)
+    except OSError:
+        pass
+
+
+def _log_previous_failed(ai_dir, items, log_callback, check_i, label=''):
+    try:
+        prev = previous_failed(ai_dir, items)
+    except Exception:
+        return
+    if prev and log_callback and not (check_i and check_i()):
+        shown = ', '.join(map(str, prev[:10])) + (' …' if len(prev) > 10 else '')
+        log_callback(f'{label}지난 번역에서 실패한 청크 {len(prev)}개 ({shown}) → 다시 번역합니다 (성공한 청크는 저장된 결과를 씁니다)')
+
+
+def _reconcile_retried(ai_dir, items, parts, failed_now, fail_times, ok_now):
+    """실행 중에 청크 탭에서 다시하기로 성공한 실패 청크를 성공으로 바꾼다.
+    (실패 뒤에 원문 해시가 맞는 청크 파일이 새로 써졌으면 그 결과를 쓴다. 안 그러면 끝날 때 실패로 되돌린다.)"""
+    for pos, it in enumerate(items):
+        if it.idx not in failed_now:
+            continue
+        path = f'{ai_dir}/{it.idx}.txt'
+        try:
+            if os.path.getmtime(path) <= fail_times.get(it.idx, 0):
+                continue  # 실패 전부터 있던 파일 (예전 성공본)
+            text = read_chunk_cache(path, it.source_text or it.orig_text, strict=True)
+        except OSError:
+            continue
+        if text and not is_failure_text(text):
+            failed_now.pop(it.idx, None)
+            ok_now.add(it.idx)
+            parts[pos] = strip_new_terms_block(text)
+
+
+def _finish_failed(ai_dir, failed_now, ok_now, log_callback, check_i, label=''):
+    """실패 청크 번호를 청크 폴더 failed.json 에 남기고 로그로 알린다."""
+    try:
+        update_failed(ai_dir, failed_now, ok_now)
+    except Exception:
+        pass
+    if failed_now and log_callback and not (check_i and check_i()):
+        nums = sorted(failed_now)
+        shown = ', '.join(map(str, nums[:10])) + (' …' if len(nums) > 10 else '')
+        log_callback(f'{label}실패한 청크 {len(nums)}개 ({shown}): 번호를 기억해 두었습니다. '
+                     '같은 파일을 다시 번역하거나 저장 JSON으로 복원하면 이 청크들만 다시 번역합니다.')
+
+
 class TranslationItem:
-    def __init__(self, idx, source_text=None, orig_text=None, pre_translated=None, check_disk_cache=False, on_error='novel', log_extra=None, ep_meta=None):
+    def __init__(self, idx, source_text=None, orig_text=None, pre_translated=None, check_disk_cache=False, on_error='novel', log_extra=None, ep_meta=None, prev_translation=None):
+        # 마지막으로 성공한 번역: 이번 번역이 실패하면 실패 표시·원문 대신 이것을 결과와 저장 JSON에 남긴다
+        self.prev_translation = prev_translation
         self.ep_meta = ep_meta  # 작품 화 캐시: 이 청크에 든 화들 (episode_cache.WorkCache.plan)
         self.idx = idx
         self.source_text = source_text
@@ -152,6 +226,11 @@ async def run_translation_batch(
 ):
     out, safe, ai_dir = prepare_output_paths(title, max_chars)
     _write_plan(work, ai_dir, items, log_callback, check_i)
+    attach_last_success(items, json_path)
+    _log_previous_failed(ai_dir, items, log_callback, check_i)
+    failed_now = {}  # 이번에 실패한 청크 번호 -> 원문
+    fail_times = {}  # 실패한 시각 (그 뒤 청크 탭 다시하기로 파일이 생겼는지 본다)
+    ok_now = set()   # 이번에 성공했거나 저장된 결과를 쓴 청크 번호
     safety_settings = get_safety_settings()
     # glossary_title이 None이면 세션에 등록된 작품명을 쓴다
     term_collector = make_collector(session_id, glossary_title, dicts, log_callback, check_i=check_i)
@@ -215,7 +294,7 @@ async def run_translation_batch(
             try:
                 saved_text = strip_new_terms_block(read_chunk_cache(
                     file_path, item.source_text or item.orig_text, strict=bool(item.ep_meta)))
-                if saved_text and not saved_text.startswith('[번역 실패'):
+                if saved_text and not is_failure_text(saved_text):
                     skip_msg = f'[{item.idx}/{total_items}] [{worker.model_name}] 이미 저장된 파일 존재 → 건너뜀'
                     if log_callback and not (check_i and check_i()):
                         log_callback(skip_msg)
@@ -223,6 +302,7 @@ async def run_translation_batch(
                         chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}', 'idx': item.idx, 'status': '완료', 'result': saved_text})
                     _harvest(work, item, saved_text, log_callback, check_i)
                     async with lock:
+                        ok_now.add(item.idx)
                         translated_parts[pos] = saved_text
                         original_chunks[pos] = item.orig_text
                         completed_count += 1
@@ -293,8 +373,10 @@ async def run_translation_batch(
                     log_callback(f'[{item.idx}번 청크] 파일 저장 실패: {save_err}')
             if item.pre_translated is None:
                 _harvest(work, item, result_text, log_callback, check_i)
+                _drop_error_file(ai_dir, item.idx)
 
             async with lock:
+                ok_now.add(item.idx)
                 translated_parts[pos] = result_text
                 original_chunks[pos] = item.orig_text
 
@@ -318,37 +400,21 @@ async def run_translation_batch(
             if log_callback and not (check_i and check_i()):
                 log_callback(f' └ [{item.idx}번 청크] [{worker.model_name}] 번역 최종 실패: {e}')
 
+            # 실패한 청크는 청크 파일(마지막 성공본이 있을 수 있음)을 덮어쓰지 않고 번호만 기억한다
+            if getattr(item, 'prev_translation', None) and log_callback and not (check_i and check_i()):
+                log_callback(f' └ [{item.idx}번 청크] 마지막으로 성공한 번역을 그대로 둡니다')
+            async with lock:
+                failed_now[item.idx] = item.source_text or item.orig_text or ''
+                fail_times[item.idx] = time.time()
+                translated_parts[pos] = _failure_text(item)
+                original_chunks[pos] = item.orig_text
             if item.on_error == 'novel':
-                err_text = f'''
-+---+
-
-[번역 실패: {item.idx}번째 청크]
-
-error+---+
-
-error 청크 next
-
-'''
-                async with lock:
-                    translated_parts[pos] = err_text
-                    original_chunks[pos] = item.orig_text
-
                 try:
                     error_path = f'{ai_dir}/{item.idx}_error.txt'
                     with open(error_path, 'w', encoding='utf-8') as f:
                         f.write(item.source_text)
                 except Exception:
                     pass
-            else:
-                result_text = item.source_text
-                if not isinstance(e, ChunkFailedError):  # 실패한 청크의 원문을 '번역됨'으로 캐시하지 않는다(다시 실행하면 재번역)
-                    try:
-                        write_chunk_cache(file_path, result_text, item.source_text or item.orig_text)
-                    except Exception:
-                        pass
-                async with lock:
-                    translated_parts[pos] = result_text
-                    original_chunks[pos] = item.orig_text
 
         finally:
             if check_i and check_i():
@@ -393,6 +459,8 @@ error 청크 next
             term_collector.finish()  # 완료·중지·오류 모두에서 새 용어 저장
         if claude_run.requests:
             _run_log(claude_run.summary())
+        _reconcile_retried(ai_dir, items, translated_parts, failed_now, fail_times, ok_now)
+        _finish_failed(ai_dir, failed_now, ok_now, log_callback, check_i)
 
     _is_stopped(check, check_i)
 
@@ -402,7 +470,7 @@ error 청크 next
         first_tb = workers[0].thinking_budget if workers else None
         save_translation_json(
             translated_parts, original_chunks, max_chars, json_title, json_path,
-            raw=raw, br_start=first_br, thinking_budget=first_tb
+            raw=raw, br_start=first_br, thinking_budget=first_tb, failed=failed_now
         )
         json_saved = True
     except Exception as e:
@@ -475,6 +543,9 @@ class MultiTranslationJob:
         self.ignored = False
         self.saved_json_path = ''
         self.epub_error = None
+        self.failed_now = {}  # 이번에 실패한 청크 번호 -> 원문
+        self.fail_times = {}
+        self.ok_now = set()
 
 
 async def run_multi_translation_batch(
@@ -515,6 +586,8 @@ async def run_multi_translation_batch(
         job.ai_dir = ai_dir
         batch_targets.append(ai_dir)
         _write_plan(job.work, ai_dir, job.items, log_callback, check_i, label=f'[{job.title}] ')
+        attach_last_success(job.items, job.json_path)
+        _log_previous_failed(ai_dir, job.items, log_callback, check_i, label=f'[{job.title}] ')
         # 같은 작품명의 파일들은 수집기(작업 용어집)를 하나로 공유한다
         if job.glossary_title and job.glossary_title in collectors:
             job.term_collector = collectors[job.glossary_title]
@@ -585,6 +658,7 @@ async def run_multi_translation_batch(
     async def finalize_job(job):
         async with finalize_lock:
             json_saved = False
+            _reconcile_retried(job.ai_dir, job.items, job.translated_parts, job.failed_now, job.fail_times, job.ok_now)
             try:
                 save_translation_json(
                     job.translated_parts,
@@ -594,7 +668,8 @@ async def run_multi_translation_batch(
                     job.json_path,
                     raw=job.raw,
                     br_start=first_br,
-                    thinking_budget=first_tb
+                    thinking_budget=first_tb,
+                    failed=job.failed_now
                 )
                 json_saved = True
             except Exception as e:
@@ -693,7 +768,7 @@ async def run_multi_translation_batch(
             try:
                 saved_text = strip_new_terms_block(read_chunk_cache(
                     file_path, item.source_text or item.orig_text, strict=bool(getattr(item, 'ep_meta', None))))
-                if saved_text and not saved_text.startswith('[번역 실패'):
+                if saved_text and not is_failure_text(saved_text):
                     if log_callback and not (check_i and check_i()):
                         log_callback(f'[{job.title}] [{g_idx} - {worker.model_name}] 이미 저장된 파일 존재 → 건너뜀')
                     if chunk_callback:
@@ -701,6 +776,7 @@ async def run_multi_translation_batch(
                     should_finalize = False
                     _harvest(job.work, item, saved_text, log_callback, check_i, label=f'[{job.title}] ')
                     async with lock:
+                        job.ok_now.add(item.idx)
                         job.translated_parts[pos] = saved_text
                         job.original_chunks[pos] = item.orig_text
                         job.remaining -= 1
@@ -774,8 +850,10 @@ async def run_multi_translation_batch(
                     log_callback(f'[{job.title}] [{g_idx}번 청크] 파일 저장 실패: {save_err}')
             if item.pre_translated is None:
                 _harvest(job.work, item, result_text, log_callback, check_i, label=f'[{job.title}] ')
+                _drop_error_file(job.ai_dir, item.idx)
 
             async with lock:
+                job.ok_now.add(item.idx)
                 job.translated_parts[pos] = result_text
                 job.original_chunks[pos] = item.orig_text
                 job.remaining -= 1
@@ -801,41 +879,23 @@ async def run_multi_translation_batch(
             if log_callback and not (check_i and check_i()):
                 log_callback(f'[{job.title}] └ [{g_idx}번 청크] [{worker.model_name}] 번역 최종 실패: {e}')
 
+            # 실패한 청크는 청크 파일(마지막 성공본이 있을 수 있음)을 덮어쓰지 않고 번호만 기억한다
+            if getattr(item, 'prev_translation', None) and log_callback and not (check_i and check_i()):
+                log_callback(f'[{job.title}] └ [{g_idx}번 청크] 마지막으로 성공한 번역을 그대로 둡니다')
+            async with lock:
+                job.failed_now[item.idx] = item.source_text or item.orig_text or ''
+                job.fail_times[item.idx] = time.time()
+                job.translated_parts[pos] = _failure_text(item)
+                job.original_chunks[pos] = item.orig_text
+                job.remaining -= 1
+                should_finalize = (job.remaining == 0)
             if item.on_error == 'novel':
-                err_text = f"""
-+---+
-
-[번역 실패: {item.idx}번째 청크]
-
-error+---+
-
-error 청크 next
-
-"""
-                async with lock:
-                    job.translated_parts[pos] = err_text
-                    job.original_chunks[pos] = item.orig_text
-                    job.remaining -= 1
-                    should_finalize = (job.remaining == 0)
-
                 try:
                     error_path = f'{job.ai_dir}/{item.idx}_error.txt'
                     with open(error_path, 'w', encoding='utf-8') as f:
                         f.write(item.source_text)
                 except Exception:
                     pass
-            else:
-                result_text = item.source_text
-                if not isinstance(e, ChunkFailedError):  # 실패한 청크의 원문을 '번역됨'으로 캐시하지 않는다(다시 실행하면 재번역)
-                    try:
-                        write_chunk_cache(file_path, result_text, item.source_text or item.orig_text)
-                    except Exception:
-                        pass
-                async with lock:
-                    job.translated_parts[pos] = result_text
-                    job.original_chunks[pos] = item.orig_text
-                    job.remaining -= 1
-                    should_finalize = (job.remaining == 0)
 
         finally:
             if check_i and check_i():
@@ -887,6 +947,10 @@ error 청크 next
             collector.finish()  # 완료·중지·오류 모두에서 새 용어 저장
         if claude_run.requests:
             _run_log(claude_run.summary())
+        for job in jobs:
+            if job.ai_dir:
+                _reconcile_retried(job.ai_dir, job.items, job.translated_parts, job.failed_now, job.fail_times, job.ok_now)
+                _finish_failed(job.ai_dir, job.failed_now, job.ok_now, log_callback, check_i, label=f'[{job.title}] ')
     if finalize_tasks:
         await asyncio.gather(*finalize_tasks, return_exceptions=True)
     _is_stopped(check, check_i)

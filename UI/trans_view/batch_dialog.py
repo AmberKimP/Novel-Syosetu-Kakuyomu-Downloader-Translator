@@ -1,19 +1,33 @@
 """[18] 배치 번역: 작품 진행 기록(DATA/progress.json)을 보여 주고, 고른 작품의 다운로드 파일을 번역창(10)에 넣는다.
 
 - 각 작품 옆에 몇 화까지 받았는지(다운로드), 몇 화까지 번역했는지(번역)를 보여 준다.
-- '추가 번역 가능한 것만': 받은 화가 번역한 화보다 많은 작품만.
+- 보기(기본: '추가 번역 가능'): 받은 화가 번역한 화보다 많은 작품만 / '번역 완료': 받은 화까지 다 번역한 작품만 /
+  '전체': 모든 작품.
 - '체크 항목 번역' / '전체 번역'(보이는 작품 중 추가 번역 가능한 것): 번역창에 파일을 넣는다.
   번역 시작은 번역창에서 모델·설정을 확인하고 누른다(유료 API 비용이 나가므로).
 """
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox,
-    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QAbstractItemView, QButtonGroup, QDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox,
+    QPushButton, QRadioButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
 from system import progress
 
 COL_CHECK, COL_TITLE, COL_DOWN, COL_TRANS, COL_STATE = range(5)
+
+# 보기 종류: (키, 글자). 첫 번째가 기본 보기다.
+VIEW_PENDING, VIEW_DONE, VIEW_ALL = 'pending', 'done', 'all'
+VIEWS = ((VIEW_PENDING, '추가 번역 가능'), (VIEW_DONE, '번역 완료'), (VIEW_ALL, '전체'))
+
+
+def row_visible(row, view):
+    """이 보기에서 작품을 보여 주는가."""
+    if view == VIEW_PENDING:
+        return bool(row['pending'])
+    if view == VIEW_DONE:
+        return bool(row['downloaded']) and not row['pending']
+    return True
 
 
 class BatchTranslateDialog(QDialog):
@@ -27,12 +41,18 @@ class BatchTranslateDialog(QDialog):
         layout = QVBoxLayout(self)
 
         top = QHBoxLayout()
-        self.pending_only = QCheckBox("추가 번역 가능한 것만")
-        self.pending_only.toggled.connect(self._apply_filter)
+        self.view_group = QButtonGroup(self)
+        self.view_buttons = {}
+        for key, text in VIEWS:
+            btn = QRadioButton(text)
+            self.view_group.addButton(btn)
+            self.view_buttons[key] = btn
+            top.addWidget(btn)
+        self.view_buttons[VIEW_PENDING].setChecked(True)  # 기본: 추가 번역 가능한 작품만
+        self.view_group.buttonToggled.connect(lambda _b, on: on and self._apply_filter())
         self.refresh_btn = QPushButton("새로고침")
         self.refresh_btn.clicked.connect(self.reload)
         self.summary_lbl = QLabel("")
-        top.addWidget(self.pending_only)
         top.addStretch()
         top.addWidget(self.summary_lbl)
         top.addWidget(self.refresh_btn)
@@ -101,15 +121,26 @@ class BatchTranslateDialog(QDialog):
         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         return item
 
+    def current_view(self):
+        for key, btn in self.view_buttons.items():
+            if btn.isChecked():
+                return key
+        return VIEW_PENDING
+
+    def set_view(self, view):
+        self.view_buttons[view].setChecked(True)
+
     def _apply_filter(self):
-        only = self.pending_only.isChecked()
+        view = self.current_view()
         shown = 0
         for i, r in enumerate(self._rows):
-            hide = only and not r["pending"]
+            hide = not row_visible(r, view)
             self.table.setRowHidden(i, hide)
             shown += 0 if hide else 1
-        pending = sum(1 for r in self._rows if r["pending"])
-        self.summary_lbl.setText(f"작품 {len(self._rows)}개 · 추가 번역 가능 {pending}개 · 표시 {shown}개")
+        pending = sum(1 for r in self._rows if row_visible(r, VIEW_PENDING))
+        done = sum(1 for r in self._rows if row_visible(r, VIEW_DONE))
+        self.summary_lbl.setText(
+            f"작품 {len(self._rows)}개 · 추가 번역 가능 {pending}개 · 번역 완료 {done}개 · 표시 {shown}개")
 
     def _set_visible_checks(self, on):
         state = Qt.CheckState.Checked if on else Qt.CheckState.Unchecked

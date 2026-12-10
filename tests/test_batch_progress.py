@@ -112,11 +112,18 @@ def test_batch_dialog_filter_and_send(pfile, tmp_path, monkeypatch):
         assert ui_codes.code_of(d) == "18"
         assert [r["title"] for r in d._rows] == ["나로우 작품", "카쿠 작품"]
         assert d.table.item(1, batch_dialog.COL_STATE).text().startswith("추가 번역 가능 (+30")
-        d.pending_only.setChecked(True)
+        # 기본 보기: 추가 번역 가능한 작품만 (18-01)
+        assert d.current_view() == batch_dialog.VIEW_PENDING
+        assert ui_codes.button_code(d.view_buttons[batch_dialog.VIEW_PENDING]) == "18-01"
         assert d.table.isRowHidden(0) and not d.table.isRowHidden(1)
+        d.set_view(batch_dialog.VIEW_DONE)          # 번역 완료: 8화까지 받고 8화까지 번역한 나로우 작품만
+        assert not d.table.isRowHidden(0) and d.table.isRowHidden(1)
+        assert "번역 완료 1개" in d.summary_lbl.text() and "표시 1개" in d.summary_lbl.text()
+        d.set_view(batch_dialog.VIEW_PENDING)
         d.translate_all()
         assert sent == [[f1]]
-        d.pending_only.setChecked(False)
+        d.set_view(batch_dialog.VIEW_ALL)
+        assert not d.table.isRowHidden(0) and not d.table.isRowHidden(1)
         d.table.item(0, batch_dialog.COL_CHECK).setCheckState(Qt.CheckState.Checked)
         monkeypatch.setattr(batch_dialog.QMessageBox, "information", lambda *a, **k: None)
         d.translate_checked()                       # 파일 없는 작품만 체크: 번역창을 열지 않는다

@@ -199,8 +199,12 @@ class TranslateThread(QThread):
                 if bdir and os.path.isdir(bdir) and os.path.isfile(json_path):
                     with open(json_path, "r", encoding="utf-8") as jf:
                         jdata = _json.load(jf)
+                    from trans.trans_ai.chunk_utils import is_failure_text, FAILED_KEY
+                    failed = {int(x) for x in (jdata.get(FAILED_KEY) or []) if str(x).isdigit()}
                     for k, v in jdata.items():
-                        if str(k).isdigit() and isinstance(v, str):
+                        # 실패 청크(실패 표시·마지막 성공본)는 청크 파일로 쓰지 않는다: 쓰면 다음 번역 때 '완료'로 보고 건너뛴다
+                        if (str(k).isdigit() and isinstance(v, str)
+                                and int(k) + 1 not in failed and not is_failure_text(v)):
                             cpath = os.path.join(bdir, f"{int(k) + 1}.txt")
                             with open(cpath, "w", encoding="utf-8") as cf:
                                 cf.write(v)

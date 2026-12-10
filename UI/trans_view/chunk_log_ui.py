@@ -33,6 +33,45 @@ from UI import ui_codes
 CARD_LOG_LINES = 100  # 청크 카드 로그 창 최대 줄 수
 
 
+def persist_chunk_result(session_context: Dict[str, Any], idx: int, new_text: str, source_text: str = ""):
+    """청크 하나의 새 결과(다시하기 성공·직접 수정)를 청크 파일과 저장 JSON에 쓰고, 실패 청크 기록에서 뺀다."""
+    from trans.trans_ai.chunk_utils import FAILED_KEY, clear_failed_chunk, write_chunk_cache
+
+    chunk_meta = (session_context.get("chunk_metas") or {}).get(idx) or {}
+    ai_dir = chunk_meta.get("ai_dir") or session_context.get("ai_dir")
+    local_idx = int(chunk_meta.get("local_idx") or idx)
+    if ai_dir and os.path.isdir(ai_dir):
+        file_path = os.path.join(ai_dir, f"{local_idx}.txt")
+        try:
+            if source_text:
+                # 원문 해시도 새로 남겨야 다음 번역이 이 파일을 믿고 건너뛴다 (옛 해시가 남으면 다시 번역한다)
+                write_chunk_cache(file_path, new_text, source_text)
+            else:
+                with open(file_path, "w", encoding="utf-8") as f:
+                    f.write(new_text)
+        except Exception:
+            pass
+        clear_failed_chunk(ai_dir, local_idx)
+
+    json_path = chunk_meta.get("json_path") or session_context.get("json_path")
+    if json_path and os.path.isfile(json_path):
+        try:
+            with open(json_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            key = str(local_idx - 1)
+            if isinstance(data, dict) and key in data:
+                data[key] = new_text
+                failed = [n for n in (data.get(FAILED_KEY) or []) if n != local_idx]
+                if failed:
+                    data[FAILED_KEY] = failed
+                else:
+                    data.pop(FAILED_KEY, None)
+                with open(json_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+
 class EpubRebuildWorker(QThread):
     finished_signal = Signal(bool, str)
 
@@ -317,29 +356,7 @@ class ChunkCompareDialog(QDialog):
         root.addLayout(btn_row)
 
     def _persist_result(self, new_text: str):
-        chunk_meta = (self.session_context.get("chunk_metas") or {}).get(self.idx) or {}
-        ai_dir = chunk_meta.get("ai_dir") or self.session_context.get("ai_dir")
-        local_idx = int(chunk_meta.get("local_idx") or self.idx)
-        if ai_dir and os.path.isdir(ai_dir):
-            file_path = os.path.join(ai_dir, f"{local_idx}.txt")
-            try:
-                with open(file_path, "w", encoding="utf-8") as f:
-                    f.write(new_text)
-            except Exception:
-                pass
-
-        json_path = chunk_meta.get("json_path") or self.session_context.get("json_path")
-        if json_path and os.path.isfile(json_path):
-            try:
-                with open(json_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                key = str(local_idx - 1)
-                if isinstance(data, dict) and key in data:
-                    data[key] = new_text
-                    with open(json_path, "w", encoding="utf-8") as f:
-                        json.dump(data, f, ensure_ascii=False, indent=2)
-            except Exception:
-                pass
+        persist_chunk_result(self.session_context, self.idx, new_text, self.source_text)
 
     def on_save_clicked(self):
         new_text = self.result_edit.toPlainText()
@@ -545,6 +562,9 @@ class ChunkSessionWidget(QWidget):
         self._chunk_labels: Dict[int, str] = {}
         self._retry_workers: Dict[int, ChunkRetryWorker] = {}
         self._epub_worker: Optional[EpubRebuildWorker] = None
+        self._failed_queue: List[int] = []  # '실패 청크 재번역': 차례로 다시 번역할 청크 번호
+        self._failed_running = False
+        self._failed_current: Optional[int] = None  # 차례 재번역이 지금 기다리는 청크 (다른 다시하기 완료로 넘어가지 않게)
         self.init_ui()
 
     def init_ui(self):
@@ -590,9 +610,16 @@ class ChunkSessionWidget(QWidget):
         root.addWidget(self.scroll, 1)
 
         if self.kind == "번역":
+            btn_row = QHBoxLayout()
+            btn_row.setSpacing(8)
             self.rebuild_epub_btn = create_button("EPUB 재생성", self.rebuild_epub_from_backup, "subtleBtn", h=34)
             self.rebuild_epub_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            root.addWidget(self.rebuild_epub_btn)
+            btn_row.addWidget(self.rebuild_epub_btn, 1)
+            # 오류로 끝난 청크만 차례로 다시 번역한다 (성공하면 청크 파일·저장 JSON·실패 기록을 고친다)
+            self.retry_failed_btn = create_button("실패 청크 재번역", self.retry_failed_chunks, "subtleBtn", h=34)
+            self.retry_failed_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_row.addWidget(self.retry_failed_btn, 1)
+            root.addLayout(btn_row)
 
     def _create_card(self, idx: int, source_text: str, status: str, result_text: str, label: str = "") -> ChunkCardWidget:
         card = ChunkCardWidget(
@@ -675,36 +702,50 @@ class ChunkSessionWidget(QWidget):
         self.count_lbl.setText(f"완료 {done} · 진행중 {running} · 대기중 {waiting} / 총 {total}")
 
     def _persist_chunk_result(self, idx: int, new_text: str):
-        chunk_meta = (self.session_context.get("chunk_metas") or {}).get(idx) or {}
-        ai_dir = chunk_meta.get("ai_dir") or self.session_context.get("ai_dir")
-        local_idx = int(chunk_meta.get("local_idx") or idx)
-        if ai_dir and os.path.isdir(ai_dir):
-            file_path = os.path.join(ai_dir, f"{local_idx}.txt")
-            try:
-                with open(file_path, "w", encoding="utf-8") as f:
-                    f.write(new_text)
-            except Exception:
-                pass
+        card = self.cards.get(idx)
+        persist_chunk_result(self.session_context, idx, new_text, card.source_text if card else "")
 
-        json_path = chunk_meta.get("json_path") or self.session_context.get("json_path")
-        if json_path and os.path.isfile(json_path):
-            try:
-                with open(json_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                key = str(local_idx - 1)
-                if isinstance(data, dict) and key in data:
-                    data[key] = new_text
-                    with open(json_path, "w", encoding="utf-8") as f:
-                        json.dump(data, f, ensure_ascii=False, indent=2)
-            except Exception:
-                pass
+    def failed_chunk_indices(self) -> List[int]:
+        return [i for i, c in sorted(self.cards.items()) if c.status == "오류"]
 
-    def retry_chunk_direct(self, idx: int):
-        if idx in self._retry_workers and self._retry_workers[idx].isRunning():
+    def retry_failed_chunks(self):
+        """오류로 끝난 청크만 하나씩 차례로 다시 번역한다 (동시에 여러 요청을 보내지 않는다)."""
+        if self._failed_running:
             return
+        idxs = self.failed_chunk_indices()
+        if not idxs:
+            QMessageBox.information(self, "알림", "실패한 청크가 없습니다.")
+            return
+        self._failed_queue = idxs
+        self._failed_running = True
+        self._failed_total = len(idxs)
+        self.retry_failed_btn.setEnabled(False)
+        self._retry_next_failed()
+
+    def _retry_next_failed(self):
+        while self._failed_queue:
+            idx = self._failed_queue.pop(0)
+            card = self.cards.get(idx)
+            if card is None or card.status != "오류":
+                continue
+            if self.retry_chunk_direct(idx):
+                self._failed_current = idx
+                done = self._failed_total - len(self._failed_queue)
+                self.retry_failed_btn.setText(f"실패 청크 재번역 중 ({done}/{self._failed_total})")
+                return
+        self._failed_running = False
+        self._failed_current = None
+        left = len(self.failed_chunk_indices())
+        if hasattr(self, "retry_failed_btn"):
+            self.retry_failed_btn.setEnabled(True)
+            self.retry_failed_btn.setText("실패 청크 재번역" + (f" (남은 실패 {left})" if left else ""))
+
+    def retry_chunk_direct(self, idx: int) -> bool:
+        if idx in self._retry_workers and self._retry_workers[idx].isRunning():
+            return False
         card = self.cards.get(idx)
         if card is None or not card.source_text.strip():
-            return
+            return False
         self.update_chunk(idx, "진행중")
         chunk_meta = (self.session_context.get("chunk_metas") or {}).get(idx) or {}
         worker = ChunkRetryWorker(
@@ -717,6 +758,7 @@ class ChunkSessionWidget(QWidget):
         worker.log_signal.connect(self._append_plain_chunk_log)
         worker.finished_signal.connect(lambda ok, txt, err, i=idx: self._on_direct_retry_finished(i, ok, txt, err))
         worker.start()
+        return True
 
     def _on_direct_retry_finished(self, idx: int, ok: bool, txt: str, err: str):
         self._retry_workers.pop(idx, None)
@@ -725,6 +767,8 @@ class ChunkSessionWidget(QWidget):
             self.update_chunk(idx, "완료", txt)
         else:
             self.update_chunk(idx, "오류", err)
+        if self._failed_running and idx == self._failed_current:
+            self._retry_next_failed()
 
     def rebuild_epub_from_backup(self):
         if self._epub_worker is not None and self._epub_worker.isRunning():

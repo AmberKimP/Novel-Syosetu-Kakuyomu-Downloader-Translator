@@ -517,8 +517,11 @@ def save_translation_json(
     raw=False,
     br_start=0,
     thinking_budget=None,
-    ai_target=None
+    ai_target=None,
+    failed=None
 ):
+    """failed: 번역에 실패한 청크 번호(1부터). 'failed_chunks' 로 남겨 JSON 복원 때 이 청크들만 다시 번역한다.
+    실패 청크 자리에는 호출부가 마지막 성공본(없으면 실패 표시·원문)을 넣어 준다."""
     data = {}
     count = max(
         len(translated_parts) if translated_parts else 0,
@@ -543,6 +546,8 @@ def save_translation_json(
         data['thinking_budget'] = thinking_budget
     if ai_target is not None:
         data['ai_target'] = int(ai_target)
+    if failed:
+        data['failed_chunks'] = sorted({int(x) for x in failed})
 
     with open(file_path, 'w', encoding='utf-8') as f:
         json.dump(data, f, ensure_ascii=False, indent=4)

@@ -51,6 +51,150 @@ def read_chunk_cache(file_path, source_text, strict=False):
     return text
 
 
+# ---------- 실패 청크 기록 ----------
+# 청크 폴더의 failed.json: {"failed": {"청크 번호": 원문 해시}}. 번역에 실패한 청크 번호를 기억한다.
+# 해시가 지금 원문과 같을 때만 그 번호를 믿는다(같은 폴더라도 화 캐시 때문에 청크 나눔이 바뀔 수 있다).
+# 저장 JSON(save_*.json)에는 'failed_chunks': [청크 번호…](1부터, 로그·청크 탭의 번호와 같다)로 남긴다.
+FAILED_FILE = 'failed.json'
+FAILED_KEY = 'failed_chunks'
+
+
+def is_failure_text(text):
+    """번역 실패 표시가 든 결과인가 (실패 청크 자리에 넣는 '[번역 실패: N번째 청크]' 묶음)."""
+    t = str(text or '')
+    return '[번역 실패' in t or 'error 청크 next' in t
+
+
+def load_failed(ai_dir):
+    """{청크 번호: 원문 해시}. 파일이 없거나 깨졌으면 빈 dict."""
+    import json
+    try:
+        with open(os.path.join(ai_dir, FAILED_FILE), 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        failed = data.get('failed') if isinstance(data, dict) else None
+        return {int(k): str(v) for k, v in (failed or {}).items() if str(k).isdigit()}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _write_failed(ai_dir, failed):
+    import json
+    path = os.path.join(ai_dir, FAILED_FILE)
+    if not failed:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump({'failed': {str(k): v for k, v in sorted(failed.items())}}, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def update_failed(ai_dir, failed_now, ok_now):
+    """이번 실행 결과를 failed.json 에 합친다: 성공한 청크는 지우고 실패한 청크는 더한다.
+
+    failed_now: {청크 번호: 원문}, ok_now: 성공한(또는 저장된 번역을 쓴) 청크 번호들.
+    이번에 처리하지 않은 청크(중지 등)의 예전 기록은 그대로 둔다. 실패 청크 번호 목록을 돌려준다.
+    """
+    if not ai_dir:
+        return sorted(failed_now)
+    failed = load_failed(ai_dir)
+    for idx in ok_now:
+        failed.pop(int(idx), None)
+    for idx, src in failed_now.items():
+        failed[int(idx)] = _sha1(src)
+    try:
+        _write_failed(ai_dir, failed)
+    except OSError:
+        pass
+    return sorted(failed)
+
+
+def clear_failed_chunk(ai_dir, idx):
+    """청크 하나를 성공으로 바꿨을 때(청크 탭 다시하기·수정 저장) 실패 기록에서 지운다."""
+    if not ai_dir or not os.path.isdir(ai_dir):
+        return
+    failed = load_failed(ai_dir)
+    if failed.pop(int(idx), None) is not None:
+        try:
+            _write_failed(ai_dir, failed)
+        except OSError:
+            pass
+
+
+def previous_failed(ai_dir, items):
+    """예전 실행에서 실패했고 원문이 그대로인 청크 번호들 (이번 실행의 items 기준)."""
+    failed = load_failed(ai_dir)
+    if not failed:
+        return []
+    out = []
+    for it in items:
+        sha = failed.get(int(it.idx))
+        if sha and sha == _sha1(it.source_text or it.orig_text or ''):
+            out.append(int(it.idx))
+    return sorted(out)
+
+
+def load_last_success(json_path):
+    """예전 저장 JSON에서 성공한 번역들: {청크 번호(1부터): (원문, 번역)}. 실패 표시·실패 목록에 든 청크는 뺀다."""
+    import json
+    try:
+        with open(json_path, 'r', encoding='utf-8-sig') as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    bad = {int(x) for x in (data.get(FAILED_KEY) or []) if str(x).isdigit()}
+    out = {}
+    for k, v in data.items():
+        if not str(k).isdigit() or not isinstance(v, str) or not v.strip():
+            continue
+        idx = int(k) + 1
+        if idx in bad or is_failure_text(v):
+            continue
+        orig = data.get(f'{k}-j')
+        if isinstance(orig, str):
+            out[idx] = (orig, v)
+    return out
+
+
+def attach_last_success(items, json_path):
+    """번역할 청크에 예전 저장 JSON의 성공 번역(원문이 같은 것)을 '마지막 성공본'으로 붙인다.
+    이번에 실패하면 실패 표시 대신 이것을 결과·저장 JSON에 쓴다."""
+    prev = load_last_success(json_path) if json_path else {}
+    if not prev:
+        return
+    for it in items:
+        if it.pre_translated is not None or getattr(it, 'prev_translation', None):
+            continue
+        hit = prev.get(int(it.idx))
+        if hit and hit[0] == (it.orig_text or ''):
+            it.prev_translation = hit[1]
+
+
+def classify_json_chunk(trans_text, chunk_no, failed):
+    """JSON 복원: (다시 번역할지, 마지막 성공본 또는 None).
+
+    다시 번역: 실패 목록(failed_chunks)에 있음 / 번역 없음 / 실패 표시 / 일본어 10% 이상.
+    마지막 성공본: 실패 표시가 아닌 기존 번역 (다시 번역하다 또 실패하면 이것을 그대로 둔다).
+    """
+    from trans.trans_ai_utils import get_japanese_ratio
+    text = str(trans_text) if trans_text else ''
+    if not text.strip() or is_failure_text(text):
+        return True, None
+    if chunk_no in failed:
+        return True, text
+    try:
+        if get_japanese_ratio(text) >= 0.1:
+            return True, text
+    except Exception:
+        pass
+    return False, None
+
+
 def save_merged_txt(epub_text, log_callback=None):
     """EPUB에 쓰는 병합 txt를 {OUTFOLDER}/epub/txt/{제목 _ 범위}.txt로 저장한다. 저장 경로(실패 시 '')를 돌려준다.
 

@@ -13,7 +13,7 @@ import down.down as down
 from . import config
 from .config import ForceStopException
 from .model_worker import _create_model_workers
-from .chunk_utils import _is_stopped
+from .chunk_utils import _is_stopped, classify_json_chunk, FAILED_KEY
 from .pipeline import TranslationItem, run_translation_batch
 
 
@@ -120,6 +120,11 @@ async def _TransAi_From_Json_async(
     if log_callback and not (check_i and check_i()):
         log_callback(msg)
 
+    failed = {int(x) for x in (data.get(FAILED_KEY) or []) if str(x).isdigit()}
+    if failed and log_callback and not (check_i and check_i()):
+        log_callback(f'[{title}] 지난 번역에서 실패한 청크 {len(failed)}개: {", ".join(map(str, sorted(failed)[:10]))}'
+                     f'{" …" if len(failed) > 10 else ""} → 다시 번역합니다')
+
     items = []
     for pos, chunk_idx in enumerate(chunk_indices, 1):
         display_idx = chunk_idx + 1
@@ -128,15 +133,9 @@ async def _TransAi_From_Json_async(
         if orig_text is None and trans_text is not None:
             orig_text = trans_text
 
-        need_translate = False
         source_to_use = orig_text if orig_text else trans_text
-
-        if not trans_text or str(trans_text).startswith('[번역 실패'):
-            need_translate = True
-        else:
-            jp_ratio = get_japanese_ratio(str(trans_text))
-            if jp_ratio >= 0.1:
-                need_translate = True
+        # 실패 목록·실패 표시·번역 없음·일본어 잔존 청크만 다시 번역한다. 기존 번역은 마지막 성공본으로 들고 간다
+        need_translate, prev = classify_json_chunk(trans_text, display_idx, failed)
 
         if need_translate:
             clean_source = str(source_to_use or '').replace("%'%", '"').replace('\\\n', '\n')
@@ -148,7 +147,8 @@ async def _TransAi_From_Json_async(
                 orig_text=orig_text,
                 check_disk_cache=False,
                 on_error='json',
-                log_extra=log_msg
+                log_extra=log_msg,
+                prev_translation=prev.replace("%'%", '"').replace('\\\n', '\n') if prev else None
             ))
         else:
             clean_trans = str(trans_text).replace("%'%", '"').replace('\\\n', '\n')
