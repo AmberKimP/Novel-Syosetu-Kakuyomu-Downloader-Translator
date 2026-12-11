@@ -116,13 +116,13 @@ def test_runner_cancel_stops_after_current(app, tmp_path, monkeypatch):
 
 
 def test_first_batch_text_is_head_of_translation(app):
-    """번역 시작 때 동시에 번역될 앞부분(청크 글자수 x 동시 작업 수)만: 작품 뒤쪽은 넣지 않는다."""
+    """번역 시작 때 동시에 번역될 앞부분(청크 글자수 x (동시 작업 수 + 1))만: 작품 뒤쪽은 넣지 않는다."""
     from glossary.glossary_auto import first_batch_text
     line = "あ" * 499 + "\n"                 # 500자
     text = "".join(f"{i:02d}" + line[2:] for i in range(20))   # 10,000자
     head, chunk = first_batch_text(text, 1000, 3)
-    assert chunk == 1000 and head == text[:3000]
-    assert first_batch_text(text, 100, 2) == (text[:2000], 1000)   # 청크 최소 1,000자
+    assert chunk == 1000 and head == text[:4000]
+    assert first_batch_text(text, 100, 2) == (text[:3000], 1000)   # 청크 최소 1,000자
     assert first_batch_text("短い\n", 5000, 4) == ("短い\n", 5000)  # 짧으면 전체
 
 
@@ -175,7 +175,7 @@ def test_translate_start_builds_empty_glossaries_first(app, tmp_path, monkeypatc
         assert len(FakeExtract.calls) == 1 and FakeExtract.calls[0]['text'].startswith('B')
         c = FakeExtract.calls[0]
         assert (c['chunk'], c['concurrency'], c['max_chunks']) == (2000, 2, None)
-        assert c['text'] == 'B\n本文'   # 앞부분(2,000자 x 2)보다 짧은 원문: 전체
+        assert c['text'] == 'B\n本文'   # 앞부분(2,000자 x 3)보다 짧은 원문: 전체
         assert load_data()['dictionary'][key_b] == {'B語': 'B어', '共通': '공통'}
         assert d.dictionaries_by_title[key_b] == {'B語': 'B어', '共通': '공통'}
         # 이제 빈 작품이 없다: 바로 번역

@@ -1,7 +1,7 @@
 """[10] 용어집 탭 '번역 시작 시 빈 용어집 자동 생성': 용어가 없는 작품마다 AI 용어집 추출을 차례로 돌려 저장한다.
 
 청크 글자수·동시 작업 수를 주지 않으면 [21] AI 용어집 추가 창의 기본값(default_ai_values)을 쓴다.
-주면(번역창의 청크 글자수·동시 작업) 번역 시작 때 한꺼번에 번역될 앞부분(청크 글자수 x 동시 작업 수)만 분석한다.
+주면(번역창의 청크 글자수·동시 작업) 번역 시작 때 한꺼번에 번역될 앞부분(청크 글자수 x (동시 작업 수 + 1))만 분석한다.
 창 없이 바로 저장한다.
 한 번에 한 작품씩 돌린다(동시에 여러 작품을 돌리면 요청 속도 제한에 걸리기 쉽다).
 """
@@ -29,13 +29,14 @@ MIN_AUTO_CHUNK = 1000  # 번역 청크 글자수가 이보다 작아도 추출�
 
 
 def first_batch_text(text, chunk_size, concurrency):
-    """번역을 시작하면 한꺼번에 번역되는 앞부분: 처음 (동시 작업 수)개 청크의 원문과 청크 글자수.
+    """번역을 시작하면 한꺼번에 번역되는 앞부분: 처음 (동시 작업 수 + 1)개 청크의 원문과 청크 글자수.
 
     이 청크들은 동시에 번역되어 서로의 새 용어(번역 중 자동 추가)를 기다리지 않는다. 같은 이름이 청크마다
-    다르게 번역되지 않도록, 번역 전에 바로 이 부분에서 용어를 뽑는다(작품 전체에서 골라 뽑지 않는다)."""
+    다르게 번역되지 않도록, 번역 전에 바로 이 부분에서 용어를 뽑는다(작품 전체에서 골라 뽑지 않는다).
+    + 1: 첫 청크들이 끝나기 전에 시작되는 다음 청크까지 포함한다."""
     from glossary.glossary_text import _split_glossary_text
     chunk = max(MIN_AUTO_CHUNK, int(chunk_size))
-    chunks = _split_glossary_text(text, chunk)[:max(1, int(concurrency or 1))]
+    chunks = _split_glossary_text(text, chunk)[:max(1, int(concurrency or 1)) + 1]
     return ''.join(chunks), chunk
 
 
@@ -131,7 +132,7 @@ class GlossaryAutoRunner(QObject):
             return
 
         if self.chunk_size:
-            # 번역창 청크 글자수 x 동시 작업 수: 번역 시작 때 한꺼번에 번역될 앞부분만 통째로 분석한다
+            # 번역창 청크 글자수 x (동시 작업 수 + 1): 번역 시작 때 한꺼번에 번역될 앞부분만 통째로 분석한다
             text, chunk = first_batch_text(text, self.chunk_size, self.concurrency)
             max_chunks, concurrency = None, max(1, int(self.concurrency or 1))
         else:

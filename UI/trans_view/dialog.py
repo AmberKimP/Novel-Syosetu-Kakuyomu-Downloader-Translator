@@ -338,7 +338,7 @@ class TranslateDialog(QDialog):
         names = ', '.join(name for _k, name, _p in jobs[:10]) + (f' 외 {len(jobs) - 10}개' if len(jobs) > 10 else '')
         self.log_panel.add_log(
             f'[용어집 자동 생성] 번역 전에 용어가 없는 작품 {len(jobs)}개의 용어집을 만듭니다: {names} / 모델: {model_name} / '
-            f'번역 시작 때 동시에 번역될 앞부분 청크 {concurrency or "기본값"}개 ({chunk_size or "기본값"}자씩)만 분석. [용어집 생성 중지]를 누르면 번역도 시작하지 않습니다.')
+            f'번역 시작 때 동시에 번역될 앞부분 청크 {(concurrency + 1) if concurrency else "기본값"}개 ({chunk_size or "기본값"}자씩)만 분석. [용어집 생성 중지]를 누르면 번역도 시작하지 않습니다.')
         try:
             runner.start()
         except Exception as e:
