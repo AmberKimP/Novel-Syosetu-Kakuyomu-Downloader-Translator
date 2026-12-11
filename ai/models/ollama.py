@@ -69,7 +69,7 @@ def _is_refused(err: Exception) -> bool:
         "isno_x": False,
         "thinking_budget": "기본값"
     },
-    # /api/generate payload에 thinking 옵션이 없으므로 추론은 숨긴다
+    # 번역에는 추론이 필요 없어 payload에서 think=False로 끄므로 추론 설정은 숨긴다
     used_params={"rpm", "temperature", "concurrency", "br_start", "isno_x"},
 )
 class OllamaModel(BaseAiModel):
@@ -126,10 +126,21 @@ class OllamaModel(BaseAiModel):
         }
         if system_instruction:
             payload["system"] = system_instruction
+        # qwen3.5 같은 추론(thinking) 모델은 기본으로 추론을 켜서 num_predict를 추론 토큰으로 다 쓰고
+        # 번역문 없이 'length'로 끝난다(한 문장도 1500토큰 추론). 번역에는 추론이 필요 없으니 끈다.
+        payload["think"] = False
+
+        def _post():
+            resp = requests.post(url, json=payload, timeout=OLLAMA_TIMEOUT)
+            if resp.status_code == 400 and "think" in (resp.text or "").lower() and "think" in payload:
+                # 'think'를 모르는 오래된 Ollama나 끌 수 없는 모델: 옵션 없이 한 번 더 보낸다
+                payload.pop("think", None)
+                resp = requests.post(url, json=payload, timeout=OLLAMA_TIMEOUT)
+            return resp
 
         def _call():
             try:
-                resp = requests.post(url, json=payload, timeout=OLLAMA_TIMEOUT)
+                resp = _post()
             except requests.exceptions.ReadTimeout:
                 # 로컬 모델이 이 크기를 제한 시간 안에 못 끝냄: 같은 크기로 다시 보내지 않고 나눈다
                 raise ProviderError(f"Ollama 응답 시간 초과 ({OLLAMA_TIMEOUT}초)", too_long=True, timeout=True)

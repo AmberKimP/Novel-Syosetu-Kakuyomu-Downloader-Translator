@@ -149,7 +149,8 @@ def test_claude_content_filter_goes_to_censor_path(err, monkeypatch):
 
 class _Resp:
     def __init__(self, code=200, data=None):
-        self.status_code, self._data, self.text = code, data or {}, ""
+        self.status_code, self._data = code, data or {}
+        self.text = __import__("json").dumps(self._data, ensure_ascii=False) if data else ""
 
     def json(self):
         return self._data
@@ -263,3 +264,33 @@ def test_claude_context_window_stop_raises(monkeypatch):
     with pytest.raises(RuntimeError) as ei:
         asyncio.run(m.send_text("x", {"api_key": "k", "model_name": "claude-opus-5-5"}))
     assert route(m, ei.value) == "split"
+
+
+def test_ollama_disables_thinking(monkeypatch):
+    sent = []
+
+    def fake_post(url, json=None, timeout=None):
+        sent.append(dict(json))
+        return _Resp(200, {"response": "번역", "done_reason": "stop"})
+    monkeypatch.setattr(requests, "post", fake_post)
+    m = OllamaModel()
+    monkeypatch.setattr(m, "_get_base_url", lambda: "http://localhost:11434")
+    r = asyncio.run(m.send_text("x", {"model_name": "qwen3.5:9b"}))
+    assert r.text == "번역"
+    assert sent[0]["think"] is False
+
+
+def test_ollama_think_unsupported_retries_without_it(monkeypatch):
+    sent = []
+
+    def fake_post(url, json=None, timeout=None):
+        sent.append(dict(json))
+        if "think" in json:
+            return _Resp(400, {"error": "think value \"false\" is not supported for this model"})
+        return _Resp(200, {"response": "번역", "done_reason": "stop"})
+    monkeypatch.setattr(requests, "post", fake_post)
+    m = OllamaModel()
+    monkeypatch.setattr(m, "_get_base_url", lambda: "http://localhost:11434")
+    r = asyncio.run(m.send_text("x", {"model_name": "gpt-oss:20b"}))
+    assert r.text == "번역"
+    assert len(sent) == 2 and "think" not in sent[1]
