@@ -4,14 +4,14 @@ import time
 import down.down as down
 from ai import AiTarget
 from trans.prompt_sanitizer import get_safety_settings
-from trans.trans_ai_utils import save_translation_json, save_translation_txt, episode_range_labels
+from trans.trans_ai_utils import save_translation_json, save_translation_txt, episode_range_labels, fix_marker_lines
 from . import config
 from .config import ForceStopException
 from .chunk_utils import (
     clear_pieces,
     _is_stopped, prepare_output_paths, read_chunk_cache, write_chunk_cache, emit_translation_output,
     attach_last_success, previous_failed, update_failed, is_failure_text, too_much_japanese,
-    pieces_dir_of, REASON_CENSOR, REASON_OVERLOAD, REASON_OTHER, CENSOR_MANUAL_STREAK,
+    pieces_dir_of, REASON_CENSOR, REASON_OVERLOAD, REASON_OTHER, REASON_BOUNDARY, CENSOR_MANUAL_STREAK,
 )
 from .chunk_translator import translate_chunk_safe_async, ChunkFailedError, CensorBlockedError, ServerOverloadError
 from .episode_cache import emit_volumes, clear_plan
@@ -104,19 +104,34 @@ class _Handoff:
 def _harvest(work, item, text, log_callback, check_i, label='', skip_cached=False):
     """끝난 청크를 작품 화 캐시에 나눠 저장한다 (다른 범위를 번역할 때 이 화들은 건너뛴다).
 
-    skip_cached: 화가 모두 이미 캐시에 있으면 다시 저장하지 않는다 (디스크에서 건너뛴 청크: 실행마다 같은 로그가 반복되지 않게)."""
+    skip_cached: 화가 모두 이미 캐시에 있으면 다시 저장하지 않는다 (디스크에서 건너뛴 청크: 실행마다 같은 로그가 반복되지 않게).
+    반환: 저장하지 못한 이유 ('' = 저장했거나 할 것 없음). 화 경계가 원문과 다르면(_boundary_broken) 로그는 호출자가 남긴다:
+    그 청크는 실패 청크로 기록해 다음 실행에서 다시 번역한다."""
     meta = getattr(item, 'ep_meta', None)
     if work is None or not meta:
-        return
+        return ''
     try:
         if skip_cached and work.has_all(meta):
-            return
+            return ''
         why = work.harvest_check(meta, text)
-        if why and 'eps' in meta and log_callback and not (check_i and check_i()):
+        if why and 'eps' in meta and not _boundary_broken(why) and log_callback and not (check_i and check_i()):
             log_callback(f'{label}[{_chunk_tag(item)}] 화 캐시에 저장하지 않음: {why} (다음 번역 때 이 화들은 다시 번역)')
+        return why or ''
     except Exception as e:
         if log_callback and not (check_i and check_i()):
             log_callback(f'{label}[{_chunk_tag(item)}] 화 캐시 저장 실패: {e}')
+        return ''
+
+
+def _boundary_broken(why):
+    """화 캐시 저장 실패 이유가 '화 경계가 원문과 다름'인가: 번역문의 화 구분선이 빠지거나 더 생겼다 (다시 번역해야 한다)."""
+    return bool(why) and why.startswith('화 경계가 원문과 다름')
+
+
+def _log_boundary_failed(log_callback, check_i, label, item, why):
+    if log_callback and not (check_i and check_i()):
+        log_callback(f'{label}[{_chunk_tag(item)}] {why}: 실패 청크로 기록합니다 (지금 번역은 그대로 두고, '
+                     f'같은 파일을 다시 번역하면 이 청크만 다시 번역)')
 
 
 RETRANSLATE_EXTRA = 1   # 다시 번역하는 동안 용어집이 또 바뀌면 더 번역하는 횟수
@@ -273,10 +288,60 @@ error 청크 next
 
 
 def _drop_error_file(ai_dir, idx):
+    for name in (f'{idx}_error.txt',      # 예전 실행의 실패 원문 (이번에 성공)
+                 f'{idx}_boundary.txt'):  # 화 경계가 틀려 따로 둔 예전 번역 (이번에 성공)
+        try:
+            os.remove(f'{ai_dir}/{name}')
+        except OSError:
+            pass
+
+
+def _repair_saved_markers(file_path, text, item, raw):
+    """저장된 청크의 깨진 화 구분선('+---+,')을 고치고, 고쳤으면 파일에도 다시 쓴다 (청크 탭·EPUB 다시 만들기도 같은 글을 읽게)."""
+    fixed = fix_marker_lines(text, raw)
+    if fixed != text:
+        try:
+            write_chunk_cache(file_path, fixed, item.source_text or item.orig_text)
+        except Exception:
+            pass
+    return fixed
+
+
+def _mark_boundary(idx, broken, ok_now, failed_now, fail_reasons, fail_times, item):
+    """다시 번역해 저장한 다른 청크의 성공/실패 기록을 화 경계 검사 결과에 맞춘다 (호출자가 lock 을 잡는다).
+    아직 끝나지 않은 청크는 그 청크가 끝날 때 기록하므로 건드리지 않는다."""
+    if broken:
+        ok_now.discard(idx)
+        failed_now[idx] = item.source_text or item.orig_text or ''
+        fail_reasons[idx] = REASON_BOUNDARY
+        fail_times[idx] = time.time()
+    elif fail_reasons.get(idx) == REASON_BOUNDARY:
+        failed_now.pop(idx, None)
+        fail_reasons.pop(idx, None)
+        fail_times.pop(idx, None)
+        ok_now.add(idx)
+
+
+def _shelve_broken_chunk(ai_dir, idx):
+    """화 경계가 원문과 다른 청크 파일을 '{idx}_boundary.txt'로 옮긴다: 청크 파일이 남아 있으면 다음 실행이 또 건너뛰어
+    다시 번역되지 않는다. 옮긴 번역은 다시 번역이 실패할 때 마지막 성공본으로 쓴다 (_use_shelved_chunk)."""
     try:
-        os.remove(f'{ai_dir}/{idx}_error.txt')  # 예전 실행의 실패 원문 (이번에 성공)
+        os.replace(f'{ai_dir}/{idx}.txt', f'{ai_dir}/{idx}_boundary.txt')
     except OSError:
         pass
+
+
+def _use_shelved_chunk(ai_dir, item):
+    """따로 둔 예전 번역이 있으면 마지막 성공본으로 붙인다 (다시 번역이 실패해도 실패 표시 대신 그 번역을 쓴다)."""
+    if getattr(item, 'prev_translation', None):
+        return
+    try:
+        with open(f'{ai_dir}/{item.idx}_boundary.txt', encoding='utf-8') as f:
+            text = f.read()
+    except OSError:
+        return
+    if text.strip():
+        item.prev_translation = text
 
 
 def _saved_chunk_usable(ai_dir, item):
@@ -474,16 +539,27 @@ async def run_translation_batch(
             try:
                 saved_text = strip_new_terms_block(read_chunk_cache(
                     file_path, item.source_text or item.orig_text, strict=bool(item.ep_meta)))
+                saved_text = _repair_saved_markers(file_path, saved_text, item, raw)
                 if saved_text and not is_failure_text(saved_text) and not _stale_untranslated(
                         saved_text, item, f'[{item.idx}/{total_items}] [{worker.model_name}] ', log_callback, check_i):
                     skip_msg = f'[{item.idx}/{total_items}] [{worker.model_name}] 이미 저장된 파일 존재 → 건너뜀'
                     if log_callback and not (check_i and check_i()):
                         log_callback(skip_msg)
+                    why = _harvest(work, item, saved_text, log_callback, check_i, skip_cached=True)
+                    broken = _boundary_broken(why)
+                    if broken:
+                        _log_boundary_failed(log_callback, check_i, '', item, why)
+                        _shelve_broken_chunk(ai_dir, item.idx)
                     if chunk_callback:
-                        chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}', 'idx': item.idx, 'status': '완료', 'result': saved_text})
-                    _harvest(work, item, saved_text, log_callback, check_i, skip_cached=True)
+                        chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}', 'idx': item.idx,
+                                        'status': '오류' if broken else '완료', 'result': saved_text})
                     async with lock:
-                        ok_now.add(item.idx)
+                        if broken:
+                            failed_now[item.idx] = item.source_text or item.orig_text or ''
+                            fail_reasons[item.idx] = REASON_BOUNDARY
+                            fail_times[item.idx] = time.time()
+                        else:
+                            ok_now.add(item.idx)
                         translated_parts[pos] = saved_text
                         original_chunks[pos] = item.orig_text
                         completed_count += 1
@@ -509,6 +585,7 @@ async def run_translation_batch(
                     chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}', 'idx': item.idx, 'status': '진행중'})
                 if item.log_extra and log_callback and not (check_i and check_i()):
                     log_callback(item.log_extra)
+                _use_shelved_chunk(ai_dir, item)
                 if term_collector is not None:
                     term_collector.pop_conflicts(item.idx)   # 다른 AI로 넘겨졌다 다시 오는 청크: 지난 시도의 충돌은 버린다
                 conc = (max(1, min(worker.max_concurrent, pending_items or total_items))
@@ -551,6 +628,8 @@ async def run_translation_batch(
 
             _is_stopped(check, check_i)
             result_text = strip_new_terms_block(result_text)  # 출력 전 최종 안전장치
+            if item.pre_translated is None:
+                result_text = fix_marker_lines(result_text, raw)   # 화 구분선에 붙은 쉼표 등
 
             if item.pre_translated is None:
                 async def _again(it):
@@ -569,7 +648,7 @@ async def run_translation_batch(
                         return None
                     if ign or not text or is_failure_text(text) or (check and check()) or (check_i and check_i()):
                         return None
-                    return strip_new_terms_block(text)
+                    return fix_marker_lines(strip_new_terms_block(text), raw)
 
                 def _done():
                     return [(p, items[p], items[p].idx, t) for p, t in sorted(fresh_text.items()) if p != pos and t]
@@ -580,12 +659,20 @@ async def run_translation_batch(
                     except Exception as save_err:
                         if log_callback and not (check_i and check_i()):
                             log_callback(f'[{it.idx}번 청크] 파일 저장 실패: {save_err}')
-                    _harvest(work, it, text, log_callback, check_i)
+                    why = _harvest(work, it, text, log_callback, check_i)
+                    bad = _boundary_broken(why)
+                    if bad:
+                        _log_boundary_failed(log_callback, check_i, '', it, why)
+                        _shelve_broken_chunk(ai_dir, it.idx)
+                    else:
+                        _drop_error_file(ai_dir, it.idx)
                     fresh_text[p] = text
                     async with lock:
                         translated_parts[p] = text
+                        _mark_boundary(it.idx, bad, ok_now, failed_now, fail_reasons, fail_times, it)
                     if chunk_callback:
-                        chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}', 'idx': it.idx, 'status': '완료', 'result': text})
+                        chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}', 'idx': it.idx,
+                                        'status': '오류' if bad else '완료', 'result': text})
 
                 try:
                     result_text = await _settle_term_conflicts(
@@ -603,12 +690,23 @@ async def run_translation_batch(
             except Exception as save_err:
                 if log_callback and not (check_i and check_i()):
                     log_callback(f'[{item.idx}번 청크] 파일 저장 실패: {save_err}')
+            broken = False
             if item.pre_translated is None:
-                _harvest(work, item, result_text, log_callback, check_i)
-                _drop_error_file(ai_dir, item.idx)
+                why = _harvest(work, item, result_text, log_callback, check_i)
+                broken = _boundary_broken(why)
+                if broken:
+                    _log_boundary_failed(log_callback, check_i, '', item, why)
+                    _shelve_broken_chunk(ai_dir, item.idx)
+                else:
+                    _drop_error_file(ai_dir, item.idx)
 
             async with lock:
-                ok_now.add(item.idx)
+                if broken:   # 번역은 그대로 쓰되 실패 청크로 남겨 다음 실행에서 다시 번역한다
+                    failed_now[item.idx] = item.source_text or item.orig_text or ''
+                    fail_reasons[item.idx] = REASON_BOUNDARY
+                    fail_times[item.idx] = time.time()
+                else:
+                    ok_now.add(item.idx)
                 if pos in fresh_text:
                     result_text = fresh_text[pos]   # 저장을 기다리는 사이 다른 청크가 다시 번역해 저장했을 수 있다
                 translated_parts[pos] = result_text
@@ -621,7 +719,8 @@ async def run_translation_batch(
                 return
 
             if chunk_callback:
-                chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}', 'idx': item.idx, 'status': '완료', 'result': result_text})
+                chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}', 'idx': item.idx,
+                                'status': '오류' if broken else '완료', 'result': result_text})
             if item.pre_translated is None and log_callback and not (check_i and check_i()):
                 log_callback(f'[{item.idx}/{total_items}] [{worker.model_name}] 청크 번역 완료: 성공{claude_run.cost_suffix()}')
 
@@ -1006,16 +1105,27 @@ async def run_multi_translation_batch(
             try:
                 saved_text = strip_new_terms_block(read_chunk_cache(
                     file_path, item.source_text or item.orig_text, strict=bool(getattr(item, 'ep_meta', None))))
+                saved_text = _repair_saved_markers(file_path, saved_text, item, job.raw)
                 if saved_text and not is_failure_text(saved_text) and not _stale_untranslated(
                         saved_text, item, f'[{job.title}] [{g_idx} - {worker.model_name}] ', log_callback, check_i):
                     if log_callback and not (check_i and check_i()):
                         log_callback(f'[{job.title}] [{g_idx} - {worker.model_name}] 이미 저장된 파일 존재 → 건너뜀')
-                    if chunk_callback:
-                        chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx, 'status': '완료', 'result': saved_text})
                     should_finalize = False
-                    _harvest(job.work, item, saved_text, log_callback, check_i, label=f'[{job.title}] ', skip_cached=True)
+                    why = _harvest(job.work, item, saved_text, log_callback, check_i, label=f'[{job.title}] ', skip_cached=True)
+                    broken = _boundary_broken(why)
+                    if broken:
+                        _log_boundary_failed(log_callback, check_i, f'[{job.title}] ', item, why)
+                        _shelve_broken_chunk(job.ai_dir, item.idx)
+                    if chunk_callback:
+                        chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx,
+                                        'status': '오류' if broken else '완료', 'result': saved_text})
                     async with lock:
-                        job.ok_now.add(item.idx)
+                        if broken:
+                            job.failed_now[item.idx] = item.source_text or item.orig_text or ''
+                            job.fail_reasons[item.idx] = REASON_BOUNDARY
+                            job.fail_times[item.idx] = time.time()
+                        else:
+                            job.ok_now.add(item.idx)
                         job.translated_parts[pos] = saved_text
                         job.original_chunks[pos] = item.orig_text
                         job.remaining -= 1
@@ -1044,6 +1154,7 @@ async def run_multi_translation_batch(
                     chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx, 'status': '진행중'})
                 if item.log_extra and log_callback and not (check_i and check_i()):
                     log_callback(f'[{job.title}] {item.log_extra}')
+                _use_shelved_chunk(job.ai_dir, item)
                 if job.term_collector is not None:
                     job.term_collector.pop_conflicts(g_idx)   # 다른 AI로 넘겨졌다 다시 오는 청크: 지난 시도의 충돌은 버린다
                 conc = (max(1, min(worker.max_concurrent, pending_items or total_items))
@@ -1086,6 +1197,8 @@ async def run_multi_translation_batch(
 
             _is_stopped(check, check_i)
             result_text = strip_new_terms_block(result_text)  # 출력 전 최종 안전장치
+            if item.pre_translated is None:
+                result_text = fix_marker_lines(result_text, job.raw)   # 화 구분선에 붙은 쉼표 등
 
             if item.pre_translated is None:
                 async def _again(it):
@@ -1105,7 +1218,7 @@ async def run_multi_translation_batch(
                         return None
                     if ign or not text or is_failure_text(text) or (check and check()) or (check_i and check_i()):
                         return None
-                    return strip_new_terms_block(text)
+                    return fix_marker_lines(strip_new_terms_block(text), job.raw)
 
                 def _done():
                     # 같은 작품(job)에서 이번에 번역한 청크만: 이 청크가 아직 남아 있어 job은 마무리되지 않았다
@@ -1118,13 +1231,20 @@ async def run_multi_translation_batch(
                     except Exception as save_err:
                         if log_callback and not (check_i and check_i()):
                             log_callback(f'[{job.title}] [{_chunk_tag(it)}] 파일 저장 실패: {save_err}')
-                    _harvest(job.work, it, text, log_callback, check_i, label=f'[{job.title}] ')
+                    why = _harvest(job.work, it, text, log_callback, check_i, label=f'[{job.title}] ')
+                    bad = _boundary_broken(why)
+                    if bad:
+                        _log_boundary_failed(log_callback, check_i, f'[{job.title}] ', it, why)
+                        _shelve_broken_chunk(job.ai_dir, it.idx)
+                    else:
+                        _drop_error_file(job.ai_dir, it.idx)
                     job.fresh_text[p] = text
                     async with lock:
                         job.translated_parts[p] = text
+                        _mark_boundary(it.idx, bad, job.ok_now, job.failed_now, job.fail_reasons, job.fail_times, it)
                     if chunk_callback:
-                        chunk_callback({'type': 'status', 'session_id': batch_id,
-                                        'idx': getattr(it, 'global_idx', it.idx), 'status': '완료', 'result': text})
+                        chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': getattr(it, 'global_idx', it.idx),
+                                        'status': '오류' if bad else '완료', 'result': text})
 
                 try:
                     result_text = await _settle_term_conflicts(
@@ -1142,12 +1262,23 @@ async def run_multi_translation_batch(
             except Exception as save_err:
                 if log_callback and not (check_i and check_i()):
                     log_callback(f'[{job.title}] [{_chunk_tag(item)}] 파일 저장 실패: {save_err}')
+            broken = False
             if item.pre_translated is None:
-                _harvest(job.work, item, result_text, log_callback, check_i, label=f'[{job.title}] ')
-                _drop_error_file(job.ai_dir, item.idx)
+                why = _harvest(job.work, item, result_text, log_callback, check_i, label=f'[{job.title}] ')
+                broken = _boundary_broken(why)
+                if broken:
+                    _log_boundary_failed(log_callback, check_i, f'[{job.title}] ', item, why)
+                    _shelve_broken_chunk(job.ai_dir, item.idx)
+                else:
+                    _drop_error_file(job.ai_dir, item.idx)
 
             async with lock:
-                job.ok_now.add(item.idx)
+                if broken:   # 번역은 그대로 쓰되 실패 청크로 남겨 다음 실행에서 다시 번역한다
+                    job.failed_now[item.idx] = item.source_text or item.orig_text or ''
+                    job.fail_reasons[item.idx] = REASON_BOUNDARY
+                    job.fail_times[item.idx] = time.time()
+                else:
+                    job.ok_now.add(item.idx)
                 if pos in job.fresh_text:
                     result_text = job.fresh_text[pos]   # 저장을 기다리는 사이 다른 청크가 다시 번역해 저장했을 수 있다
                 job.translated_parts[pos] = result_text
@@ -1162,7 +1293,8 @@ async def run_multi_translation_batch(
                 return
 
             if chunk_callback:
-                chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx, 'status': '완료', 'result': result_text})
+                chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx,
+                                'status': '오류' if broken else '완료', 'result': result_text})
             if item.pre_translated is None and log_callback and not (check_i and check_i()):
                 log_callback(f'[{job.title}] [{item.idx}/{job_total}] [{worker.model_name}] 청크 번역 완료: 성공{claude_run.cost_suffix()}')
 

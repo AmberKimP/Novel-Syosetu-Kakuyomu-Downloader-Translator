@@ -296,3 +296,54 @@ def test_chunk_log_ui_reads_new_chunk_tag():
     assert ext(None, "[작품] └ [27번 청크 (번역 로그 번호 72)] [m] 번역 최종 실패: x") == 72
     assert ext(None, "[작품] └ [27번 청크] [m] 번역 최종 실패: x") == 27
     assert ext(None, "[72 - m] [2-ab] [시도 1/3] -> 성공: 완료") == 72
+
+
+# ---- 로그 분석 2026-12-11: 입력 차단은 기본 검열을 건너뛰고 바로 나눈다 ----
+def test_input_block_splits_without_basic_censor(env, monkeypatch):
+    jp = _jp_lines(8)
+    calls = []
+
+    async def fake_send(message, setting=None):
+        src = message.split("\n", 1)[1]
+        calls.append(src)
+        if len(calls) == 1:   # 처음 한 덩어리만 입력 차단
+            return AiResponse("", reason="입력 차단: PROHIBITED_CONTENT")
+        return AiResponse(_ko_of(src))
+    monkeypatch.setattr(config.ai_route, "send_text", fake_send)
+    logs = []
+    text, _n, ignored = asyncio.run(ct.translate_chunk_safe_async(
+        jp, "gemini-3.5-flash-lite", None, _RL(), max_retries=3, isno_x=False,
+        ai_target=AiTarget.GEMINI, log_callback=logs.append))
+    assert text and not ignored
+    assert not any("기본 검열 실행" in l for l in logs)
+    assert any("입력 차단은 기본 검열로 거의 풀리지 않아 바로 청크 분할" in l for l in logs)
+    assert len(calls) == 3                       # 원문 1번 + 나눈 조각 2개 (검열 요청 없음)
+
+
+def test_output_block_still_tries_basic_censor(env, monkeypatch):
+    jp = _jp_lines(8)
+    calls = []
+
+    async def fake_send(message, setting=None):
+        calls.append(message)
+        if len(calls) == 1:   # 출력 중단(입력 차단 아님)은 예전처럼 기본 검열부터
+            return AiResponse("", reason="출력 중단: SAFETY")
+        return AiResponse(_ko_of(message.split("\n", 1)[1]))
+    monkeypatch.setattr(config.ai_route, "send_text", fake_send)
+    logs = []
+    asyncio.run(ct.translate_chunk_safe_async(
+        jp, "gemini-3.5-flash-lite", None, _RL(), max_retries=3, isno_x=False,
+        ai_target=AiTarget.GEMINI, log_callback=logs.append))
+    assert any("기본 검열 실행" in l for l in logs)
+
+
+def test_rejection_log_shows_japanese_char_cap(env, monkeypatch):
+    """완화 기준(한글 95%·일어 3%)을 비율로는 넘겨도 남은 일본어 글자 수로 거부되면, 로그에 그 글자 수와 상한을 적는다."""
+    jp = _jp_lines(60)                      # 1500자 넘음: 일어 기준 1.2%, 완화 상한 80자
+    replies = iter(["가" * 5000 + "あ" * 90])
+
+    def reply(src):
+        return next(replies, None) or _ko_of(src)
+    res, logs, _sent = _translate(monkeypatch, jp, reply)
+    line = next(l for l in logs if "번역 조건 미달" in l)
+    assert "일어 80자 이하" in line and "일어 90자)" in line

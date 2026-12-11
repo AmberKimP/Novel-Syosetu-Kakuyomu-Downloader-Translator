@@ -252,3 +252,83 @@ def test_stale_plan_cleared_without_work(env):
         [pipeline.TranslationItem(1, '第1話\n')], [_Worker()], '作品A_1 ~ 2', 5000,
         os.path.join(str(env["out"]), 'x.json'), 'x'))
     assert ec.load_plan(ai_dir) is None
+
+
+# ---- 화 구분선이 깨진 번역 (로그 분석 2026-12-11) ----
+def test_fix_marker_lines():
+    from trans.trans_ai_utils import fix_marker_lines
+    assert fix_marker_lines('가\n+---+,\n나\n「+---+」\n') == '가\n+---+\n나\n+---+\n'
+    assert fix_marker_lines('가\r\n+---+.\r\n') == '가\r\n+---+\r\n'
+    assert fix_marker_lines('a+---+b\n') == 'a+---+b\n'            # 글자 사이에 든 것은 구분선이 아니다
+    assert fix_marker_lines('+---+,\n', raw=True) == '+---+,\n'
+
+
+def _translate_with(monkeypatch, fn):
+    calls = []
+
+    async def fake(chunk, **kw):
+        calls.append(chunk)
+        return fn(_ko(chunk)), None, False
+    monkeypatch.setattr(pipeline, "translate_chunk_safe_async", fake)
+    return calls
+
+
+def test_marker_with_comma_is_repaired_and_cached(env, monkeypatch):
+    calls = _translate_with(monkeypatch, lambda t: t.replace('\n+---+\n', '\n+---+,\n'))
+    logs = []
+    assert _run(_novel(1, 3), logs=logs)
+    assert not any('화 경계' in l for l in logs)
+    assert '+---+,' not in env["epubs"][-1]
+    n = len(calls)
+    assert _run(_novel(1, 3))                                          # 화 캐시에 들어갔다: 다시 요청하지 않는다
+    assert len(calls) == n
+
+
+def test_missing_marker_registers_failed_chunk_and_retranslates_next_run(env, monkeypatch):
+    broken = {"on": True}
+    calls = _translate_with(monkeypatch, lambda t: t.replace('\n+---+\n', '\n') if broken["on"] else t)
+    logs = []
+    assert _run(_novel(1, 3), logs=logs) is not None
+    ai_dir = nt.prepare_output_paths('作品A_1 ~ 3', 5000)[2]
+    assert any('화 경계가 원문과 다름' in l and '실패 청크로 기록' in l for l in logs)
+    assert 1 in chunk_utils.load_failed(ai_dir)                       # 실패 청크로 등록 (배치 번역 창 '번역 오류')
+    assert chunk_utils.load_failed_reasons(ai_dir)[1][0] == chunk_utils.REASON_BOUNDARY
+    assert not os.path.exists(os.path.join(ai_dir, '1.txt'))           # 다음 실행이 건너뛰지 않게 옮겨 둔다
+    assert os.path.exists(os.path.join(ai_dir, '1_boundary.txt'))
+    n = len(calls)
+    broken["on"] = False
+    assert _run(_novel(1, 3))
+    assert len(calls) == n + 1                                         # 그 청크를 다시 번역했다
+    assert 1 not in chunk_utils.load_failed(ai_dir)
+    assert not os.path.exists(os.path.join(ai_dir, '1_boundary.txt'))
+
+
+def test_saved_chunk_with_missing_marker_is_registered_failed(env, monkeypatch):
+    """이미 저장된 청크 파일의 화 경계가 틀렸으면(예전 실행) 건너뛰지 않고 실패 청크로 등록한다."""
+    assert _run(_novel(1, 3))
+    ai_dir = nt.prepare_output_paths('作品A_1 ~ 3', 5000)[2]
+    path = os.path.join(ai_dir, '1.txt')
+    with open(path, encoding='utf-8') as f:
+        text = f.read()
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(text.replace('\n+---+\n', '\n', 1))
+    logs = []
+    assert _run(_novel(1, 3), key="work:test:fresh", logs=logs) is not None   # 화 캐시가 빈 작품 키: 저장된 청크를 읽는다
+    assert any('화 경계가 원문과 다름' in l and '실패 청크로 기록' in l for l in logs)
+    assert 1 in chunk_utils.load_failed(ai_dir) and os.path.exists(os.path.join(ai_dir, '1_boundary.txt'))
+
+
+def test_saved_chunk_with_comma_marker_is_repaired_on_disk(env):
+    assert _run(_novel(1, 3))
+    ai_dir = nt.prepare_output_paths('作品A_1 ~ 3', 5000)[2]
+    path = os.path.join(ai_dir, '1.txt')
+    with open(path, encoding='utf-8') as f:
+        text = f.read()
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(text.replace('\n+---+\n', '\n+---+,\n'))
+    n = len(env["calls"])
+    logs = []
+    assert _run(_novel(1, 3), key="work:test:fresh", logs=logs)
+    assert len(env["calls"]) == n and not any('화 경계' in l for l in logs)   # 다시 번역하지 않는다
+    with open(path, encoding='utf-8') as f:
+        assert '+---+,' not in f.read()                                      # 파일도 고쳐 썼다

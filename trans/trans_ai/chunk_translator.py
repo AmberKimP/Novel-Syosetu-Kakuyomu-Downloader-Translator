@@ -107,6 +107,7 @@ def _depth_tag(depth, piece_path=''):
 
 
 _CENSOR_FINISH = ('SAFETY', 'RECITATION', 'PROHIBITED', 'BLOCKLIST', 'SPII')
+INPUT_BLOCKED_PREFIX = '입력 차단'   # ai/models/gemini.py 가 입력 자체가 막힌 빈 응답에 붙이는 이유
 
 
 def _looks_censored(reason):
@@ -167,7 +168,7 @@ async def _sleep_unless_stopped(seconds, check, check_i):
         if left <= 0:
             return True
         await asyncio.sleep(min(1.0, left))
-from .validator import validate_translation_ratios, reset_or_retry_censor, LENIENT_MIN_KO, LENIENT_MAX_JP
+from .validator import validate_translation_ratios, reset_or_retry_censor, LENIENT_MIN_KO, LENIENT_MAX_JP, lenient_max_jp_chars
 from .new_terms import split_new_terms
 
 _QUOTA_ID_RE = re.compile(r"""['"]quotaId['"]\s*:\s*['"]([^'"]+)['"]""")
@@ -413,11 +414,12 @@ async def _translate_chunk_core(
     cur_thinking_budget = thinking_budget
     glossary_logged = False
 
+    def _can_split():
+        return not (depth >= BLOCK_SPLIT_MAX_DEPTH or len(lines) <= 2 or depth >= max_split_depth)
+
     def _block_next():
         """검열로 비어 온 응답 다음 동작 문구: 더 나눌 수 없으면 분할한다고 쓰지 않는다."""
-        if depth >= BLOCK_SPLIT_MAX_DEPTH or len(lines) <= 2 or depth >= max_split_depth:
-            return '더 나눌 수 없음 (분할 한계)'
-        return '청크 분할'
+        return '청크 분할' if _can_split() else '더 나눌 수 없음 (분할 한계)'
 
     while not force_split and resume_mid is None:
         if _is_stopped(check, check_i):
@@ -770,9 +772,13 @@ async def _translate_chunk_core(
                 untranslated = (ko_ratio < UNTRANSLATED_MAX_KO and len(lines) > 2 and depth < max_split_depth
                                 and not (is_censored and config.USE_ADVANCED_CENSOR))
                 if log_callback and not (check_i and check_i()):
+                    # 완화 기준은 남은 일본어 글자 수 상한도 본다: 비율만 적으면 통과처럼 보이는 거부가 생긴다
+                    jp_chars = len(JP_PATTERN.findall(check_text or ''))
+                    jp_cap = lenient_max_jp_chars(len(masked_chunk.strip()))
                     log_callback(
                         f'{prefix_log} 경고: 번역 조건 미달 '
-                        f'(한글: {ko_ratio:.2f}% [기준 {min_ko_ratio}%], 일어: {jp_ratio:.2f}% [기준 <{max_jp_ratio}%, 한글 {LENIENT_MIN_KO:g}% 이상이면 <{LENIENT_MAX_JP:g}%]) '
+                        f'(한글: {ko_ratio:.2f}% [기준 {min_ko_ratio}%], 일어: {jp_ratio:.2f}% [기준 <{max_jp_ratio}%, '
+                        f'한글 {LENIENT_MIN_KO:g}% 이상이면 <{LENIENT_MAX_JP:g}% 그리고 일어 {jp_cap}자 이하], 일어 {jp_chars}자) '
                         f'{_reply_preview(res_text)} -> {"번역되지 않은 응답이라 바로 청크 분할" if untranslated else "재시도"}'
                     )
                 if untranslated:
@@ -785,6 +791,7 @@ async def _translate_chunk_core(
                 # 빈 응답의 이유 (모델이 알려 준 경우): 검열 때문인지 다른 이유인지 로그에서 구분한다
                 why = getattr(response, 'reason', '') if response is not None else ''
                 last_reply_empty = _looks_censored(why)
+                input_blocked = str(why or '').startswith(INPUT_BLOCKED_PREFIX)
                 why = f' (사유: {why})' if why else ''
 
                 if isno_x:
@@ -818,6 +825,13 @@ async def _translate_chunk_core(
                         papago=config.CENSOR_PAPAGO
                     )
                     continue
+                elif input_blocked and _can_split():
+                    # 입력 차단은 기본 검열(글자 가리기)로 거의 풀리지 않는다 (2026-12-11 로그: 81회 중 2회).
+                    # 요청 한도(RPM)만 쓰므로 바로 나눈다. 더 나눌 수 없는 조각은 마지막으로 기본 검열을 시도한다
+                    if log_callback and not (check_i and check_i()):
+                        log_callback(f'{prefix_log} 경고: API 응답 비어있음{why} -> 입력 차단은 기본 검열로 거의 풀리지 않아 바로 청크 분할')
+                    split_for_block = True
+                    break
                 else:
                     if log_callback and not (check_i and check_i()):
                         log_callback(f'{prefix_log} 경고: API 응답 비어있음{why} -> 기본 검열 실행')

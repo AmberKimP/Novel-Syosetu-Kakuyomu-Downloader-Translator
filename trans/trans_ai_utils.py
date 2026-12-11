@@ -73,6 +73,23 @@ def split_text_by_lines(text, max_chars=5000):
 
 
 _EQ_LINE = re.compile(r'={4,}')
+_MARKER_NOISE = re.compile(r'^[\s,.;:、。，．・!?！？\'"`「」『』()（）\[\]]*\+---\+[\s,.;:、。，．・!?！？\'"`「」『』()（）\[\]]*$')
+
+
+def fix_marker_lines(text, raw=False):
+    """번역문의 화 구분선을 바로잡는다: 모델이 '+---+' 앞뒤에 쉼표·마침표·따옴표 등을 붙인 줄('+---+,')을 '+---+'로.
+
+    구분선이 아닌 줄로 남으면 화 경계가 원문과 달라져 화 캐시에 저장되지 않는다. raw(원문 그대로)는 '=' 줄을 쓰므로 그대로 둔다."""
+    if raw or not text or '+---+' not in text:
+        return text
+    lines = text.split('\n')
+    changed = False
+    for i, line in enumerate(lines):
+        body = line.rstrip('\r')
+        if body.strip() != '+---+' and '+---+' in body and _MARKER_NOISE.match(body):
+            lines[i] = '+---+' + line[len(body):]
+            changed = True
+    return '\n'.join(lines) if changed else text
 
 
 def _episode_starts(lines, raw):
