@@ -1,7 +1,8 @@
 """[10] 용어집 탭 '번역 시작 시 빈 용어집 자동 생성': 용어가 없는 작품마다 AI 용어집 추출을 차례로 돌려 저장한다.
 
 청크 글자수·동시 작업 수를 주지 않으면 [21] AI 용어집 추가 창의 기본값(default_ai_values)을 쓴다.
-주면(번역창의 청크 글자수·동시 작업) 그 값으로 나누되, 분석량은 기본값과 같은 글자 수로 맞춘다. 창 없이 바로 저장한다.
+주면(번역창의 청크 글자수·동시 작업) 번역 시작 때 한꺼번에 번역될 앞부분(청크 글자수 x 동시 작업 수)만 분석한다.
+창 없이 바로 저장한다.
 한 번에 한 작품씩 돌린다(동시에 여러 작품을 돌리면 요청 속도 제한에 걸리기 쉽다).
 """
 import threading
@@ -27,20 +28,15 @@ logger = get_logger("glossary")
 MIN_AUTO_CHUNK = 1000  # 번역 청크 글자수가 이보다 작아도 추출은 이 크기로 나눈다 (작으면 요청 수만 늘고 프롬프트 비용이 커진다)
 
 
-def extract_values(text_length, chunk_size=None, concurrency=None):
-    """(분석 청크 수 또는 None=전체, 청크 글자수, 동시 작업 수).
+def first_batch_text(text, chunk_size, concurrency):
+    """번역을 시작하면 한꺼번에 번역되는 앞부분: 처음 (동시 작업 수)개 청크의 원문과 청크 글자수.
 
-    chunk_size 를 주면(번역창 청크 글자수, 최소 MIN_AUTO_CHUNK) 분석량은 청크 글자수 x 동시 작업 수다:
-    동시 작업 수만큼의 청크를 한 번에 보내 한 차례에 끝난다. 원문이 그보다 짧으면 전체를 분석한다.
-    주지 않으면 [21] AI 용어집 추가 창의 기본값."""
-    max_chunks, chunk, conc = default_ai_values(text_length)
-    if concurrency:
-        conc = max(1, int(concurrency))
-    if chunk_size:
-        chunk = max(MIN_AUTO_CHUNK, int(chunk_size))
-        total = max(1, -(-max(0, int(text_length or 0)) // chunk))
-        max_chunks = None if total <= conc else conc
-    return max_chunks, chunk, conc
+    이 청크들은 동시에 번역되어 서로의 새 용어(번역 중 자동 추가)를 기다리지 않는다. 같은 이름이 청크마다
+    다르게 번역되지 않도록, 번역 전에 바로 이 부분에서 용어를 뽑는다(작품 전체에서 골라 뽑지 않는다)."""
+    from glossary.glossary_text import _split_glossary_text
+    chunk = max(MIN_AUTO_CHUNK, int(chunk_size))
+    chunks = _split_glossary_text(text, chunk)[:max(1, int(concurrency or 1))]
+    return ''.join(chunks), chunk
 
 
 def save_new_terms(key, terms):
@@ -134,7 +130,12 @@ class GlossaryAutoRunner(QObject):
             QTimer.singleShot(0, self._next)
             return
 
-        max_chunks, chunk, concurrency = extract_values(len(text), self.chunk_size, self.concurrency)
+        if self.chunk_size:
+            # 번역창 청크 글자수 x 동시 작업 수: 번역 시작 때 한꺼번에 번역될 앞부분만 통째로 분석한다
+            text, chunk = first_batch_text(text, self.chunk_size, self.concurrency)
+            max_chunks, concurrency = None, max(1, int(self.concurrency or 1))
+        else:
+            max_chunks, chunk, concurrency = default_ai_values(len(text))
         self.session_id = f"glossary_auto_{uuid.uuid4().hex[:8]}"
         th = GlossaryExtractThread(
             text, 100, chunk, self.model, self.rpm, None,
