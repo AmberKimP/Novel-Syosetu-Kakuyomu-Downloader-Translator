@@ -11,7 +11,7 @@ from system.load_save import update_data
 from main.thread_pyqt import TranslateThread, trans_ai
 from trans.trans_ai import new_terms
 from glossary.trans_glossary import DictionaryDialog
-from glossary.glossary_auto import GlossaryAutoRunner
+from glossary.glossary_auto import GlossaryAutoRunner, MIN_AUTO_CHUNK
 import trans.trans_ai.config as trans_config
 from glossary import glossary_key
 from .model_utils import TARGET_NAMES
@@ -317,7 +317,7 @@ class TranslateDialog(QDialog):
         if not jobs:
             return False
         try:
-            chunk_size = int(self.settings_panel.chars_combo.currentText())
+            chunk_size = max(MIN_AUTO_CHUNK, int(self.settings_panel.chars_combo.currentText()))
             concurrency = int(self.settings_panel.concurrency_combo.currentText())
         except ValueError:
             chunk_size = concurrency = None   # 기본값([21] 창)으로

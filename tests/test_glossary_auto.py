@@ -121,6 +121,7 @@ def test_extract_values_follow_translation_settings(app):
     assert extract_values(120000, 2000, 6) == (8, 2000, 6)         # 분석량 15,000자 유지 (2,000자 x 8)
     assert extract_values(9000, 2000, 2) == (None, 2000, 2)        # 분석량 이하이면 전체
     assert extract_values(120000, 30000, 1) == (1, 30000, 1)
+    assert extract_values(120000, 100, 3) == (15, 1000, 3)          # 최소 1,000자
 
 
 def test_translate_start_builds_empty_glossaries_first(app, tmp_path, monkeypatch):

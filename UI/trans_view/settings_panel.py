@@ -259,7 +259,7 @@ class SettingsPanel(QTabWidget):
         self.auto_glossary_check = QCheckBox('번역 시작 시 빈 용어집 자동 생성')
         self.auto_glossary_check.setToolTip(
             '[번역 시작]을 누르면 번역 목록에서 용어가 하나도 없는 작품마다 AI 용어집 추출을 먼저 실행해 저장한 뒤 번역합니다.\n'
-            '선택(●)한 모델과 매개변수 탭의 청크 글자수·동시 작업 수를 씁니다 (분석량은 약 15,000자). AI 요청 비용이 듭니다.\n'
+            '선택(●)한 모델과 매개변수 탭의 청크 글자수(최소 1,000자)·동시 작업 수를 씁니다 (분석량은 약 15,000자). AI 요청 비용이 듭니다.\n'
             '용어집 사용이 체크되어 있을 때만 쓸 수 있습니다. 생성 중에 [번역 시작] 버튼을 누르면 중지합니다.')
         # 나중에 추가된 위젯: 이 창의 다른 LAST 위젯·LATE 행보다도 뒤 번호를 받도록 2 (기존 번호가 밀리지 않게)
         self.auto_glossary_check.setProperty(ui_codes.LAST, 2)

@@ -26,6 +26,9 @@ except Exception:  # pragma: no cover
 logger = get_logger("glossary")
 
 
+MIN_AUTO_CHUNK = 1000  # 번역 청크 글자수가 이보다 작아도 추출은 이 크기로 나눈다 (작으면 요청 수만 늘고 프롬프트 비용이 커진다)
+
+
 def extract_values(text_length, chunk_size=None, concurrency=None):
     """(분석 청크 수 또는 None=전체, 청크 글자수, 동시 작업 수).
 
@@ -33,7 +36,7 @@ def extract_values(text_length, chunk_size=None, concurrency=None):
     청크 수만 고정하면 청크가 작을 때 분석량이 너무 적고 클 때 비용이 커진다."""
     max_chunks, chunk, conc = default_ai_values(text_length)
     if chunk_size:
-        chunk = max(1, int(chunk_size))
+        chunk = max(MIN_AUTO_CHUNK, int(chunk_size))
         total = max(1, -(-max(0, int(text_length or 0)) // chunk))
         budget = max(1, -(-(DEFAULT_ANALYZE_CHUNKS * DEFAULT_CHUNK_SIZE) // chunk))
         max_chunks = None if total <= budget else budget
