@@ -66,3 +66,16 @@ def test_status_change_follows_filter(app):
 def test_count_label_shows_errors(app):
     w = _session(app)
     assert "오류 1" in w.count_lbl.text()
+
+
+def test_late_card_goes_in_order_with_earlier_logs(app):
+    """작업 현황 목록에 없던 청크가 나중에 카드로 생기면 번호 순서 자리에 넣고, 그 전에 온 로그도 붙인다."""
+    w = cl.ChunkSessionWidget("s", "번역", "t", {})
+    w.set_chunks([{"idx": 1, "source": "a"}, {"idx": 5, "source": "e"}])
+    w.append_chunk_log(3, "건너뜀 로그")
+    w.update_chunk(3, "오류", label="청크 3")
+    order = [w.cards_layout.itemAt(i).widget().idx for i in range(w.cards_layout.count() - 1)]
+    assert order == [1, 3, 5]
+    assert list(w.cards[3]._logs) == ["건너뜀 로그"]
+    w.update_chunk(9, "진행중")
+    assert w.cards_layout.indexOf(w.cards[9]) == w.cards_layout.count() - 2   # 가장 큰 번호는 끝에

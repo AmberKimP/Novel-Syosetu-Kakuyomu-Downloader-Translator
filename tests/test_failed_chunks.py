@@ -220,6 +220,18 @@ def test_persist_chunk_result_clears_failed(app, tmp_path):
     assert cu.read_chunk_cache(str(ai_dir / "2.txt"), SRC[1], strict=True) == "다시 번역"
 
 
+def test_persist_chunk_result_removes_shelved_boundary_file(app, tmp_path):
+    """청크 탭에서 다시 번역하면 화 경계가 틀려 따로 둔 예전 번역('{번호}_boundary.txt')도 지운다."""
+    from UI.trans_view.chunk_log_ui import persist_chunk_result
+    ai_dir = tmp_path / "ai"
+    ai_dir.mkdir()
+    (ai_dir / "2_boundary.txt").write_text("화 경계가 틀린 예전 번역", encoding="utf-8")
+    (ai_dir / "3_boundary.txt").write_text("다른 청크", encoding="utf-8")
+    persist_chunk_result({"ai_dir": str(ai_dir)}, 2, "다시 번역", SRC[1])
+    assert not (ai_dir / "2_boundary.txt").exists()
+    assert (ai_dir / "3_boundary.txt").exists()
+
+
 def test_session_retry_failed_runs_one_at_a_time(app, monkeypatch):
     from UI.trans_view import chunk_log_ui as cl
     w = cl.ChunkSessionWidget("s", "번역", "t", {})

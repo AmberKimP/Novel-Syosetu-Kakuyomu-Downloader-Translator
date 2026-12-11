@@ -11,7 +11,7 @@ from .chunk_utils import (
     clear_pieces,
     _is_stopped, prepare_output_paths, read_chunk_cache, write_chunk_cache, emit_translation_output,
     attach_last_success, previous_failed, update_failed, is_failure_text, too_much_japanese,
-    pieces_dir_of, REASON_CENSOR, REASON_OVERLOAD, REASON_OTHER, REASON_BOUNDARY, CENSOR_MANUAL_STREAK,
+    pieces_dir_of, REASON_CENSOR, REASON_OVERLOAD, REASON_OTHER, REASON_BOUNDARY, CENSOR_MANUAL_STREAK, BOUNDARY_MANUAL_STREAK,
 )
 from .chunk_translator import translate_chunk_safe_async, ChunkFailedError, CensorBlockedError, ServerOverloadError
 from .episode_cache import emit_volumes, clear_plan
@@ -344,28 +344,75 @@ def _use_shelved_chunk(ai_dir, item):
         item.prev_translation = text
 
 
-def _saved_chunk_usable(ai_dir, item):
-    """저장된 청크 파일을 그대로 쓸 수 있는가 (번역 단계의 '이미 저장된 파일 존재 → 건너뜀'과 같은 기준, 로그 없이)."""
+PLAN_CACHE = 'cache'        # 화 캐시로 채운 청크 (번역하지 않음)
+PLAN_REUSE = 'reuse'        # 저장된 청크 파일을 그대로 씀
+PLAN_BOUNDARY = 'boundary'  # 저장된 청크의 화 경계가 원문과 달라 실패 청크로 기록 (다음 실행에서 다시 번역)
+PLAN_TODO = 'todo'          # 이번에 번역을 요청함
+
+
+def _saved_chunk_state(ai_dir, item, work=None, raw=False):
+    """저장된 청크 파일의 쓰임 (번역 단계의 '이미 저장된 파일 존재 → 건너뜀'과 같은 기준, 로그·파일 쓰기 없이).
+    PLAN_REUSE: 그대로 씀, PLAN_BOUNDARY: 화 경계가 틀려 실패 청크로 기록, None: 쓸 수 없어 다시 번역."""
     path = f'{ai_dir}/{item.idx}.txt'
     if not item.check_disk_cache or not os.path.exists(path):
-        return False
+        return None
     src = item.source_text or item.orig_text or ''
+    meta = getattr(item, 'ep_meta', None)
     try:
-        text = strip_new_terms_block(read_chunk_cache(path, src, strict=bool(getattr(item, 'ep_meta', None))))
+        text = fix_marker_lines(strip_new_terms_block(read_chunk_cache(path, src, strict=bool(meta))), raw)
     except Exception:
-        return False
-    return bool(text) and not is_failure_text(text) and not (too_much_japanese(text) and too_much_japanese(src))
+        return None
+    if not text or is_failure_text(text) or (too_much_japanese(text) and too_much_japanese(src)):
+        return None
+    if work is not None and meta:
+        try:
+            if not work.has_all(meta) and _boundary_broken(work.boundary_error(meta, text)):
+                return PLAN_BOUNDARY
+        except Exception:
+            pass
+    return PLAN_REUSE
 
 
-def _log_plan_summary(ai_dir, items, log_callback, check_i, label=''):
+def _plan_chunks(ai_dir, items, work=None, raw=False):
+    """{청크 번호: PLAN_*}: 이번 실행에서 각 청크를 어떻게 처리할지 (번역 계획 로그·작업 현황 목록)."""
+    plan = {}
+    for it in items:
+        if it.pre_translated is not None:
+            plan[it.idx] = PLAN_CACHE
+        else:
+            plan[it.idx] = _saved_chunk_state(ai_dir, it, work, raw) or PLAN_TODO
+    return plan
+
+
+def _log_plan_summary(ai_dir, items, log_callback, check_i, label='', work=None, raw=False, plan=None):
     """실제로 번역을 요청할 청크 수를 알린다: 화 캐시만 보면 예전 버전으로 번역한 작품은 '전부 번역'처럼 보인다."""
     if not log_callback or (check_i and check_i()) or not items:
         return
-    cached = sum(1 for it in items if it.pre_translated is not None)
-    reuse = sum(1 for it in items if it.pre_translated is None and _saved_chunk_usable(ai_dir, it))
-    todo = len(items) - cached - reuse
-    log_callback(f'{label}번역 계획: 청크 {len(items)}개 = 화 캐시 {cached}개 + 저장된 청크 재사용 {reuse}개 '
-                 f'+ 실제 번역 {todo}개')
+    if plan is None:
+        plan = _plan_chunks(ai_dir, items, work, raw)
+    count = {k: sum(1 for v in plan.values() if v == k) for k in (PLAN_CACHE, PLAN_REUSE, PLAN_BOUNDARY, PLAN_TODO)}
+    broken = (f' + 화 경계 불일치 {count[PLAN_BOUNDARY]}개 (실패 청크로 기록, 다음 실행에서 다시 번역)'
+              if count[PLAN_BOUNDARY] else '')
+    log_callback(f'{label}번역 계획: 청크 {len(items)}개 = 화 캐시 {count[PLAN_CACHE]}개 + 저장된 청크 재사용 '
+                 f'{count[PLAN_REUSE]}개{broken} + 실제 번역 {count[PLAN_TODO]}개')
+
+
+def _listed_chunk_callback(chunk_callback, shown, extra):
+    """작업 현황 목록에는 이번 실행에서 처리할 청크만 올린다 (화 캐시·저장된 청크로 끝나는 청크는 빼고).
+    목록에 없는 청크는 '완료' 알림을 버린다. 그래도 진행·오류 알림이 오면(예: 저장 파일을 읽지 못해 번역하게 됨)
+    그때 카드를 만들 수 있게 라벨·원문·메타를 붙여 보낸다.
+    shown: 목록에 올린 카드 번호 set, extra: {카드 번호: 카드에 붙일 필드}."""
+    if chunk_callback is None:
+        return None
+
+    def cb(ev):
+        if isinstance(ev, dict) and ev.get('type') == 'status' and ev.get('idx') not in shown:
+            if ev.get('status') == '완료':
+                return
+            ev = {**extra.get(ev.get('idx'), {}), **ev}
+            shown.add(ev.get('idx'))
+        chunk_callback(ev)
+    return cb
 
 
 def _log_previous_failed(ai_dir, items, log_callback, check_i, label=''):
@@ -430,6 +477,12 @@ def _finish_failed(ai_dir, failed_now, ok_now, log_callback, check_i, label='', 
             f'{label}경고: 청크 {", ".join(map(str, stuck))}은(는) 검열 차단으로 {CENSOR_MANUAL_STREAK}번 이상 연속 실패했습니다. '
             '자동 번역으로는 풀리지 않을 수 있습니다: 청크 탭에서 막힌 부분을 직접 번역·수정하거나, '
             '다른 AI 모델이나 세분화 검열 설정으로 다시 시도해 보세요.')
+    looping = [n for n in nums if state.get(n, ('', 0))[0] == REASON_BOUNDARY and state[n][1] >= BOUNDARY_MANUAL_STREAK]
+    if looping:
+        log_callback(
+            f'{label}경고: 청크 {", ".join(map(str, looping))}은(는) 화 경계 불일치로 {BOUNDARY_MANUAL_STREAK}번 이상 연속 실패했습니다. '
+            '다시 번역해도 화 구분선(+---+)이 맞지 않습니다: 청크 탭에서 번역문의 화 구분선을 원문에 맞게 직접 고치거나, '
+            '다른 AI 모델로 다시 시도해 보세요.')
 
 
 class TranslationItem:
@@ -470,7 +523,8 @@ async def run_translation_batch(
     _write_plan(work, ai_dir, items, log_callback, check_i)
     attach_last_success(items, json_path)
     _log_previous_failed(ai_dir, items, log_callback, check_i)
-    _log_plan_summary(ai_dir, items, log_callback, check_i)
+    plan = _plan_chunks(ai_dir, items, work, raw)
+    _log_plan_summary(ai_dir, items, log_callback, check_i, plan=plan)
     failed_now = {}  # 이번에 실패한 청크 번호 -> 원문
     fail_reasons = {}  # 실패 사유 (검열 차단·서버 혼잡·번역 실패)
     fail_times = {}  # 실패한 시각 (그 뒤 청크 탭 다시하기로 파일이 생겼는지 본다)
@@ -496,6 +550,19 @@ async def run_translation_batch(
     handoff = _Handoff(claude_run, workers)
     if chunk_callback:
         first_w = workers[0] if workers else None
+        cards = [
+            {
+                'idx': it.idx,
+                'label': f'청크 {it.idx} ({ep_label})',
+                'source': it.orig_text or it.source_text or '',
+                'status': '대기중',
+                'result': '',
+            }
+            for it, ep_label in zip(items, episode_range_labels([i.orig_text or i.source_text or '' for i in items], raw=raw))
+        ]
+        # 작업 현황에는 이번에 번역할 청크(+ 화 경계가 틀려 실패로 기록할 저장 청크)만 올린다
+        shown = {it.idx for it in items if plan.get(it.idx) in (PLAN_TODO, PLAN_BOUNDARY)}
+        extra = {c['idx']: {'label': c['label'], 'source': c['source']} for c in cards if c['idx'] not in shown}
         chunk_callback({
             'type': 'init',
             'session_id': session_id or f'trans_{id(items)}',
@@ -514,17 +581,9 @@ async def run_translation_batch(
                 'raw': raw,
                 'dicts': dicts or {},
             },
-            'chunks': [
-                {
-                    'idx': it.idx,
-                    'label': f'청크 {it.idx} ({ep_label})',
-                    'source': it.orig_text or it.source_text or '',
-                    'status': '완료' if it.pre_translated is not None else '대기중',
-                    'result': it.pre_translated or '',
-                }
-                for it, ep_label in zip(items, episode_range_labels([i.orig_text or i.source_text or '' for i in items], raw=raw))
-            ],
+            'chunks': [c for c in cards if c['idx'] in shown],
         })
+        chunk_callback = _listed_chunk_callback(chunk_callback, shown, extra)
 
     async def process_item(pos, item, worker):
         nonlocal completed_count, ignored
@@ -911,6 +970,8 @@ async def run_multi_translation_batch(
     first_tb = workers[0].thinking_budget if workers else None
 
     unified_chunks = []
+    shown_cards = set()   # 작업 현황에 올린 카드 번호
+    hidden_cards = {}     # 올리지 않은 카드 번호 -> 나중에 카드를 만들 때 붙일 필드
     batch_targets = []
     global_idx = 0
     collectors = {}  # 작품명 -> 새 용어 수집기
@@ -924,7 +985,8 @@ async def run_multi_translation_batch(
         _write_plan(job.work, ai_dir, job.items, log_callback, check_i, label=f'[{job.title}] ')
         attach_last_success(job.items, job.json_path)
         _log_previous_failed(ai_dir, job.items, log_callback, check_i, label=f'[{job.title}] ')
-        _log_plan_summary(ai_dir, job.items, log_callback, check_i, label=f'[{job.title}] ')
+        job_plan = _plan_chunks(ai_dir, job.items, job.work, job.raw)
+        _log_plan_summary(ai_dir, job.items, log_callback, check_i, label=f'[{job.title}] ', plan=job_plan)
         # 같은 작품명의 파일들은 수집기(작업 용어집)를 하나로 공유한다
         if job.glossary_title and job.glossary_title in collectors:
             job.term_collector = collectors[job.glossary_title]
@@ -953,19 +1015,25 @@ async def run_multi_translation_batch(
         for pos, item in enumerate(job.items):
             global_idx += 1
             item.global_idx = global_idx
-            unified_chunks.append({
+            card = {
                 'idx': global_idx,
                 'label': f'[{job.title}] {item.idx}/{job_total} ({job_ep_labels[pos]})',
                 'source': item.orig_text or item.source_text or '',
-                'status': '완료' if item.pre_translated is not None else '대기중',
-                'result': item.pre_translated or '',
+                'status': '대기중',
+                'result': '',
                 'meta': {
                     'ai_dir': ai_dir,
                     'json_path': job.json_path,
                     'local_idx': item.idx,
                     'retry_config': job_retry_config,
                 },
-            })
+            }
+            # 작업 현황에는 이번에 번역할 청크(+ 화 경계가 틀려 실패로 기록할 저장 청크)만 올린다
+            if job_plan.get(item.idx) in (PLAN_TODO, PLAN_BOUNDARY):
+                unified_chunks.append(card)
+                shown_cards.add(global_idx)
+            else:
+                hidden_cards[global_idx] = {k: card[k] for k in ('label', 'source', 'meta')}
             await queue.put((job, pos, item))
 
     if chunk_callback:
@@ -991,6 +1059,7 @@ async def run_multi_translation_batch(
             },
             'chunks': unified_chunks,
         })
+        chunk_callback = _listed_chunk_callback(chunk_callback, shown_cards, hidden_cards)
 
     async def finalize_job(job):
         async with finalize_lock:

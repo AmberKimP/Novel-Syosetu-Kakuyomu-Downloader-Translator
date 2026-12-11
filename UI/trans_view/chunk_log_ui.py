@@ -70,6 +70,10 @@ def persist_chunk_result(session_context: Dict[str, Any], idx: int, new_text: st
         except Exception:
             pass
         clear_failed_chunk(ai_dir, local_idx)
+        try:   # 화 경계가 틀려 따로 둔 예전 번역: 새 결과로 바꿨으니 필요 없다
+            os.remove(os.path.join(ai_dir, f"{local_idx}_boundary.txt"))
+        except OSError:
+            pass
 
     json_path = chunk_meta.get("json_path") or session_context.get("json_path")
     if json_path and os.path.isfile(json_path):
@@ -580,6 +584,7 @@ class ChunkSessionWidget(QWidget):
         self.session_context = dict(session_context or {})
         self.cards: Dict[int, ChunkCardWidget] = {}
         self._chunk_labels: Dict[int, str] = {}
+        self._pending_logs: Dict[int, List[str]] = {}   # 아직 카드가 없는 청크의 로그 (update_chunk 에서 붙인다)
         self._retry_workers: Dict[int, ChunkRetryWorker] = {}
         self._epub_worker: Optional[EpubRebuildWorker] = None
         self._failed_queue: List[int] = []  # '실패 청크 재번역': 차례로 다시 번역할 청크 번호
@@ -704,6 +709,7 @@ class ChunkSessionWidget(QWidget):
         self.cards.clear()
         chunk_metas = {}
         self._chunk_labels.clear()
+        self._pending_logs.clear()
 
         for ch in chunks:
             idx = int(ch.get("idx", 0))
@@ -737,8 +743,15 @@ class ChunkSessionWidget(QWidget):
                 result_text=result_text or "",
                 label=label or self._chunk_labels.get(idx, ""),
             )
+            # 목록에 없던 청크가 나중에 생기면 번호 순서 자리에 넣는다 (맨 끝이 아니라)
+            pos = self.cards_layout.count() - 1
+            later = [i for i in self.cards if i > idx]
+            if later:
+                pos = self.cards_layout.indexOf(self.cards[min(later)])
             self.cards[idx] = card
-            self.cards_layout.insertWidget(self.cards_layout.count() - 1, card)
+            self.cards_layout.insertWidget(pos, card)
+            for html_line in self._pending_logs.pop(idx, []):   # 카드가 생기기 전에 온 이 청크의 로그
+                card.append_log(html_line)
         else:
             if source_text is not None:
                 card.source_text = source_text
@@ -750,6 +763,11 @@ class ChunkSessionWidget(QWidget):
         card = self.cards.get(idx)
         if card is not None:
             card.append_log(formatted_html)
+        elif idx > 0:
+            # 작업 현황 목록에 없는 청크 (화 캐시·저장된 청크): 나중에 카드가 생기면 붙인다. 대부분 생기지 않으니 조금만 둔다
+            pending = self._pending_logs.setdefault(idx, [])
+            if len(pending) < 20:
+                pending.append(formatted_html)
 
     def _append_plain_chunk_log(self, idx: int, text: str):
         safe = html.escape(str(text)).replace("\n", "<br>")
@@ -1033,6 +1051,8 @@ class ChunkBoardWidget(QWidget):
         if etype == "status":
             idx = int(event.get("idx", 0))
             if idx > 0:
+                if event.get("meta"):   # 목록에 없던 청크가 나중에 카드로 생길 때 (여러 파일 번역의 청크 폴더·번호)
+                    widget.session_context.setdefault("chunk_metas", {})[idx] = event["meta"]
                 widget.update_chunk(
                     idx=idx,
                     status=str(event.get("status") or "대기중"),

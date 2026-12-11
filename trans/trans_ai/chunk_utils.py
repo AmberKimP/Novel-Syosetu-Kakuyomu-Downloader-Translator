@@ -86,6 +86,7 @@ REASON_OVERLOAD = '서버 혼잡'
 REASON_OTHER = '번역 실패'
 REASON_BOUNDARY = '화 경계 불일치'   # 번역문의 화 구분선이 원문과 다르다: 다시 번역해야 화 캐시·권 나누기가 맞는다
 CENSOR_MANUAL_STREAK = 3   # 검열 차단이 이만큼 연속되면 자동 번역으로는 풀리지 않는 것으로 보고 수동 확인을 권한다
+BOUNDARY_MANUAL_STREAK = 3   # 화 경계가 이만큼 연속으로 틀리면 다시 번역해도 맞추기 어려운 것으로 보고 수동 확인을 권한다
 
 
 def _read_failed_file(ai_dir):

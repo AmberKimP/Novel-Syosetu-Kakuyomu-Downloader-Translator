@@ -318,6 +318,34 @@ def test_saved_chunk_with_missing_marker_is_registered_failed(env, monkeypatch):
     assert 1 in chunk_utils.load_failed(ai_dir) and os.path.exists(os.path.join(ai_dir, '1_boundary.txt'))
 
 
+def test_boundary_failure_streak_warns(env, monkeypatch):
+    """화 경계가 실행마다 계속 틀리면 '여러 번 연속 실패' 경고를 띄운다 (검열 차단 경고와 같은 방식)."""
+    _translate_with(monkeypatch, lambda t: t.replace('\n+---+\n', '\n'))
+    warn = f'화 경계 불일치로 {chunk_utils.BOUNDARY_MANUAL_STREAK}번 이상 연속 실패'
+    for n in range(1, chunk_utils.BOUNDARY_MANUAL_STREAK + 1):
+        logs = []
+        _run(_novel(1, 3), logs=logs)
+        ai_dir = nt.prepare_output_paths('作品A_1 ~ 3', 5000)[2]
+        assert chunk_utils.load_failed_reasons(ai_dir)[1] == (chunk_utils.REASON_BOUNDARY, n)
+        assert any(warn in l for l in logs) == (n == chunk_utils.BOUNDARY_MANUAL_STREAK)
+
+
+def test_plan_summary_counts_broken_saved_chunk_separately(env):
+    """번역 계획 로그: 화 경계가 틀린 저장 청크는 '저장된 청크 재사용'이 아니라 '화 경계 불일치'로 센다."""
+    assert _run(_novel(1, 3))
+    ai_dir = nt.prepare_output_paths('作品A_1 ~ 3', 5000)[2]
+    path = os.path.join(ai_dir, '1.txt')
+    with open(path, encoding='utf-8') as f:
+        text = f.read()
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(text.replace('\n+---+\n', '\n', 1))
+    logs = []
+    _run(_novel(1, 3), key="work:test:fresh", logs=logs)
+    plan = [l for l in logs if '번역 계획' in l]
+    assert plan and '저장된 청크 재사용 0개' in plan[0] and '화 경계 불일치 1개' in plan[0]
+    assert '실제 번역 0개' in plan[0]
+
+
 def test_saved_chunk_with_comma_marker_is_repaired_on_disk(env):
     assert _run(_novel(1, 3))
     ai_dir = nt.prepare_output_paths('作品A_1 ~ 3', 5000)[2]

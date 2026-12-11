@@ -288,6 +288,51 @@ def test_plan_summary_counts_reusable_chunks(tmp_path):
     assert logs == ["번역 계획: 청크 4개 = 화 캐시 1개 + 저장된 청크 재사용 1개 + 실제 번역 2개"]
 
 
+class _W:
+    model_name = "fake"; rpm = 60; temperature = 0.1; br_start = 0; isno_x = True
+    thinking_budget = None; ai_target = int(AiTarget.OLLAMA); max_concurrent = 1
+    semaphore = None; rate_limiter = _RL()
+
+
+def test_chunk_board_lists_only_chunks_this_run_translates(monkeypatch, tmp_path):
+    """10번 창 작업 현황: 화 캐시·저장된 청크로 끝나는 청크는 목록에 넣지 않고 이번에 번역할 청크만 올린다."""
+    ai_dir = tmp_path / "ai"
+    ai_dir.mkdir()
+    monkeypatch.setattr(pipeline, "prepare_output_paths", lambda t, m: (str(tmp_path), "s", str(ai_dir)))
+    src = {1: "原文一。\n", 2: "原文二。\n", 3: "原文三。\n"}
+    cu.write_chunk_cache(f"{ai_dir}/2.txt", "저장된 번역 둘", src[2])
+
+    async def fake_translate(chunk, **kw):
+        return "새 번역", None, False
+    monkeypatch.setattr(pipeline, "translate_chunk_safe_async", fake_translate)
+    items = [pipeline.TranslationItem(1, orig_text=src[1], pre_translated="화 캐시 번역"),
+             pipeline.TranslationItem(2, src[2], check_disk_cache=True),
+             pipeline.TranslationItem(3, src[3], check_disk_cache=True)]
+    events = []
+    asyncio.run(pipeline.run_translation_batch(
+        items, [_W()], "t", 5000, str(tmp_path / "save.json"), "t", chunk_callback=events.append))
+    init = [e for e in events if e["type"] == "init"]
+    assert [c["idx"] for c in init[0]["chunks"]] == [3]
+    assert {e["idx"] for e in events if e["type"] == "status"} == {3}
+
+
+def test_unlisted_chunk_card_is_created_with_label_on_progress():
+    """목록에 없던 청크가 실제로 번역되면(저장 파일을 못 읽음 등) 라벨·원문·메타를 붙여 카드를 만든다. '완료'만 오면 버린다."""
+    sent = []
+    shown = {3}
+    cb = pipeline._listed_chunk_callback(sent.append, shown,
+                                         {1: {"label": "청크 1", "source": "原文", "meta": {"local_idx": 1}},
+                                          2: {"label": "청크 2", "source": "原文二"}})
+    cb({"type": "status", "idx": 2, "status": "완료"})
+    cb({"type": "status", "idx": 1, "status": "진행중"})
+    cb({"type": "status", "idx": 1, "status": "완료"})
+    cb({"type": "status", "idx": 3, "status": "완료"})
+    assert sent == [{"type": "status", "idx": 1, "status": "진행중", "label": "청크 1", "source": "原文",
+                     "meta": {"local_idx": 1}},
+                    {"type": "status", "idx": 1, "status": "완료"},
+                    {"type": "status", "idx": 3, "status": "완료"}]
+
+
 
 def test_chunk_log_ui_reads_new_chunk_tag():
     """실패 줄의 청크 표시가 '[27번 청크 (번역 로그 번호 72)]'로 바뀌어도 청크 카드(전체 번호 72)를 찾는다."""

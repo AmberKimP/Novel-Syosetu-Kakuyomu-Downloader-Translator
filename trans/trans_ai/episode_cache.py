@@ -216,17 +216,28 @@ class WorkCache:
             return '화 정보 없음'
         if len(eps) == 1:
             return '' if self.put(eps[0]['k'], text) else (_unusable_reason(_normalize(text, self.raw)) or '저장 실패')
+        why = self.boundary_error(meta, text)
+        if why:
+            return why
         segs = _segments(text, self.raw)
-        if len(segs) != len(eps):
-            return f'화 경계가 원문과 다름 (원문 {len(eps)}화, 번역 {len(segs)}화)'
-        if _has_marker(segs[0], self.raw) != bool(eps[0].get('m')):
-            return '화 경계가 원문과 다름 (첫 화 구분선 위치)'
         bad = []
         for e, seg in zip(eps, segs):
             if not self.put(e['k'], seg):
                 bad.append(_unusable_reason(_normalize(seg, self.raw)) or '저장 실패')
         if bad:
             return f'{len(eps)}화 중 {len(bad)}화 제외 ({bad[0]})'
+        return ''
+
+    def boundary_error(self, meta, text):
+        """번역문의 화 구분선이 원문과 다른 이유 ('' = 맞음·검사할 것 없음). 화 캐시에 쓰지 않는다 (번역 계획 집계용)."""
+        eps = (meta or {}).get('eps') or []
+        if len(eps) < 2 or not (text or '').strip():
+            return ''
+        segs = _segments(text, self.raw)
+        if len(segs) != len(eps):
+            return f'화 경계가 원문과 다름 (원문 {len(eps)}화, 번역 {len(segs)}화)'
+        if _has_marker(segs[0], self.raw) != bool(eps[0].get('m')):
+            return '화 경계가 원문과 다름 (첫 화 구분선 위치)'
         return ''
 
     def has_all(self, meta):
