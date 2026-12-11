@@ -34,6 +34,8 @@ _COMMON_GLOSSARY_STOPWORDS = {
 
 _RE_COUNTER_ONLY = re.compile(r"^\d+[人つ個回階分秒時間年月日本枚匹頭冊本円歳番目度]+$")
 _RE_SOURCE_FORBIDDEN_CHARS = re.compile(r"[\r\n。、「」『』！？!?]")
+# 단어 첫 글자로 올 수 없는 글자: 작은 가나, 장음, 탁점·반탁점
+_FRAGMENT_START_CHARS = set("ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿーｰ゛゜ｧｨｩｪｫｬｭｮｯ")
 
 _CATEGORY_PRIORITY = {
     "일반": 0,
@@ -236,7 +238,12 @@ def _is_valid_source_term(source, normalized_chunk=None):
         return False
     if source in _COMMON_GLOSSARY_STOPWORDS:
         return False
-    if len(source) == 1 and not _is_kanji_char(ord(source[0])):
+    # 한 글자 원어는 받지 않는다: '雪(유키)'·'春(하루)'처럼 일반 단어로도 쓰여, 그 글자가 나오는 거의 모든 청크에
+    # 이름으로 번역하라는 지시가 붙는다 (2026-12-11 로그: 市→오이치, 雪→유키 등 41개)
+    if len(source) == 1:
+        return False
+    # 작은 가나·장음으로 시작하는 원어는 단어의 조각이다 (예: 'レッド'에서 잘린 'ッド')
+    if source[0] in _FRAGMENT_START_CHARS:
         return False
     if _RE_SOURCE_FORBIDDEN_CHARS.search(source):
         return False
@@ -362,6 +369,22 @@ def _is_blocked_by_safety(response=None, exception=None) -> bool:
     return False
 
 
+GLOSSARY_HALF_MIN_CHARS = 1000   # 이보다 짧은 청크는 검열돼도 나누지 않는다
+
+
+def _split_in_half(text):
+    """줄 경계에서 반으로 나눈다. 너무 짧거나 줄이 하나뿐이면 None."""
+    if not text or len(text) < GLOSSARY_HALF_MIN_CHARS:
+        return None
+    mid = len(text) // 2
+    cut = text.rfind("\n", 0, mid)
+    if cut <= 0:
+        cut = text.find("\n", mid)
+    if cut <= 0 or cut >= len(text) - 1:
+        return None
+    return text[:cut + 1], text[cut + 1:]
+
+
 async def _call_chunk_api_once(
     chunk_text,
     chunk_idx,
@@ -406,7 +429,7 @@ async def _call_chunk_api_once(
 
             if _is_blocked_by_safety(response=response):
                 if log_callback:
-                    log_callback(f"{prefix} 안전 검열에 의해 차단됨 -> 영구 포기")
+                    log_callback(f"{prefix} 안전 검열에 의해 차단됨")
                 return False, None, True
 
             if not response or not response.text:
@@ -418,7 +441,7 @@ async def _call_chunk_api_once(
         except Exception as e:
             if _is_blocked_by_safety(exception=e):
                 if log_callback:
-                    log_callback(f"{prefix} 검열 예외 감지 ({e}) -> 영구 포기")
+                    log_callback(f"{prefix} 검열 예외 감지 ({e})")
                 return False, None, True
 
             if await _rotate_on_key_error(e, target, api_key, route, session_id, log_callback, prefix):
@@ -536,6 +559,37 @@ async def _extract_glossary_body(
 
         semaphore = asyncio.Semaphore(concurrency_value)
 
+        async def _retry_censored_halves(idx, chunk_text):
+            """검열된 청크를 줄 경계에서 반으로 나눠 다시 추출한다.
+
+            반환: 합친 결과 dict / None(나눌 수 없거나 두 조각 모두 검열) / 'retry'(일시 오류·키 없음: 다음 라운드에 다시)."""
+            nonlocal no_key
+            halves = _split_in_half(chunk_text)
+            if halves is None:
+                return None
+            if log_callback:
+                log_callback(f"[용어집 {idx}/{total_chunks}] 반으로 나눠 다시 시도합니다")
+            merged, any_ok = {}, False
+            for tag, half in zip("ab", halves):
+                if no_key or (check and check()):
+                    return 'retry'
+                try:
+                    ok, parsed, censored = await _call_chunk_api_once(
+                        chunk_text=half, chunk_idx=f"{idx}{tag}", total_chunks=total_chunks,
+                        rate_limiter=rate_limiter, log_callback=log_callback, model=resolved_model,
+                        ai_target=target, session_id=session_id, check=check, concurrency=concurrency_value,
+                    )
+                except _NoUsableKey:
+                    no_key = True
+                    return 'retry'
+                if ok and parsed is not None:
+                    any_ok = True
+                    for src, val in parsed.items():
+                        merged.setdefault(src, val)
+                elif not censored:
+                    return 'retry'   # 검열이 아닌 일시 오류: 이 청크를 통째로 다음 라운드에 다시 보낸다
+            return merged if any_ok else None
+
         async def _run_one(idx, chunk_text):
             # 반환: None(미실행/검열 포기), (True, parsed), (False, None)
             nonlocal no_key
@@ -567,8 +621,18 @@ async def _extract_glossary_body(
                     return None
 
                 if is_censored:
-                    censored_chunks.append(idx)
-                    return None
+                    # 검열은 청크 일부 때문인 경우가 많다: 반으로 나눠 한 번 더 보낸다 (나눈 조각이 또 막히면 그 조각만 버린다)
+                    parsed_dict = await _retry_censored_halves(idx, chunk_text)
+                    if parsed_dict == 'retry':
+                        if chunk_callback:
+                            chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": idx, "status": "오류", "result": ""})
+                        return None if no_key else (False, None)
+                    if parsed_dict is None:
+                        if log_callback:
+                            log_callback(f"[용어집 {idx}/{total_chunks}] 검열로 차단되어 이 청크는 건너뜁니다")
+                        censored_chunks.append(idx)
+                        return None
+                    success = True
 
                 if success and parsed_dict is not None:
                     if chunk_callback:

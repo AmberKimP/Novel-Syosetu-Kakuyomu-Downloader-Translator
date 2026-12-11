@@ -76,7 +76,8 @@ def test_parse_choice():
     assert term_conflicts.parse_choice("모르겠음") is None
 
 
-def test_settle_retranslates_this_and_earlier_chunks(col, monkeypatch):
+def test_settle_fixes_names_in_earlier_chunks(col, monkeypatch):
+    """뒤 청크의 이름이 맞으면 용어집을 바꾸고, 앞 청크는 다시 번역하지 않고 이름만 고쳐 저장한다."""
     col.offer([("アルベルト", "알베르트")], SRC1, chunk_key=1)
     col.offer([("アルベルト", "알버트")], SRC2, chunk_key=2)
 
@@ -85,20 +86,31 @@ def test_settle_retranslates_this_and_earlier_chunks(col, monkeypatch):
     monkeypatch.setattr(term_conflicts, "ai_judge", judge)
     it1 = types.SimpleNamespace(idx=1, source_text=SRC1, orig_text=SRC1)
     it2 = types.SimpleNamespace(idx=2, source_text=SRC2, orig_text=SRC2)
-    redone, saved = [], {}
-
-    async def again(it):
-        redone.append(it.idx)
-        return f"{col.current('アルベルト')} 다시 번역"
+    saved = {}
 
     async def save(p, it, text):
         saved[p] = text
     worker = types.SimpleNamespace(model_name="m", ai_target=0)
     out = asyncio.run(pipeline._settle_term_conflicts(
-        col, 2, it2, "알버트는 웃었다.", worker, "s", again,
+        col, 2, it2, "알버트는 웃었다.", worker, "s",
         lambda: [(0, it1, 1, "용사 알베르트는 검을 뽑았다.")], save, None, None, None))
     assert out == "알버트는 웃었다."          # 이 청크는 맞는 이름: 그대로
-    assert redone == [1] and saved == {0: "알버트 다시 번역"}
+    assert saved == {0: "용사 알버트는 검을 뽑았다."}
+
+
+def test_later_wrong_name_is_fixed_in_text(col, monkeypatch):
+    """뒤 청크의 이름이 틀리면 그 청크 번역문의 이름을 바꾼다 (조사도 받침에 맞게)."""
+    col.offer([("アルベルト", "알베르트")], SRC1, chunk_key=1)
+    col.offer([("アルベルト", "알버트")], SRC2, chunk_key=2)
+
+    async def judge(*a, **k):
+        return "existing"
+    monkeypatch.setattr(term_conflicts, "ai_judge", judge)
+    it2 = types.SimpleNamespace(idx=2, source_text=SRC2, orig_text=SRC2)
+    worker = types.SimpleNamespace(model_name="m", ai_target=0)
+    out = asyncio.run(pipeline._settle_term_conflicts(
+        col, 2, it2, "알버트는 웃었다. 알버트가 말했다.", worker, "s", lambda: [], None, None, None, None))
+    assert out == "알베르트는 웃었다. 알베르트가 말했다."
 
 
 def test_contains_name_ignores_longer_names_and_prefixed_words():
@@ -138,52 +150,33 @@ def test_replace_does_not_touch_user_edit_in_saved_glossary(col, monkeypatch):
     assert saved["작품"]["アルベルト"] == "사용자이름"
 
 
-def _settle(col, key, item, text, again, done, save, check=None):
+def _settle(col, key, item, text, done, save, check=None):
     worker = types.SimpleNamespace(model_name="m", ai_target=0)
-    return pipeline._settle_term_conflicts(col, key, item, text, worker, "s", again, done, save, None, check, None)
+    return pipeline._settle_term_conflicts(col, key, item, text, worker, "s", done, save, None, check, None)
 
 
 def test_chunk_still_translating_during_replace_fixes_itself(col, monkeypatch):
-    """옛 이름으로 번역하던 청크(용어집이 바뀔 때 아직 번역 중)는 끝날 때 스스로 다시 번역한다."""
+    """옛 이름으로 번역하던 청크(용어집이 바뀔 때 아직 번역 중)는 끝날 때 스스로 이름을 고친다."""
     monkeypatch.setattr(col, "_schedule_persist", lambda: None)
     col.offer([("アルベルト", "알베르트")], SRC1, chunk_key=1)
     col.replace("アルベルト", "알베르트", "알버트")   # 청크 3이 번역 중일 때 다른 청크가 고쳤다
     it3 = types.SimpleNamespace(idx=3, source_text=SRC2, orig_text=SRC2)
-    redone = []
-
-    async def again(it):
-        redone.append(it.idx)
-        return "알버트는 웃었다."
 
     async def save(*a):
         raise AssertionError
-    out = asyncio.run(_settle(col, 3, it3, "알베르트는 웃었다.", again, lambda: [], save))
-    assert redone == [3] and out == "알버트는 웃었다."
+    out = asyncio.run(_settle(col, 3, it3, "알베르트는 웃었다.", lambda: [], save))
+    assert out == "알버트는 웃었다."
 
 
-def test_same_chunk_not_retranslated_twice_at_once(col, monkeypatch):
-    monkeypatch.setattr(col, "_schedule_persist", lambda: None)
-    col.offer([("アルベルト", "알베르트")], SRC1, chunk_key=1)
-    col.offer([("アルベルト", "알버트")], SRC2, chunk_key=2)
-    async def judge(*a, **k):
-        return "proposed"
-    monkeypatch.setattr(term_conflicts, "ai_judge", judge)
-    it1 = types.SimpleNamespace(idx=1, source_text=SRC1, orig_text=SRC1)
-    it2 = types.SimpleNamespace(idx=2, source_text=SRC2, orig_text=SRC2)
-    assert col.claim_retranslate(1)   # 다른 청크가 이미 청크 1을 다시 번역하고 있다
-    redone = []
-
-    async def again(it):
-        redone.append(it.idx)
-        return "x"
-
-    async def save(*a):
-        pass
-    asyncio.run(_settle(col, 2, it2, "알버트는 웃었다.", again,
-                        lambda: [(0, it1, 1, "용사 알베르트는 검을 뽑았다.")], save))
-    assert redone == []
-    col.release_retranslate(1)
-    assert col.claim_retranslate(1)
+def test_fix_names_particles_and_longer_names():
+    fix = [("レオン", "레온", "레오")]
+    assert term_conflicts.fix_names("레온이 웃었다. 레온을 봤다.", fix) == "레오가 웃었다. 레오를 봤다."
+    assert term_conflicts.fix_names("레온하르트와 레온은", fix, {"레온하르트"}) == "레온하르트와 레오는"
+    assert term_conflicts.fix_names("카레온이 왔다.", fix) == "카레온이 왔다."           # 다른 단어
+    assert term_conflicts.fix_names("레온이야!", fix) == "레오야!"
+    assert term_conflicts.fix_names("카레온이 왔다. 레온토가 왔다.", fix) == "카레온이 왔다. 레온토가 왔다."   # 다른 이름의 일부
+    assert term_conflicts.fix_names("레온에게", fix) == "레오에게"
+    assert term_conflicts.fix_names("카와사이로", [("川崎", "카와사이", "카와사킨")]) == "카와사킨으로"
 
 
 def test_stop_skips_judge_and_retranslation(col):
@@ -228,38 +221,18 @@ def test_parse_choice_both_letters_is_undecided():
     assert term_conflicts.parse_choice("A보다 B가 맞습니다") is None
 
 
-def test_replace_during_retranslation_translates_once_more(col, monkeypatch):
-    monkeypatch.setattr(col, "_schedule_persist", lambda: None)
-    col.offer([("アルベルト", "알베르트")], SRC1, chunk_key=1)
-    col.offer([("アルベルト", "알버트")], SRC2, chunk_key=2)
-
-    async def judge(*a, **k):
-        return "existing"
-    monkeypatch.setattr(term_conflicts, "ai_judge", judge)
-    it2 = types.SimpleNamespace(idx=2, source_text=SRC2, orig_text=SRC2)
-    outs = []
-
-    async def again(it):
-        name = col.current("アルベルト")
-        if not outs:   # 첫 다시 번역 도중 다른 청크가 이름을 고쳤다
-            col.replace("アルベルト", "알베르트", "앨버트")
-        outs.append(name)
-        return f"{name}는 웃었다."
-
-    async def save(*a):
-        pass
-    out = asyncio.run(_settle(col, 2, it2, "알버트는 웃었다.", again, lambda: [], save))
-    assert outs == ["알베르트", "앨버트"] and out == "앨버트는 웃었다."
-
-
-def test_name_changed_back_does_not_retranslate_correct_chunks(col, monkeypatch):
+def test_name_changed_back_does_not_touch_correct_chunks(col, monkeypatch):
     monkeypatch.setattr(col, "_schedule_persist", lambda: None)
     col.offer([("アルベルト", "알베르트")], SRC1, chunk_key=1)
     col.replace("アルベルト", "알베르트", "알버트")
     col.replace("アルベルト", "알버트", "알베르트")   # 다시 원래 이름으로
     it3 = types.SimpleNamespace(idx=3, source_text=SRC2, orig_text=SRC2)
-
-    async def again(it):
-        raise AssertionError("다시 번역하면 안 됨")
-    out = asyncio.run(_settle(col, 3, it3, "알베르트는 웃었다.", again, lambda: [], None))
+    out = asyncio.run(_settle(col, 3, it3, "알베르트는 웃었다.", lambda: [], None))
     assert out == "알베르트는 웃었다."
+
+
+def test_fix_names_chained_particles():
+    fix = [("レオン", "레온", "유나")]
+    for src, want in [("레온님이 왔다", "유나님이 왔다"), ("레온씨가 왔다", "유나씨가 왔다"),
+                      ("레온이었다", "유나였다"), ("레온아!", "유나야!"), ("레온하고 갔다", "유나하고 갔다")]:
+        assert term_conflicts.fix_names(src, fix) == want

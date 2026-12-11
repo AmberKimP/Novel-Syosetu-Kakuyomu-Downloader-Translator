@@ -276,8 +276,24 @@ def strip_new_terms_block(text):
     return split_new_terms(text)[0]
 
 
-def filter_new_terms(pairs, source_text, glossary, limit=MAX_TERMS_PER_CHUNK):
-    """원문에 실제로 있고, 용어집에 없고, 기존 검증기를 통과한 용어만 최대 limit개 고른다."""
+def _part_mismatch(src, tgt, known, source_text=''):
+    """src 가 다른 용어의 일부이거나(大志 ⊂ 川崎大志) 다른 용어를 품는데 번역은 그렇지 않은가 (다이시 ⊄ 카와사키 타이시).
+    반환: 어긋나는 (원어, 번역) 또는 None. 한 글자 원어는 보지 않는다 (市 같은 키가 모든 단어를 막지 않게)."""
+    t = tgt.replace(' ', '')
+    for o_src, o_tgt in known.items():
+        # 이 청크 원문에 함께 나온 용어만 본다 (リン과 무관한 リンゴ 같은 일반 단어가 새 이름을 막지 않게)
+        if o_src == src or len(o_src) < 2 or o_src not in source_text:
+            continue
+        o_t = str(o_tgt).replace(' ', '')
+        if (src in o_src and t not in o_t) or (o_src in src and o_t not in t):
+            return o_src, o_tgt
+    return None
+
+
+def filter_new_terms(pairs, source_text, glossary, limit=MAX_TERMS_PER_CHUNK, rejected=None):
+    """원문에 실제로 있고, 용어집에 없고, 기존 검증기를 통과한 용어만 최대 limit개 고른다.
+
+    rejected: 리스트를 주면 다른 용어와 이름 일부가 어긋나 받지 않은 [(원어, 번역, 어긋난 원어, 그 번역)]을 담는다."""
     source_text = source_text or ''
     glossary = glossary or {}
     normalized = re.sub(r'\s+', '', source_text)
@@ -293,6 +309,11 @@ def filter_new_terms(pairs, source_text, glossary, limit=MAX_TERMS_PER_CHUNK):
         if src not in source_text:
             continue
         if not _is_valid_source_term(src, normalized) or not _is_valid_target_term(src, tgt):
+            continue
+        clash = _part_mismatch(src, tgt, {**glossary, **accepted}, source_text)
+        if clash:
+            if rejected is not None:
+                rejected.append((src, tgt) + clash)
             continue
         accepted[src] = tgt
     return accepted
@@ -367,7 +388,7 @@ class NewTermCollector:
         self._conflicts = {}            # 청크 번호 -> [(원어, 지금 용어집 번역, 그 청크가 보고한 번역)]
         self._replaced = []             # 이번 실행에서 바꾼 [(원어, 틀린 번역, 맞는 번역)]: 아직 번역 중이던 청크가 스스로 검사한다
         self._unsaved_replace = {}      # 저장 용어집에서 바꿀 원어 -> (틀린 번역, 맞는 번역): persist가 쓴다
-        self._retranslating = set()     # 지금 다시 번역 중인 청크 번호 (두 청크가 같은 청크를 함께 다시 번역하지 않게)
+        self._settled = set()           # 이번 실행에서 AI 비교로 이미 정한 원어: 다시 묻지 않는다 (판정이 뒤집혀 재번역이 반복되지 않게)
 
     def _log(self, msg, force=False):
         if not self.log_callback:
@@ -392,13 +413,18 @@ class NewTermCollector:
         with self._lock:
             if chunk_key is not None:
                 self._record_conflicts(pairs, source_text, chunk_key)
-            accepted = filter_new_terms(pairs, source_text, self._dicts)
+            rejected = []
+            accepted = filter_new_terms(pairs, source_text, self._dicts, rejected=rejected)
+            same = {src: [o for o, v in self._dicts.items() if v == tgt and o != src] for src, tgt in accepted.items()}
             self._dicts.update(accepted)
             self.added.update(accepted)
             self._unsaved.update(accepted)
         suffix = f' ({chunk_label})' if chunk_label else ''
         for src, tgt in accepted.items():
-            self._log(f'[새 용어] {src} → {tgt}{suffix}')
+            dup = f' (경고: {", ".join(same[src])}도 같은 번역)' if same.get(src) else ''
+            self._log(f'[새 용어] {src} → {tgt}{suffix}{dup}')
+        for src, tgt, o_src, o_tgt in rejected:
+            self._log(f'[새 용어] {src} → {tgt} 받지 않음: {o_src} → {o_tgt}와 이름 일부가 맞지 않습니다{suffix}')
         if accepted and time.monotonic() - self._last_persist >= PERSIST_INTERVAL_SEC:
             self._schedule_persist()
         return accepted
@@ -425,6 +451,15 @@ class NewTermCollector:
         """번역 전부터 용어집에 있던 용어인가 (사용자 용어집: 자동으로 바꾸지 않는다)."""
         return src in self._base
 
+    def is_settled(self, src):
+        """이번 실행에서 이미 AI 비교로 정한 원어인가 (정한 이름을 유지한다)."""
+        with self._lock:
+            return src in self._settled
+
+    def settle(self, src):
+        with self._lock:
+            self._settled.add(src)
+
     def current(self, src):
         with self._lock:
             return self._dicts.get(src)
@@ -432,7 +467,7 @@ class NewTermCollector:
     def replace(self, src, old, new):
         """이번 실행에 추가된 용어의 번역을 바꾼다 (지금 값이 old 일 때만). 저장 용어집은 persist가 같은 조건으로 바꾼다."""
         with self._lock:
-            if src in self._base or self._dicts.get(src) != old:
+            if src in self._base or src in self._settled or self._dicts.get(src) != old:
                 return False
             self._dicts[src] = new
             self.added[src] = new
@@ -451,18 +486,6 @@ class NewTermCollector:
     def known_targets(self):
         with self._lock:
             return set(self._dicts.values())
-
-    def claim_retranslate(self, chunk_key):
-        """chunk_key 를 다시 번역해도 되면(아무도 다시 번역하고 있지 않으면) 표시하고 True."""
-        with self._lock:
-            if chunk_key in self._retranslating:
-                return False
-            self._retranslating.add(chunk_key)
-            return True
-
-    def release_retranslate(self, chunk_key):
-        with self._lock:
-            self._retranslating.discard(chunk_key)
 
     def _schedule_persist(self):
         """주기 저장. 이벤트 루프 안이면 파일 I/O를 스레드로 넘겨 번역 작업을 막지 않는다."""

@@ -131,9 +131,14 @@ class GlossaryAutoRunner(QObject):
             QTimer.singleShot(0, self._next)
             return
 
+        scope_note = None
         if self.chunk_size:
             # 번역창 청크 글자수 x (동시 작업 수 + 1): 번역 시작 때 한꺼번에 번역될 앞부분만 통째로 분석한다
+            full_len = len(text)
             text, chunk = first_batch_text(text, self.chunk_size, self.concurrency)
+            if len(text) < full_len:
+                scope_note = (f"분석 범위: 앞부분 {len(text):,}자 (전체 {full_len:,}자 중 {len(text) * 100 // max(1, full_len)}%, "
+                              f"번역 시작 때 함께 번역되는 청크). 뒷부분 용어는 번역 중 새 용어로 추가됩니다")
             # 앞부분 청크(동시 작업 수 + 1개)를 한 차례에 모두 보낸다
             max_chunks, concurrency = None, max(1, int(self.concurrency or 1)) + 1
         else:
@@ -142,7 +147,7 @@ class GlossaryAutoRunner(QObject):
         th = GlossaryExtractThread(
             text, 100, chunk, self.model, self.rpm, None,
             ai_target=self.ai_target, session_id=self.session_id, check=self.is_cancelled,
-            max_chunks=max_chunks, concurrency=concurrency,
+            max_chunks=max_chunks, concurrency=concurrency, scope_note=scope_note,
         )
         th.log_signal.connect(lambda t, n=name: self.log.emit(f'[AI 용어집] {n}: {t}'))
         th.chunk_signal.connect(self.chunk.emit)

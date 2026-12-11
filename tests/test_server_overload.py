@@ -162,3 +162,29 @@ def test_ollama_errors_classified():
     assert m.is_fatal_error(ProviderError("서버 꺼짐", fatal=True))
     assert m.is_fatal_error(ProviderError("Ollama 오류 (404): model 'x' not found", status_code=404))
     assert m.is_busy_error(ProviderError("Ollama 오류 (503): busy", status_code=503))
+
+
+def test_pipeline_retries_overload_chunk_after_queue(monkeypatch, tmp_path):
+    """서버 혼잡으로 포기한 청크는 다른 청크를 다 번역한 뒤 한 번 더 보낸다 (2026-12-11 로그: 4개가 그대로 실패)."""
+    import trans.trans_ai.pipeline as pipeline
+
+    class _W:
+        model_name = "fake"; rpm = 60; temperature = 0.1; br_start = 0; isno_x = True
+        thinking_budget = None; ai_target = int(AiTarget.OLLAMA); max_concurrent = 1
+        semaphore = None; rate_limiter = _RL()
+    order = []
+
+    async def flaky(chunk, **kw):
+        order.append(kw.get("chunk_idx"))
+        if kw.get("chunk_idx") == 1 and order.count(1) == 1:
+            raise ct.ServerOverloadError('서버 혼잡')
+        return "번역된 한국어 문장입니다.\n", 1, False
+    monkeypatch.setattr(pipeline, "translate_chunk_safe_async", flaky)
+    monkeypatch.setattr(pipeline, "prepare_output_paths", lambda t, m: (str(tmp_path), "s", str(tmp_path)))
+    logs = []
+    result, _ = asyncio.run(pipeline.run_translation_batch(
+        [pipeline.TranslationItem(1, SRC), pipeline.TranslationItem(2, SRC)], [_W()], "t", 5000,
+        str(tmp_path / "o.json"), "t", log_callback=logs.append))
+    assert order == [1, 2, 1]                     # 청크 2를 먼저 끝내고 청크 1을 다시
+    assert '번역 실패' not in result and (tmp_path / "1.txt").exists()
+    assert any("한 번 더 번역합니다" in l for l in logs)

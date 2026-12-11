@@ -41,7 +41,7 @@ def _cleanup_old_logs():
     limit = time.time() - KEEP_DAYS * 86400
     try:
         for fn in os.listdir(LOG_DIR):
-            if not fn.startswith("app_"):
+            if not fn.startswith(("app_", "usage_")):
                 continue
             path = os.path.join(LOG_DIR, fn)
             try:
@@ -70,7 +70,15 @@ def install(app=None):
     # 반복되는 Qt 경고 등으로 하루 파일이 끝없이 커지지 않게 5MB x 3개로 제한
     handler = logging.handlers.RotatingFileHandler(path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    # 요청마다 남는 사용량 기록(app.usage INFO)은 따로 쓴다: 앱 로그의 95%를 차지해 다른 이벤트가 묻혔다.
+    # 경고 이상(요금표에 없는 모델 등)은 앱 로그에도 남긴다.
+    handler.addFilter(lambda r: not (r.name == "app.usage" and r.levelno < logging.WARNING))
     logger.addHandler(handler)
+    usage_path = os.path.join(LOG_DIR, f"usage_{time.strftime('%Y%m%d')}.log")
+    usage_handler = logging.handlers.RotatingFileHandler(usage_path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    usage_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    usage_handler.addFilter(lambda r: r.name == "app.usage")
+    logger.addHandler(usage_handler)
     logger.info("=== 로그 시작 (pid=%s) ===", os.getpid())
 
     prev_hook = sys.excepthook

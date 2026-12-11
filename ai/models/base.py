@@ -122,14 +122,19 @@ class BaseAiModel(ABC):
                        "502 bad gateway", "500 internal", "'internal'", "internal error",
                        "internal server error")
 
+    # 500이지만 서버 혼잡이 아닌 오류: 같은 입력이면 기다려도 같은 결과다 (Ollama가 같은 토큰을 반복 생성해 중단)
+    _NOT_OVERLOAD_WORDS = ("token repeat limit",)
+
     def is_overload_error(self, err: Exception) -> bool:
         """서버 쪽 일시 장애·혼잡(5xx, Claude 529). 키·원문과 무관해 기다리면 풀린다: 청크를 나눠도 소용없다."""
+        msg = str(err).lower()
+        if any(k in msg for k in self._NOT_OVERLOAD_WORDS):
+            return False
         code = self._status_code(err)
         if code is None:
             code = getattr(err, "status", None) if isinstance(getattr(err, "status", None), int) else None
         if code in self.OVERLOAD_STATUS:
             return True
-        msg = str(err).lower()
         return any(k in msg for k in self._OVERLOAD_WORDS)
 
     _BUSY_WORDS = ("high demand", "overloaded", "unavailable")

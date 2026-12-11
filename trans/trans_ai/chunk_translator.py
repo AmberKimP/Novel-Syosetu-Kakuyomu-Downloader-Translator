@@ -144,6 +144,7 @@ def _halt(ai_target, reason):
 # 원문 그대로 두고 넘어간다: 실패로 남기면 그 조각 하나 때문에 청크 전체가 실행할 때마다 실패한다.
 # 검증의 남은 일본어 글자 수 허용치(validator.LENIENT_MAX_JP_CHARS)와 같은 크기다.
 KEEP_ORIGINAL_MAX_JP_CHARS = 80
+FALLBACK_KEEP_MIN_KO = 85.0   # Ollama 대체 번역이 끝내 조건 미달이면, 한글이 이만큼 이상인 가장 나은 응답을 쓴다
 UNTRANSLATED_MAX_KO = 5.0     # 한글이 이보다 적은 응답(원문을 그대로 돌려줌·빈 내용)은 같은 크기로 다시 보내지 않고 바로 나눈다
 
 BLOCK_SPLIT_MAX_DEPTH = 3     # 검열(빈 응답) 때문에 나누는 최대 깊이: 더 잘게(1/16) 나누면 조각마다 붙는 고정 프롬프트가 원문보다 커진다
@@ -176,7 +177,7 @@ async def _sleep_unless_stopped(seconds, check, check_i):
         if left <= 0:
             return True
         await asyncio.sleep(min(1.0, left))
-from .validator import validate_translation_ratios, reset_or_retry_censor, LENIENT_MIN_KO, LENIENT_MAX_JP, lenient_max_jp_chars
+from .validator import get_ratio_thresholds, validate_translation_ratios, reset_or_retry_censor, LENIENT_MIN_KO, LENIENT_MAX_JP, lenient_max_jp_chars
 from .new_terms import split_new_terms
 
 _QUOTA_ID_RE = re.compile(r"""['"]quotaId['"]\s*:\s*['"]([^'"]+)['"]""")
@@ -449,6 +450,9 @@ async def _translate_chunk_core(
     last_reply_empty = False  # 마지막 응답이 빈 응답(검열 차단)이었는가: 시도를 다 써서 실패해도 검열 차단으로 분류한다
     cur_thinking_budget = thinking_budget
     glossary_logged = False
+    ratio_fails = 0   # 번역 조건 미달 횟수: 다시 받은 응답은 남은 일본어 글자 수를 더 너그럽게 본다
+    terms_only_retries = 0   # 새 용어 블록만 온 응답으로 다시 보낸 횟수
+    best_reply = None   # Ollama 대체 번역에서 조건 미달로 탈락한 응답 중 한글이 가장 많은 것 (ko_ratio, 글)
 
     def _can_split():
         return not (depth >= BLOCK_SPLIT_MAX_DEPTH or len(lines) <= 2 or depth >= max_split_depth)
@@ -711,7 +715,10 @@ async def _translate_chunk_core(
                 res_text = response.text.strip()
                 res_text = res_text.replace('「', '“').replace('」', '”').replace('｢', '“').replace('｣', '”')
                 # 새 용어 블록은 검증·캐시 전에 항상 잘라낸다 (옵션이 꺼져 있어도 방어적으로)
+                reply_len = len(res_text)
                 res_text, new_term_pairs = split_new_terms(res_text)
+                # 번역문 없이 새 용어 블록만 온 응답: 잘라낸 뒤라 로그에 '응답 0자'로만 보이던 경우를 따로 알린다
+                terms_only = bool(reply_len and not res_text.strip())
 
                 if is_censored and config.USE_ADVANCED_CENSOR and censor_data:
                     valid, err_msg = check_statrt_stain(censor_data, res_text)
@@ -775,7 +782,7 @@ async def _translate_chunk_core(
                         continue
 
                 success, jp_ratio, ko_ratio, min_ko_ratio, max_jp_ratio, line_ratio = validate_translation_ratios(
-                    masked_chunk, check_text, raw
+                    masked_chunk, check_text, raw, retry=ratio_fails > 0
                 )
 
                 if success:
@@ -805,21 +812,32 @@ async def _translate_chunk_core(
 
                 # 한글이 거의 없는 응답(원문을 그대로 돌려줌·빈 내용)은 같은 입력으로 다시 보내도 같은 결과가 나온다:
                 # 나눌 수 있으면 바로 나눈다 (세분화 검열 중에는 검열 재시도 규칙을 따른다)
+                if (_IN_OLLAMA_FALLBACK.get() and not is_censored and ko_ratio >= FALLBACK_KEEP_MIN_KO
+                        and (not raw or line_ratio >= get_ratio_thresholds(len(masked_chunk.strip()))[2])
+                        and (best_reply is None or ko_ratio > best_reply[0])):
+                    best_reply = (ko_ratio, res_text)
+                # 새 용어 블록만 온 응답은 출력 형식 실수라 같은 크기로 한 번 더 보낸다 (두 번째도 그러면 나눈다)
                 untranslated = (ko_ratio < UNTRANSLATED_MAX_KO and len(lines) > 2 and depth < max_split_depth
+                                and not (terms_only and terms_only_retries == 0)
                                 and not (is_censored and config.USE_ADVANCED_CENSOR))
                 if log_callback and not (check_i and check_i()):
                     # 완화 기준은 남은 일본어 글자 수 상한도 본다: 비율만 적으면 통과처럼 보이는 거부가 생긴다
                     jp_chars = len(JP_PATTERN.findall(check_text or ''))
-                    jp_cap = lenient_max_jp_chars(len(masked_chunk.strip()))
+                    jp_cap = lenient_max_jp_chars(len(masked_chunk.strip()), retry=ratio_fails > 0)
+                    reply_note = (f'[번역문 없이 새 용어 블록만 옴: 원래 응답 {reply_len}자, 새 용어 {len(new_term_pairs)}개는 받지 않음]'
+                                  if terms_only else _reply_preview(res_text))
                     log_callback(
                         f'{prefix_log} 경고: 번역 조건 미달 '
                         f'(한글: {ko_ratio:.2f}% [기준 {min_ko_ratio}%], 일어: {jp_ratio:.2f}% [기준 <{max_jp_ratio}%, '
                         f'한글 {LENIENT_MIN_KO:g}% 이상이면 <{LENIENT_MAX_JP:g}% 그리고 일어 {jp_cap}자 이하], 일어 {jp_chars}자) '
-                        f'{_reply_preview(res_text)} -> {"번역되지 않은 응답이라 바로 청크 분할" if untranslated else "재시도"}'
+                        f'{reply_note} -> {"번역되지 않은 응답이라 바로 청크 분할" if untranslated else "재시도"}'
                     )
                 if untranslated:
                     split_for_untranslated = True
                     break
+                ratio_fails += 1
+                if terms_only:
+                    terms_only_retries += 1
 
                 current_chunk, is_censored, censor_data, attempt = reset_or_retry_censor(masked_chunk, is_censored, attempt)
 
@@ -849,11 +867,20 @@ async def _translate_chunk_core(
                         split_for_block = True
                         break
 
-                if config.USE_ADVANCED_CENSOR:
+                if input_blocked and _can_split():
+                    # 입력 차단은 기본 검열(글자 가리기)로 거의 풀리지 않는다 (2026-12-11 로그: 81회 중 2회).
+                    # 세분화 검열로도 첫 시도에 84%가 다시 입력 차단됐다 (248회 중 209회): 세분화 검열보다 먼저 본다.
+                    # 요청 한도(RPM)만 쓰므로 바로 나눈다. 더 나눌 수 없는 조각은 마지막으로 세분화 검열(꺼져 있으면 기본 검열)을 시도한다
+                    if log_callback and not (check_i and check_i()):
+                        log_callback(f'{prefix_log} 경고: API 응답 비어있음{why} -> 입력 차단은 검열 우회로 거의 풀리지 않아 바로 청크 분할')
+                    split_for_block = True
+                    break
+                elif config.USE_ADVANCED_CENSOR:
                     if log_callback and not (check_i and check_i()):
                         log_callback(f'{prefix_log} 경고: API 응답 비어있음{why} -> 세분화 검열 모드 진입 (최대 {max_censor_attempts}회 시도)')
                     is_censored = True
                     censor_attempt = 0
+                    ratio_fails = 0   # 세분화 검열 응답은 처음부터 다시 센다
                     censor_data, current_chunk = make_statrt_stain(
                         masked_chunk,
                         shuffle=config.CENSOR_SHUFFLE,
@@ -861,13 +888,6 @@ async def _translate_chunk_core(
                         papago=config.CENSOR_PAPAGO
                     )
                     continue
-                elif input_blocked and _can_split():
-                    # 입력 차단은 기본 검열(글자 가리기)로 거의 풀리지 않는다 (2026-12-11 로그: 81회 중 2회).
-                    # 요청 한도(RPM)만 쓰므로 바로 나눈다. 더 나눌 수 없는 조각은 마지막으로 기본 검열을 시도한다
-                    if log_callback and not (check_i and check_i()):
-                        log_callback(f'{prefix_log} 경고: API 응답 비어있음{why} -> 입력 차단은 기본 검열로 거의 풀리지 않아 바로 청크 분할')
-                    split_for_block = True
-                    break
                 else:
                     if log_callback and not (check_i and check_i()):
                         log_callback(f'{prefix_log} 경고: API 응답 비어있음{why} -> 기본 검열 실행')
@@ -939,6 +959,18 @@ async def _translate_chunk_core(
         # 일본어 원문을 성공처럼 돌려주지 않는다: 청크 파일에 '완료'로 저장되면 다시 실행해도 재번역되지 않는다
         why = (f'나눠도 검열 차단이 계속됨 (차단 분할 한계 {BLOCK_SPLIT_MAX_DEPTH}단계)' if block_limit and not at_limit
                else f'분할 한계 도달 ({len(lines)}줄, {depth}단계)')
+        if best_reply is not None and _IN_OLLAMA_FALLBACK.get():
+            # 마지막 수단(Ollama 대체 번역)에서는 거의 다 번역된 응답을 실패로 버리지 않는다:
+            # Ollama는 일본어를 몇 % 남기는 일이 잦아 같은 기준으로 다시 보내도 대개 통과하지 못한다
+            keep = best_reply[1]
+            if expected_img_count > 0:
+                keep = restore_img_placeholders(keep, img_tags)
+            if has_ruby or ('<rp>' in keep and '<rt>' in keep and '</ruby>' in keep):
+                keep = trans_format_to_ruby(keep)
+            if log_callback and not (check_i and check_i()):
+                log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] 경고: {why} -> 한글 {best_reply[0]:.1f}%인 응답을 씁니다. '
+                             f'일본어가 남아 있으니 일본어 검사로 고치세요')
+            return keep, len(lines), False
         fb_model = _ollama_fallback_model(ai_target) if (split_for_block or last_reply_empty) else ''
         if fb_model:
             # 더 나눌 수 없는 가장 작은 조각만 로컬 Ollama로 번역한다. 실패하면 아래 원래 실패 처리로 간다
@@ -975,7 +1007,7 @@ async def _translate_chunk_core(
                 log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] 경고: {why} -> 짧은 조각(일본어 {jp_chars}자)이라 원문 유지. 남은 일본어는 일본어 검사로 고칠 수 있습니다')
             return chunk, len(lines), False
         if log_callback and not (check_i and check_i()):
-            log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] 오류: {why} -> 번역 실패로 남깁니다 (원문 유지 안 함, 다시 실행하면 {"성공한 조각은 두고 이 부분만 다시 요청" if depth and piece_dir else "이 청크를 다시 번역"})')
+            log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] 오류: {why} -> 번역 실패로 남깁니다 (원문 유지 안 함, 다시 실행하면 {"성공한 조각은 두고 이 부분만 다시 요청" if depth and (piece_dir or _IN_OLLAMA_FALLBACK.get()) else "이 청크를 다시 번역"})')
         err_cls = CensorBlockedError if (split_for_block or last_reply_empty) else ChunkFailedError
         raise err_cls(f'청크 번역 실패: {why}')
 

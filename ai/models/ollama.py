@@ -12,6 +12,8 @@ from .base import BaseAiModel, AiResponse, ProviderError
 
 OLLAMA_TIMEOUT = 600
 OLLAMA_MIN_PREDICT = 8192
+REPEAT_RETRY_TEMP_BUMP = 0.3   # 반복 생성으로 중단됐을 때 한 번 더 보낼 때 올리는 온도
+REPEAT_RETRY_PENALTY = 1.2     # 그때 켜는 반복 억제 (Ollama 기본 1.1)
 
 
 def _is_refused(err: Exception) -> bool:
@@ -138,9 +140,9 @@ class OllamaModel(BaseAiModel):
                 resp = requests.post(url, json=payload, timeout=OLLAMA_TIMEOUT)
             return resp
 
-        def _call():
+        def _send():
             try:
-                resp = _post()
+                return _post()
             except requests.exceptions.ReadTimeout:
                 # 로컬 모델이 이 크기를 제한 시간 안에 못 끝냄: 같은 크기로 다시 보내지 않고 나눈다
                 raise ProviderError(f"Ollama 응답 시간 초과 ({OLLAMA_TIMEOUT}초)", too_long=True, timeout=True)
@@ -148,6 +150,16 @@ class OllamaModel(BaseAiModel):
                 if _is_refused(e):
                     raise ProviderError("로컬 Ollama 서버에 연결할 수 없습니다. Ollama 서버를 실행하세요.", fatal=True)
                 raise  # 생성 도중 끊김(서버 재시작 등): 연결 재시도 경로로
+
+        def _call():
+            resp = _send()
+            if resp.status_code == 500 and "token repeat" in (resp.text or "").lower():
+                # 모델이 같은 토큰을 반복하다 중단됐다: 같은 설정으로 다시 보내면 또 반복한다.
+                # 온도를 올리고 반복 억제를 켜서 한 번만 다시 보낸다 (실패하면 아래에서 오류로 넘긴다)
+                opts = payload["options"]
+                opts["temperature"] = max(float(opts.get("temperature") or 0), 0.0) + REPEAT_RETRY_TEMP_BUMP
+                opts["repeat_penalty"] = REPEAT_RETRY_PENALTY
+                resp = _send()
             if resp.status_code != 200:
                 # 404: 모델을 받지 않음(ollama pull 필요) → fatal 판별, 503: 서버 바쁨 → 혼잡
                 raise ProviderError(f"Ollama 오류 ({resp.status_code}): {resp.text}", status_code=resp.status_code)

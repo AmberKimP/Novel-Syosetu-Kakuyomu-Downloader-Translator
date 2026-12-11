@@ -361,7 +361,7 @@ def test_input_block_splits_without_basic_censor(env, monkeypatch):
         ai_target=AiTarget.GEMINI, log_callback=logs.append))
     assert text and not ignored
     assert not any("기본 검열 실행" in l for l in logs)
-    assert any("입력 차단은 기본 검열로 거의 풀리지 않아 바로 청크 분할" in l for l in logs)
+    assert any("입력 차단은 검열 우회로 거의 풀리지 않아 바로 청크 분할" in l for l in logs)
     assert len(calls) == 3                       # 원문 1번 + 나눈 조각 2개 (검열 요청 없음)
 
 

@@ -414,7 +414,12 @@ class UiCodes(QObject):
             return
         owner = owner_of(btn)
         title = (owner or btn.window()).windowTitle()
-        clicks(title, _orig_text(btn), button_code(btn) or "-")
+        text = _orig_text(btn)
+        if not str(text or '').strip():
+            # 아이콘만 있는 버튼(×, ⚙ 등): 툴팁이나 objectName으로 무엇을 눌렀는지 남긴다
+            hint = (btn.toolTip() or '').strip() or btn.objectName() or type(btn).__name__
+            text = f'(아이콘: {hint})'
+        clicks(title, text, button_code(btn) or "-")
 
     # ----- 필터 -----
     def eventFilter(self, obj, event):

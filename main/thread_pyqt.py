@@ -239,12 +239,17 @@ class TranslateThread(QThread):
                     self.log_changed.emit(f" - {ep}")
             else:
                 self.log_changed.emit(f"파일: {self.file_path}")
-            self.log_changed.emit(f"모델: {self.model_name}")
-            self.log_changed.emit(f"RPM: {self.rpm}")
-            self.log_changed.emit(f"Temperature: {self.temperature}")
-            self.log_changed.emit(f"동시 작업수: {self.max_concurrent}")
-            self.log_changed.emit(f"청크 글자수: {self.max_chars}")
-            self.log_changed.emit(f"추론: {self.thinking_budget}")
+            def _v(value):
+                # 모델별 값은 튜플로 들어온다: '(15,)'처럼 찍히지 않게 풀어서 쓴다
+                if isinstance(value, (list, tuple)):
+                    return ', '.join(str(v) for v in value)
+                return value
+            self.log_changed.emit(f"모델: {_v(self.model_name)}")
+            self.log_changed.emit(f"RPM: {_v(self.rpm)}")
+            self.log_changed.emit(f"Temperature: {_v(self.temperature)}")
+            self.log_changed.emit(f"동시 작업수: {_v(self.max_concurrent)}")
+            self.log_changed.emit(f"청크 글자수: {_v(self.max_chars)}")
+            self.log_changed.emit(f"추론: {_v(self.thinking_budget)}")
             self.log_changed.emit("번역 작업 시작")
             self.log_changed.emit("=" * 60)
             
@@ -424,10 +429,11 @@ class GlossaryExtractThread(QThread):
     chunk_signal = Signal(dict)
     finished_signal = Signal(dict, str)
 
-    def __init__(self, all_text, paserent, chunk, model, rpm, parent=None, ai_target=None, session_id=None, check=None, max_chunks=None, concurrency=1):
+    def __init__(self, all_text, paserent, chunk, model, rpm, parent=None, ai_target=None, session_id=None, check=None, max_chunks=None, concurrency=1, scope_note=None):
         super().__init__(parent)
         self.all_text = all_text
         self.paserent = paserent
+        self.scope_note = scope_note   # 실제 분석 범위 문구 (앞부분만 잘라 넘긴 경우: '분석 비율 100%'가 원문 전체로 읽히지 않게)
         self.max_chunks = max_chunks
         self.concurrency = concurrency
         self.chunk = chunk
@@ -442,7 +448,9 @@ class GlossaryExtractThread(QThread):
             def log_callback(text):
                 self.log_signal.emit(str(text))
 
-            if self.max_chunks is None:
+            if self.scope_note:
+                scope_text = self.scope_note
+            elif self.max_chunks is None:
                 scope_text = f"분석 비율: {self.paserent}%"
             else:
                 scope_text = f"분석 청크 수: {self.max_chunks}"

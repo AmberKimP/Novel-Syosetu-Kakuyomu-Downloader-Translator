@@ -70,6 +70,8 @@ def persist_chunk_result(session_context: Dict[str, Any], idx: int, new_text: st
         except Exception:
             pass
         clear_failed_chunk(ai_dir, local_idx)
+        from trans.trans_ai.chunk_utils import clear_pieces
+        clear_pieces(ai_dir, local_idx)   # 청크 결과를 저장했으니 나눠 번역한 조각은 필요 없다
         try:   # 화 경계가 틀려 따로 둔 예전 번역: 새 결과로 바꿨으니 필요 없다
             os.remove(os.path.join(ai_dir, f"{local_idx}_boundary.txt"))
         except OSError:
@@ -185,6 +187,12 @@ class ChunkRetryWorker(QThread):
 
         def _emit_log(msg: str):
             self.log_signal.emit(self.idx, str(msg))
+            # 카드 화면에만 남던 다시하기 기록을 번역 로그 파일에도 남긴다 (나중에 로그로 무엇을 다시 했는지 알 수 있게)
+            try:
+                from system import trans_log
+                trans_log.write(f"[카드 다시하기] {msg}")
+            except Exception:
+                pass
 
         try:
             _emit_log(f"[{self.idx}] 다시하기 시작...")
@@ -238,6 +246,14 @@ class ChunkRetryWorker(QThread):
             ai_target = self.retry_config.get("ai_target", int(AiTarget.GEMINI))
             raw = bool(self.retry_config.get("raw", False))
             dicts = dict(self.retry_config.get("dicts") or {})
+            # 청크 폴더를 알면 지난 번역에서 성공한 조각과 나눈 위치를 다시 쓴다 (통째로 다시 보내 같은 검열부터 다시 맞지 않게)
+            from trans.trans_ai.chunk_utils import pieces_dir_of
+            ai_dir = self.retry_config.get("ai_dir")
+            local_idx = int(self.retry_config.get("local_idx") or self.idx)
+            piece_dir = pieces_dir_of(ai_dir, local_idx) if ai_dir and os.path.isdir(ai_dir) else None
+            # 다시하기도 비용을 센다: 사용량 로그의 '실행누적'과 끝 로그의 비용
+            from ai import usage as ai_usage
+            cost_run = ai_usage.start_run(0.0, False, None)
 
             async def _run_trans():
                 limiter = AsyncRateLimiter(rpm=rpm, target=ai_target)
@@ -260,6 +276,7 @@ class ChunkRetryWorker(QThread):
                     semaphore=None,
                     concurrency=1,
                     session_id=retry_sid,
+                    piece_dir=piece_dir,
                 )
 
             try:
@@ -273,7 +290,7 @@ class ChunkRetryWorker(QThread):
                 self.finished_signal.emit(False, "", "재번역 결과를 받지 못했습니다.")
                 return
             from trans.trans_ai.new_terms import strip_new_terms_block
-            _emit_log(f"[{self.idx}] 재번역 완료")
+            _emit_log(f"[{self.idx}] 재번역 완료{cost_run.cost_suffix()}")
             # 단일 재번역은 새 용어를 추가하지 않고, 혹시 남은 새 용어 블록만 지운다
             self.finished_signal.emit(True, strip_new_terms_block(str(result_text)), "")
         except Exception as e:
@@ -393,7 +410,11 @@ class ChunkCompareDialog(QDialog):
         if self.retry_worker is not None and self.retry_worker.isRunning():
             return
         chunk_meta = (self.session_context.get("chunk_metas") or {}).get(self.idx) or {}
-        retry_config = chunk_meta.get("retry_config") or self.session_context.get("retry_config") or {}
+        retry_config = {
+            **(chunk_meta.get("retry_config") or self.session_context.get("retry_config") or {}),
+            "ai_dir": chunk_meta.get("ai_dir") or self.session_context.get("ai_dir"),
+            "local_idx": int(chunk_meta.get("local_idx") or self.idx),
+        }
         self.retry_btn.setEnabled(False)
         self.save_btn.setEnabled(False)
         self.status_lbl.setText("상태: 진행중 (재실행)")
@@ -536,6 +557,13 @@ class ChunkCardWidget(QFrame):
         log_act = menu.addAction(log_text)
 
         action = menu.exec(self.more_btn.mapToGlobal(self.more_btn.rect().bottomRight()))
+        if action is not None:
+            # '⋮' 클릭 로그만으로는 몇 번 청크에서 무엇을 골랐는지 알 수 없다
+            try:
+                from system.debug_log import log_click
+                log_click(self.window().windowTitle(), f"청크 {self.idx} 메뉴: {action.text()}", "-")
+            except Exception:
+                pass
         if compare_act is not None and action == compare_act:
             self.compare_requested.emit(self.idx)
         elif retry_act is not None and action == retry_act:
@@ -836,7 +864,12 @@ class ChunkSessionWidget(QWidget):
             kind=self.kind,
             idx=idx,
             source_text=card.source_text,
-            retry_config=chunk_meta.get("retry_config") or self.session_context.get("retry_config") or {},
+            retry_config={
+                **(chunk_meta.get("retry_config") or self.session_context.get("retry_config") or {}),
+                # 지난 번역의 성공 조각을 다시 쓰도록 청크 폴더와 그 안의 청크 번호를 넘긴다
+                "ai_dir": chunk_meta.get("ai_dir") or self.session_context.get("ai_dir"),
+                "local_idx": int(chunk_meta.get("local_idx") or idx),
+            },
         )
         self._retry_workers[idx] = worker
         worker.log_signal.connect(self._append_plain_chunk_log)
