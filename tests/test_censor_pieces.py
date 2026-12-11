@@ -192,3 +192,28 @@ def test_chunk_tag_shows_global_number():
     assert pipeline._chunk_tag(it) == "33번 청크"
     it.global_idx = 281
     assert pipeline._chunk_tag(it) == "33번 청크 (번역 로그 번호 281)"
+
+
+def test_done_piece_saved_even_when_sibling_stops_on_overload(env, monkeypatch, tmp_path):
+    """서버 혼잡으로 두 조각이 함께 멈춰도(또는 PC 종료로 끊겨도) 이미 성공한 조각은 끝나는 즉시 저장돼 있다."""
+    from google.genai import errors
+    pdir = str(tmp_path / "pieces")
+    chunk = _chunk(blocked=(12,))   # 뒤 조각에만 막히는 줄
+    n_lines = len(chunk.splitlines())
+
+    async def fake_send(message, setting=None):
+        src = message.split("\n", 1)[1]
+        if BLOCK in message:
+            if len(src.splitlines()) >= n_lines:
+                return AiResponse("")   # 통째로는 검열 차단 -> 나눈다
+            await asyncio.sleep(0)
+            raise errors.ServerError(503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "high demand"}})
+        return AiResponse("\n".join("이것은 번역된 한국어 문장입니다 그는 조용히 달려 나갔다" for _ in src.splitlines()) + "\n")
+    monkeypatch.setattr(config.ai_route, "send_text", fake_send)
+
+    with pytest.raises(ct.ServerOverloadError):
+        asyncio.run(ct.translate_chunk_safe_async(
+            chunk, "gemini-3.5-flash-lite", None, _RL(), max_retries=1,
+            ai_target=AiTarget.GEMINI, log_callback=lambda m: None, piece_dir=pdir))
+    files = os.listdir(pdir)
+    assert any(f.endswith(".txt") for f in files) and any(f.endswith(".split") for f in files)

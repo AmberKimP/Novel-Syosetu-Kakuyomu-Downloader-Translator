@@ -468,6 +468,8 @@ class TranslateDialog(QDialog):
         if self._auto_glossary_running():
             QMessageBox.information(self, '알림', '용어집 자동 생성 중입니다.\n끝나거나 [자동 생성 중지]를 누른 뒤 번역을 시작하세요.')
             return
+        # 종료하려다 취소했거나(다른 창에서 아니요·Windows 종료 취소) 남은 표시: 새 실행의 결과 알림을 막지 않게 끈다
+        self._exiting = False
 
         if not self.file_path:
             QMessageBox.warning(self, '알림', 'TXT 또는 JSON 파일을 선택하세요.')
@@ -684,6 +686,11 @@ class TranslateDialog(QDialog):
             threading.Thread(target=PlaygroundModel.close_session, args=(run_id,), daemon=True).start()
         self._refresh_dictionaries()
 
+        if getattr(self, '_exiting', False):
+            # 프로그램·Windows 종료 중: 알림 창이 뜨면 종료가 막힌다. 결과는 로그에만 남긴다
+            self.log_panel.add_log(message)
+            return
+
         if success:
             if status == 'partial':
                 self.status_label.setText('번역 일부 미완료')
@@ -779,6 +786,7 @@ class TranslateDialog(QDialog):
                     pass
         if not self.is_trans:
             return True
+        self._exiting = True  # 종료 중에는 중지 알림 창을 띄우지 않는다 (on_finished)
         self.is_stop = True
         if not self.is_stop_i:
             self.stop_trans_i()

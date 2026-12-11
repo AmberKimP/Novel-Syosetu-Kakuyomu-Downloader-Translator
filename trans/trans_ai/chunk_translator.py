@@ -990,20 +990,28 @@ async def _translate_chunk_core(
         task2.cancel()
         await asyncio.gather(task1, task2, return_exceptions=True)
 
+    def _save_done_piece(task, piece_text):
+        """조각 하나가 끝나는 즉시 번역과 나눈 위치를 저장한다 (다음 실행은 나머지만 요청).
+
+        한쪽 실패·중지 때만 저장하면 서버 혼잡으로 둘 다 멈추거나 PC 종료로 프로세스가 끊길 때 이미 비용을 낸
+        조각을 잃는다. 청크 전체가 성공하면 update_failed가 그 청크의 조각 폴더를 지운다."""
+        if not piece_dir or task.cancelled() or task.exception() is not None:
+            return
+        text, _, ignore = task.result()
+        # 원문 그대로 돌아온 조각('짧은 조각 원문 유지')은 성공 조각으로 굳히지 않는다: 다음에 다시 번역할 기회를 남긴다
+        if text is None or ignore or text.strip() == piece_text.strip() or too_much_japanese(text):
+            return
+        save_piece(piece_dir, piece_text, raw, text)
+        save_split(piece_dir, chunk, raw, mid)
+
+    for _task, _piece_text in parts:
+        _task.add_done_callback(lambda t, pt=_piece_text: _save_done_piece(t, pt))
+
     def _keep_done_pieces():
-        """한쪽이 실패했거나 중지됐을 때: 끝까지 번역된 조각과 나눈 위치를 저장한다 (다음 실행은 나머지만 요청)."""
-        saved = False
+        """성공한 조각은 끝나는 즉시 저장된다(_save_done_piece). 콜백은 다음 이벤트 루프 차례에 돌므로 여기서 한 번 더 확인한다."""
         for task, piece_text in parts:
-            if not task.done() or task.cancelled() or task.exception() is not None:
-                continue
-            text, _, ignore = task.result()
-            # 원문 그대로 돌아온 조각('짧은 조각 원문 유지')은 성공 조각으로 굳히지 않는다: 다음에 다시 번역할 기회를 남긴다
-            if text is None or ignore or text.strip() == piece_text.strip() or too_much_japanese(text):
-                continue
-            save_piece(piece_dir, piece_text, raw, text)
-            saved = True
-        if saved:
-            save_split(piece_dir, chunk, raw, mid)
+            if task.done():
+                _save_done_piece(task, piece_text)
 
     first_err = None
     try:

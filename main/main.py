@@ -56,6 +56,8 @@ def main(callback = None):
     window = main_ui.MainWindow(app=app)
     window.setWindowIcon(QIcon(resource_path("main.ico")))
     callback()
+    # Windows 종료·로그오프(WM_QUERYENDSESSION): 로그를 남기고 진행 중인 번역을 정리한다
+    app.commitDataRequest.connect(window.on_os_session_end)
     window.show()
     code = app.exec()
     try:
@@ -63,7 +65,31 @@ def main(callback = None):
         PlaygroundModel.force_stop_all()
     except Exception:
         pass
+    _exit_process(code)
+
+
+def _exit_process(code):
+    """정상 종료 줄을 남기고 프로세스를 끝낸다.
+
+    os._exit도 Windows에서는 ExitProcess를 거쳐 DLL마다 정리 코드(DLL_PROCESS_DETACH)를 돌린다.
+    그때 아직 살아 있던 다른 스레드는 이미 강제로 끝난 상태라, shiboken6가 정리하다 접근 위반(0xc0000005)으로
+    죽는 일이 있었다(번역 중지 직후 종료할 때 반복). TerminateProcess는 정리 코드를 돌리지 않고 바로 끝낸다.
+    파일 쓰기는 모두 끝난 뒤이므로(번역 스레드는 closeEvent에서 기다렸다) 잃을 것이 없다."""
+    try:
+        from system import debug_log
+        debug_log.get_logger().info("=== 정상 종료 (code=%s) ===", code)
+        debug_log.flush_all()
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            k32.TerminateProcess.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+            k32.TerminateProcess(k32.GetCurrentProcess(), code & 0xFFFFFFFF)
+        except Exception:
+            pass
     os._exit(code)
-    
+
 if __name__ == "__main__":
     main()

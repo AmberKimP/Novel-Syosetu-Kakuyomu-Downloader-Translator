@@ -23,6 +23,20 @@ def log_click(window_title, text, debug_name):
     get_logger("click").info("[CLICK] %s | %s | %s", window_title, text, debug_name)
 
 
+def flush_all():
+    """프로세스를 강제로 끝내기 직전: 로그 파일과 crash.log를 디스크에 쓴다."""
+    try:
+        for h in logging.getLogger(_ROOT_NAME).handlers:
+            try:
+                h.flush()
+            except Exception:
+                pass
+        if _crash_file is not None:
+            _crash_file.flush()
+    except Exception:
+        pass
+
+
 def _cleanup_old_logs():
     limit = time.time() - KEEP_DAYS * 86400
     try:

@@ -378,6 +378,27 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
         self._shutdown_app()
 
+    def on_os_session_end(self, manager=None):
+        """Windows 종료·로그오프 요청(QGuiApplication.commitDataRequest). 종료를 막지는 않는다.
+
+        로그를 남겨 다음에 '앱 충돌'과 'PC 종료로 끊김'을 가릴 수 있게 하고, 번역 중이면 강제 중지해
+        새 용어 저장과 청크 캐시 쓰기를 마무리한다. Windows가 오래 기다려 주지 않으므로 짧게만 기다린다."""
+        from system import debug_log
+        log = debug_log.get_logger()
+        dlg = getattr(self, '_translate_dialog', None)
+        try:
+            busy = dlg is not None and (dlg.is_trans or dlg._auto_glossary_running())
+        except RuntimeError:   # 번역창 C++ 객체가 이미 없다
+            dlg, busy = None, False
+        log.warning("=== Windows 종료/로그오프 요청 받음 (번역 중=%s) ===", busy)
+        if busy:
+            try:
+                done = dlg.stop_for_exit(timeout_ms=3000)
+                log.warning("Windows 종료로 번역 중지: %s", "정리 완료" if done else "3초 안에 끝나지 않음 (진행 중이던 청크는 저장되지 않을 수 있음)")
+            except Exception:
+                log.exception("Windows 종료 중 번역 중지 실패")
+        debug_log.flush_all()
+
     def _poll_exit_threads(self):
         for t in list(getattr(self, "_exit_waiting", set())):
             try:

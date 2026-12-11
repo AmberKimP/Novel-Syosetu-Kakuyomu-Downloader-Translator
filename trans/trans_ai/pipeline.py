@@ -8,6 +8,7 @@ from trans.trans_ai_utils import save_translation_json, save_translation_txt, ep
 from . import config
 from .config import ForceStopException
 from .chunk_utils import (
+    clear_pieces,
     _is_stopped, prepare_output_paths, read_chunk_cache, write_chunk_cache, emit_translation_output,
     attach_last_success, previous_failed, update_failed, is_failure_text, too_much_japanese,
     pieces_dir_of, REASON_CENSOR, REASON_OVERLOAD, REASON_OTHER, CENSOR_MANUAL_STREAK,
@@ -447,6 +448,8 @@ async def run_translation_batch(
 
             try:
                 write_chunk_cache(file_path, result_text, item.source_text or item.orig_text)
+                # 청크가 저장됐으니 나눠 번역한 조각은 필요 없다: 실행 끝(update_failed) 전에 끊기면 남은 조각이 나중에 다시 번역할 때 섞인다
+                clear_pieces(ai_dir, item.idx)
             except Exception as save_err:
                 if log_callback and not (check_i and check_i()):
                     log_callback(f'[{item.idx}번 청크] 파일 저장 실패: {save_err}')
@@ -929,6 +932,8 @@ async def run_multi_translation_batch(
 
             try:
                 write_chunk_cache(file_path, result_text, item.source_text or item.orig_text)
+                # 청크가 저장됐으니 나눠 번역한 조각은 필요 없다: 실행 끝(update_failed) 전에 끊기면 남은 조각이 나중에 다시 번역할 때 섞인다
+                clear_pieces(job.ai_dir, item.idx)
             except Exception as save_err:
                 if log_callback and not (check_i and check_i()):
                     log_callback(f'[{job.title}] [{_chunk_tag(item)}] 파일 저장 실패: {save_err}')
