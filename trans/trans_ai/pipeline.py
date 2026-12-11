@@ -17,6 +17,7 @@ from .chunk_translator import translate_chunk_safe_async, ChunkFailedError, Cens
 from .episode_cache import emit_volumes, clear_plan
 from .runner import run_worker_pool
 from .new_terms import make_collector, strip_new_terms_block
+from . import term_conflicts
 from .model_worker import apply_batch_mode, worker_supports_batch
 from ai import usage as ai_usage
 
@@ -116,6 +117,106 @@ def _harvest(work, item, text, log_callback, check_i, label='', skip_cached=Fals
     except Exception as e:
         if log_callback and not (check_i and check_i()):
             log_callback(f'{label}[{_chunk_tag(item)}] 화 캐시 저장 실패: {e}')
+
+
+RETRANSLATE_EXTRA = 1   # 다시 번역하는 동안 용어집이 또 바뀌면 더 번역하는 횟수
+
+
+async def _settle_term_conflicts(collector, chunk_key, item, result_text, worker, session_id,
+                                 translate_again, done_chunks, save_again, log_callback, check, check_i):
+    """이 청크가 보고한 새 용어 충돌을 정리한다 (term_conflicts). 반환: 이 청크의 최종 번역문.
+
+    translate_again(item) -> 번역문 또는 None, done_chunks() -> [(pos, item, 청크 번호, 번역문)] 이번 실행에서 끝난 다른 청크,
+    save_again(pos, item, text): 다시 번역한 다른 청크를 저장한다.
+    호출자는 반환 직후(await 없이) 이 청크를 끝난 청크로 등록해야 한다: 그래야 그 뒤의 용어집 수정은 다른 청크가 이 청크를 고친다."""
+    if collector is None or not config.AUTO_NEW_TERMS:
+        return result_text
+
+    def stopped():
+        try:
+            return bool((check and check()) or (check_i and check_i()))
+        except Exception:
+            return True
+
+    def log(msg):
+        if log_callback and not (check_i and check_i()):
+            log_callback(msg)
+
+    async def judge(src, existing, proposed, context):
+        return await term_conflicts.ai_judge(
+            src, existing, proposed, context, worker.model_name, worker.ai_target, session_id,
+            rate_limiter=getattr(worker, 'rate_limiter', None), semaphore=getattr(worker, 'semaphore', None),
+            stopped=stopped, log_callback=log_callback)
+
+    def live(entries):
+        """아직 유효한 수정만: 이름이 다시 바뀌어 '틀린 이름'이 지금 용어집 이름이 된 것은 뺀다."""
+        return [r for r in entries if collector.current(r[0]) != r[1]]
+
+    async def redo(it, key):
+        """다시 번역한다 (이미 다른 청크가 다시 번역 중이면 건너뜀). 반환: 번역문, None(실패), False(건너뜀).
+
+        다시 번역하는 동안 다른 청크가 용어집을 또 고쳤으면, 그 이름이 남았는지 보고 한 번 더 번역한다."""
+        if not collector.claim_retranslate(key):
+            return False
+        src_text = it.source_text or it.orig_text
+        try:
+            for attempt in range(1 + RETRANSLATE_EXTRA):
+                n = len(collector.replaced_history())
+                text = await translate_again(it)
+                collector.pop_conflicts(key)   # 다시 번역하며 생긴 충돌은 또 고치지 않는다 (되풀이 방지)
+                if not text or stopped():
+                    break
+                late = live(collector.replaced_history()[n:])
+                if not term_conflicts.needs_fix(src_text, text, late, collector.known_targets()):
+                    break
+                if attempt < RETRANSLATE_EXTRA:
+                    log(f'[용어 충돌] 청크 {key}: 다시 번역하는 사이 용어집이 또 고쳐졌습니다 -> 한 번 더 번역합니다')
+        finally:
+            collector.release_retranslate(key)
+        return text
+
+    source = item.source_text or item.orig_text
+    redo_this, replaced = await term_conflicts.resolve(
+        collector, chunk_key, result_text, source, judge, log, stopped=stopped)
+
+    if replaced and not stopped():
+        for pos, other, key, text in done_chunks():
+            if stopped():
+                break
+            if not term_conflicts.needs_fix(other.source_text or other.orig_text, text, replaced, collector.known_targets()):
+                continue
+            again = await redo(other, key)
+            if again is False:
+                continue
+            if again:
+                await save_again(pos, other, again)
+                log(f'[용어 충돌] 청크 {key} 다시 번역 완료 (용어집 수정 반영)')
+            else:
+                log(f'[용어 충돌] 청크 {key} 다시 번역 실패: 청크 탭에서 다시 번역하세요')
+
+    # 이 청크가 번역되는 동안 다른 청크가 용어집을 고쳤으면, 이 청크도 옛 이름을 썼을 수 있다
+    history = collector.replaced_history()
+    if not redo_this and not stopped():
+        late = live([r for r in history if r not in replaced])
+        if term_conflicts.needs_fix(source, result_text, late, collector.known_targets()):
+            redo_this = True
+            log(f'[용어 충돌] 청크 {chunk_key}: 번역 중에 용어집이 고쳐져 옛 이름이 남았습니다 -> 다시 번역합니다')
+    if redo_this and not stopped():
+        again = await redo(item, chunk_key)
+        if again:
+            result_text = again
+            log(f'[용어 충돌] 청크 {chunk_key} 다시 번역 완료')
+        elif again is None:
+            log(f'[용어 충돌] 청크 {chunk_key} 다시 번역 실패: 처음 번역을 유지합니다')
+    return result_text
+
+
+def _save_on_stop(file_path, text, item):
+    """용어 충돌 정리 중 강제 중지: 이 청크의 (이미 성공한) 번역은 저장해 둔다."""
+    try:
+        write_chunk_cache(file_path, text, item.source_text or item.orig_text)
+    except Exception:
+        pass
 
 
 def _chunk_tag(item):
@@ -315,6 +416,7 @@ async def run_translation_batch(
 
     translated_parts = [None] * len(items)
     original_chunks = [None] * len(items)
+    fresh_text = {}   # 이번 실행에서 번역을 마친 청크 위치 -> 번역문 (용어 충돌로 다시 번역할 후보)
     queue = asyncio.Queue()
 
     for pos, item in enumerate(items):
@@ -407,6 +509,10 @@ async def run_translation_batch(
                     chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}', 'idx': item.idx, 'status': '진행중'})
                 if item.log_extra and log_callback and not (check_i and check_i()):
                     log_callback(item.log_extra)
+                if term_collector is not None:
+                    term_collector.pop_conflicts(item.idx)   # 다른 AI로 넘겨졌다 다시 오는 청크: 지난 시도의 충돌은 버린다
+                conc = (max(1, min(worker.max_concurrent, pending_items or total_items))
+                        if int(worker.ai_target) == int(AiTarget.PLAYGROUND) else worker.max_concurrent)
 
                 result_text, result_lines, result_ignore = await translate_chunk_safe_async(
                     chunk=item.source_text,
@@ -425,7 +531,7 @@ async def run_translation_batch(
                     thinking_budget=worker.thinking_budget,
                     ai_target=worker.ai_target,
                     semaphore=worker.semaphore,
-                    concurrency=max(1, min(worker.max_concurrent, pending_items or total_items)) if int(worker.ai_target) == int(AiTarget.PLAYGROUND) else worker.max_concurrent,
+                    concurrency=conc,
                     session_id=session_id,
                     term_collector=term_collector,
                     piece_dir=pieces_dir_of(ai_dir, item.idx)
@@ -446,6 +552,50 @@ async def run_translation_batch(
             _is_stopped(check, check_i)
             result_text = strip_new_terms_block(result_text)  # 출력 전 최종 안전장치
 
+            if item.pre_translated is None:
+                async def _again(it):
+                    clear_pieces(ai_dir, it.idx)   # 처음 번역 때 저장한 조각에는 틀린 이름이 들어 있다
+                    try:
+                        text, _n, ign = await translate_chunk_safe_async(
+                            chunk=it.source_text, model_name=worker.model_name, safety_settings=safety_settings,
+                            rate_limiter=worker.rate_limiter, temperature=worker.temperature, log_callback=log_callback,
+                            chunk_idx=it.idx, raw=raw, dicts=dicts or {}, check=check, check_i=check_i,
+                            br_start=worker.br_start, isno_x=worker.isno_x, thinking_budget=worker.thinking_budget,
+                            ai_target=worker.ai_target, semaphore=worker.semaphore, concurrency=conc,
+                            session_id=session_id, term_collector=term_collector)
+                    except (ForceStopException, asyncio.CancelledError):
+                        raise
+                    except Exception:
+                        return None
+                    if ign or not text or is_failure_text(text) or (check and check()) or (check_i and check_i()):
+                        return None
+                    return strip_new_terms_block(text)
+
+                def _done():
+                    return [(p, items[p], items[p].idx, t) for p, t in sorted(fresh_text.items()) if p != pos and t]
+
+                async def _save(p, it, text):
+                    try:
+                        write_chunk_cache(f'{ai_dir}/{it.idx}.txt', text, it.source_text or it.orig_text)
+                    except Exception as save_err:
+                        if log_callback and not (check_i and check_i()):
+                            log_callback(f'[{it.idx}번 청크] 파일 저장 실패: {save_err}')
+                    _harvest(work, it, text, log_callback, check_i)
+                    fresh_text[p] = text
+                    async with lock:
+                        translated_parts[p] = text
+                    if chunk_callback:
+                        chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}', 'idx': it.idx, 'status': '완료', 'result': text})
+
+                try:
+                    result_text = await _settle_term_conflicts(
+                        term_collector, item.idx, item, result_text, worker, session_id,
+                        _again, _done, _save, log_callback, check, check_i)
+                except (ForceStopException, asyncio.CancelledError):
+                    _save_on_stop(file_path, result_text, item)   # 이 청크는 이미 번역됐다: 다음 실행에서 다시 번역하지 않게
+                    raise
+                fresh_text[pos] = result_text   # await 없이 바로 등록: 이후 용어집 수정은 다른 청크가 이 청크를 고친다
+
             try:
                 write_chunk_cache(file_path, result_text, item.source_text or item.orig_text)
                 # 청크가 저장됐으니 나눠 번역한 조각은 필요 없다: 실행 끝(update_failed) 전에 끊기면 남은 조각이 나중에 다시 번역할 때 섞인다
@@ -459,6 +609,8 @@ async def run_translation_batch(
 
             async with lock:
                 ok_now.add(item.idx)
+                if pos in fresh_text:
+                    result_text = fresh_text[pos]   # 저장을 기다리는 사이 다른 청크가 다시 번역해 저장했을 수 있다
                 translated_parts[pos] = result_text
                 original_chunks[pos] = item.orig_text
 
@@ -621,6 +773,7 @@ class MultiTranslationJob:
         self.safe = None
         self.ai_dir = None
         self.translated_parts = [None] * len(items)
+        self.fresh_text = {}   # 이번 실행에서 번역을 마친 청크 위치 -> 번역문 (용어 충돌로 다시 번역할 후보)
         self.original_chunks = [None] * len(items)
         self.remaining = len(items)
         self.ignored = False
@@ -891,6 +1044,10 @@ async def run_multi_translation_batch(
                     chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx, 'status': '진행중'})
                 if item.log_extra and log_callback and not (check_i and check_i()):
                     log_callback(f'[{job.title}] {item.log_extra}')
+                if job.term_collector is not None:
+                    job.term_collector.pop_conflicts(g_idx)   # 다른 AI로 넘겨졌다 다시 오는 청크: 지난 시도의 충돌은 버린다
+                conc = (max(1, min(worker.max_concurrent, pending_items or total_items))
+                        if int(worker.ai_target) == int(AiTarget.PLAYGROUND) else worker.max_concurrent)
 
                 result_text, result_lines, result_ignore = await translate_chunk_safe_async(
                     chunk=item.source_text,
@@ -909,7 +1066,7 @@ async def run_multi_translation_batch(
                     thinking_budget=worker.thinking_budget,
                     ai_target=worker.ai_target,
                     semaphore=worker.semaphore,
-                    concurrency=max(1, min(worker.max_concurrent, pending_items or total_items)) if int(worker.ai_target) == int(AiTarget.PLAYGROUND) else worker.max_concurrent,
+                    concurrency=conc,
                     session_id=batch_id,
                     term_collector=job.term_collector,
                     piece_dir=pieces_dir_of(job.ai_dir, item.idx)
@@ -930,6 +1087,54 @@ async def run_multi_translation_batch(
             _is_stopped(check, check_i)
             result_text = strip_new_terms_block(result_text)  # 출력 전 최종 안전장치
 
+            if item.pre_translated is None:
+                async def _again(it):
+                    clear_pieces(job.ai_dir, it.idx)   # 처음 번역 때 저장한 조각에는 틀린 이름이 들어 있다
+                    try:
+                        text, _n, ign = await translate_chunk_safe_async(
+                            chunk=it.source_text, model_name=worker.model_name, safety_settings=safety_settings,
+                            rate_limiter=worker.rate_limiter, temperature=worker.temperature, log_callback=log_callback,
+                            chunk_idx=getattr(it, 'global_idx', it.idx), raw=job.raw, dicts=job.dicts,
+                            check=check, check_i=check_i, br_start=worker.br_start, isno_x=worker.isno_x,
+                            thinking_budget=worker.thinking_budget, ai_target=worker.ai_target,
+                            semaphore=worker.semaphore, concurrency=conc,
+                            session_id=batch_id, term_collector=job.term_collector)
+                    except (ForceStopException, asyncio.CancelledError):
+                        raise
+                    except Exception:
+                        return None
+                    if ign or not text or is_failure_text(text) or (check and check()) or (check_i and check_i()):
+                        return None
+                    return strip_new_terms_block(text)
+
+                def _done():
+                    # 같은 작품(job)에서 이번에 번역한 청크만: 이 청크가 아직 남아 있어 job은 마무리되지 않았다
+                    return [(p, job.items[p], getattr(job.items[p], 'global_idx', job.items[p].idx), t)
+                            for p, t in sorted(job.fresh_text.items()) if p != pos and t]
+
+                async def _save(p, it, text):
+                    try:
+                        write_chunk_cache(f'{job.ai_dir}/{it.idx}.txt', text, it.source_text or it.orig_text)
+                    except Exception as save_err:
+                        if log_callback and not (check_i and check_i()):
+                            log_callback(f'[{job.title}] [{_chunk_tag(it)}] 파일 저장 실패: {save_err}')
+                    _harvest(job.work, it, text, log_callback, check_i, label=f'[{job.title}] ')
+                    job.fresh_text[p] = text
+                    async with lock:
+                        job.translated_parts[p] = text
+                    if chunk_callback:
+                        chunk_callback({'type': 'status', 'session_id': batch_id,
+                                        'idx': getattr(it, 'global_idx', it.idx), 'status': '완료', 'result': text})
+
+                try:
+                    result_text = await _settle_term_conflicts(
+                        job.term_collector, g_idx, item, result_text, worker, batch_id,
+                        _again, _done, _save, log_callback, check, check_i)
+                except (ForceStopException, asyncio.CancelledError):
+                    _save_on_stop(file_path, result_text, item)   # 이 청크는 이미 번역됐다: 다음 실행에서 다시 번역하지 않게
+                    raise
+                job.fresh_text[pos] = result_text   # await 없이 바로 등록: 이후 용어집 수정은 다른 청크가 이 청크를 고친다
+
             try:
                 write_chunk_cache(file_path, result_text, item.source_text or item.orig_text)
                 # 청크가 저장됐으니 나눠 번역한 조각은 필요 없다: 실행 끝(update_failed) 전에 끊기면 남은 조각이 나중에 다시 번역할 때 섞인다
@@ -943,6 +1148,8 @@ async def run_multi_translation_batch(
 
             async with lock:
                 job.ok_now.add(item.idx)
+                if pos in job.fresh_text:
+                    result_text = job.fresh_text[pos]   # 저장을 기다리는 사이 다른 청크가 다시 번역해 저장했을 수 있다
                 job.translated_parts[pos] = result_text
                 job.original_chunks[pos] = item.orig_text
                 job.remaining -= 1

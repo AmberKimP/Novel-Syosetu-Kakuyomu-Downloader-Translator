@@ -484,7 +484,8 @@ class GeminiModel(BaseAiModel):
         config_obj = types.GenerateContentConfig(**config_params)
 
         run = usage.current_run()
-        use_batch = bool(run is not None and run.is_batch(AiTarget.GEMINI) and supports_batch(model_name))
+        use_batch = bool(run is not None and run.is_batch(AiTarget.GEMINI) and supports_batch(model_name)
+                         and not setting.get("no_batch"))
 
         # 진행 중 요청의 추정 비용을 잡아 두어 동시 요청이 비용 상한을 크게 넘지 않게 한다
         reserved = usage.estimate_cost(model_name, len(system_instruction or ""), len(message or ""), use_batch)

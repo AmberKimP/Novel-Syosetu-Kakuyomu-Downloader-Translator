@@ -482,3 +482,25 @@ def test_batch_cancelled_when_polling_gives_up(fast_batch, monkeypatch):
     with pytest.raises(anthropic.InternalServerError):
         _in_run(body, batch=True)
     assert server.cancelled == ["/v1/messages/batches/msgbatch_1/cancel"]
+
+
+def test_no_batch_setting_sends_immediately_even_in_batch_run():
+    """용어 충돌 판단처럼 짧은 요청은 배치 모드 실행 중에도 배치를 기다리지 않고 바로 보낸다."""
+    from tests.test_claude_sdk_wire import _sse
+    paths = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse())
+
+    m = ClaudeModel("k")
+
+    async def body(run):
+        client = anthropic.AsyncAnthropic(api_key="sk-ant-test", max_retries=0,
+                                          http_client=anthropic.DefaultAsyncHttpxClient(transport=httpx.MockTransport(handler)))
+        m.get_client = lambda key=None: client
+        await m.send_text("A", dict(_SETTING, no_batch=True))
+        return run
+
+    run = _in_run(body, batch=True)
+    assert paths == ["/v1/messages"] and run.cost == pytest.approx(140 / 1_000_000)   # 정가: 배치 할인 없음

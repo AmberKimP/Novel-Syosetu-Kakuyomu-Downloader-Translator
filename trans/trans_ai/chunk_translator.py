@@ -757,7 +757,7 @@ async def _translate_chunk_core(
 
                     _is_stopped(check, check_i)
                     if term_collector is not None and new_term_pairs:
-                        term_collector.offer(new_term_pairs, chunk, chunk_label=f'청크 {chunk_idx}')
+                        term_collector.offer(new_term_pairs, chunk, chunk_label=f'청크 {chunk_idx}', chunk_key=chunk_idx)
                     if log_callback and not (check_i and check_i()):
                         if raw:
                             log_callback(f'{prefix_log} -> 성공: (줄바꿈 보존율: {line_ratio:.2f}%)')

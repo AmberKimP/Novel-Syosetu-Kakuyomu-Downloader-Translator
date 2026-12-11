@@ -324,6 +324,25 @@ def merge_terms_into_saved_glossary(title, terms):
         return added
 
 
+def replace_term_in_saved_glossary(title, src, old, new):
+    """저장 용어집의 src 번역을 old -> new 로 바꾼다. 지금 값이 old 일 때만(사용자가 고친 값은 건드리지 않는다)."""
+    if not title:
+        return False
+    with config._SAVE_LOCK:
+        data = config.load_data()
+        dictionary = data.get('dictionary')
+        current = dictionary.get(title) if isinstance(dictionary, dict) else None
+        if not isinstance(current, dict) or current.get(src) != old:
+            return False
+        current = dict(current)
+        current[src] = new
+        dictionary[title] = current
+        data['dictionary'] = dictionary
+        if config.save_data(data) is False:
+            raise OSError('용어집 파일 저장 실패')
+        return True
+
+
 class NewTermCollector:
     """한 번역 작업(작품)의 새 용어 수집기.
 
@@ -343,6 +362,12 @@ class NewTermCollector:
         self._pending_save = None
         self._warned_no_title = False
         self._finished = False
+        # 같은 원어가 다른 번역으로 보고된 경우(동시에 돌던 청크가 서로의 새 용어를 몰랐을 때): term_conflicts가 고른다
+        self._base = set(self._dicts)   # 번역 전부터 있던 용어(사용자 용어집): 바꾸지 않는다
+        self._conflicts = {}            # 청크 번호 -> [(원어, 지금 용어집 번역, 그 청크가 보고한 번역)]
+        self._replaced = []             # 이번 실행에서 바꾼 [(원어, 틀린 번역, 맞는 번역)]: 아직 번역 중이던 청크가 스스로 검사한다
+        self._unsaved_replace = {}      # 저장 용어집에서 바꿀 원어 -> (틀린 번역, 맞는 번역): persist가 쓴다
+        self._retranslating = set()     # 지금 다시 번역 중인 청크 번호 (두 청크가 같은 청크를 함께 다시 번역하지 않게)
 
     def _log(self, msg, force=False):
         if not self.log_callback:
@@ -358,11 +383,15 @@ class NewTermCollector:
         with self._lock:
             return dict(self._dicts)
 
-    def offer(self, pairs, source_text, chunk_label=''):
-        """모델이 보고한 용어를 검증해 작업 용어집에 합친다. 반환: 받아들인 용어 dict."""
+    def offer(self, pairs, source_text, chunk_label='', chunk_key=None):
+        """모델이 보고한 용어를 검증해 작업 용어집에 합친다. 반환: 받아들인 용어 dict.
+
+        chunk_key 를 주면, 용어집에 이미 있는 원어를 다른 번역으로 보고한 것을 그 청크의 충돌로 기록한다."""
         if not pairs:
             return {}
         with self._lock:
+            if chunk_key is not None:
+                self._record_conflicts(pairs, source_text, chunk_key)
             accepted = filter_new_terms(pairs, source_text, self._dicts)
             self._dicts.update(accepted)
             self.added.update(accepted)
@@ -373,6 +402,67 @@ class NewTermCollector:
         if accepted and time.monotonic() - self._last_persist >= PERSIST_INTERVAL_SEC:
             self._schedule_persist()
         return accepted
+
+    def _record_conflicts(self, pairs, source_text, chunk_key):
+        found = self._conflicts.setdefault(chunk_key, [])
+        for src, tgt in pairs:
+            src, tgt = str(src).strip(), str(tgt).strip()
+            cur = self._dicts.get(src)
+            if (cur is None or not tgt or tgt == cur or src not in (source_text or '')
+                    or len(tgt) > _MAX_TARGET_LEN or not _is_valid_target_term(src, tgt)):
+                continue
+            if all(f[0] != src for f in found):
+                found.append((src, cur, tgt))
+        if not found:
+            self._conflicts.pop(chunk_key, None)
+
+    def pop_conflicts(self, chunk_key):
+        """그 청크가 보고한 충돌 [(원어, 지금 용어집 번역, 보고한 번역)]을 꺼낸다."""
+        with self._lock:
+            return self._conflicts.pop(chunk_key, [])
+
+    def is_base(self, src):
+        """번역 전부터 용어집에 있던 용어인가 (사용자 용어집: 자동으로 바꾸지 않는다)."""
+        return src in self._base
+
+    def current(self, src):
+        with self._lock:
+            return self._dicts.get(src)
+
+    def replace(self, src, old, new):
+        """이번 실행에 추가된 용어의 번역을 바꾼다 (지금 값이 old 일 때만). 저장 용어집은 persist가 같은 조건으로 바꾼다."""
+        with self._lock:
+            if src in self._base or self._dicts.get(src) != old:
+                return False
+            self._dicts[src] = new
+            self.added[src] = new
+            self._unsaved[src] = new   # 아직 저장 전이면 새 이름으로 추가된다
+            prev = self._unsaved_replace.get(src)
+            self._unsaved_replace[src] = (prev[0] if prev else old, new)
+            self._replaced.append((src, old, new))
+        self._schedule_persist()
+        return True
+
+    def replaced_history(self):
+        """이번 실행에서 바꾼 [(원어, 틀린 번역, 맞는 번역)]."""
+        with self._lock:
+            return list(self._replaced)
+
+    def known_targets(self):
+        with self._lock:
+            return set(self._dicts.values())
+
+    def claim_retranslate(self, chunk_key):
+        """chunk_key 를 다시 번역해도 되면(아무도 다시 번역하고 있지 않으면) 표시하고 True."""
+        with self._lock:
+            if chunk_key in self._retranslating:
+                return False
+            self._retranslating.add(chunk_key)
+            return True
+
+    def release_retranslate(self, chunk_key):
+        with self._lock:
+            self._retranslating.discard(chunk_key)
 
     def _schedule_persist(self):
         """주기 저장. 이벤트 루프 안이면 파일 I/O를 스레드로 넘겨 번역 작업을 막지 않는다."""
@@ -391,20 +481,31 @@ class NewTermCollector:
         with self._lock:
             pending = dict(self._unsaved)
             self._unsaved.clear()
+            fixes = dict(self._unsaved_replace)
+            self._unsaved_replace.clear()
             self._last_persist = time.monotonic()
-        if not pending:
+        if not pending and not fixes:
             return 0
         if not self.title:
             if not self._warned_no_title:
                 self._warned_no_title = True
                 self._log('[새 용어] 작품명이 없어 새 용어를 용어집에 저장하지 않습니다. (이번 번역에만 사용)', force=True)
             return 0
+        done = []
         try:
-            return len(merge_terms_into_saved_glossary(self.title, pending))
+            count = len(merge_terms_into_saved_glossary(self.title, pending))
+            # 먼저 저장된 틀린 이름을 고친다 (사용자가 그사이 고친 값은 그대로 둔다)
+            for src, (old, new) in fixes.items():
+                replace_term_in_saved_glossary(self.title, src, old, new)
+                done.append(src)
+            return count
         except Exception as e:
             with self._lock:
                 for k, v in pending.items():
                     self._unsaved.setdefault(k, v)
+                for src, fix in fixes.items():
+                    if src not in done:
+                        self._unsaved_replace.setdefault(src, fix)
             self._log(f'[새 용어] 용어집 저장 실패: {e}', force=True)
             return 0
 

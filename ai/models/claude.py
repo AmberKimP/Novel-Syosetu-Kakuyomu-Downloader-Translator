@@ -334,7 +334,7 @@ class ClaudeModel(BaseAiModel):
             params["output_config"] = {"effort": effort}
 
         run = usage.current_run()
-        use_batch = bool(run is not None and run.is_batch(AiTarget.CLAUDE))
+        use_batch = bool(run is not None and run.is_batch(AiTarget.CLAUDE) and not setting.get("no_batch"))
         # 배치는 server-side fallback 파라미터를 받지 않는다
         use_fallback = model_name in _FALLBACK_MODELS and not use_batch
 
