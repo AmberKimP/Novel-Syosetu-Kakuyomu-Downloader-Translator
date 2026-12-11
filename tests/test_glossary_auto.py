@@ -115,45 +115,79 @@ def test_runner_cancel_stops_after_current(app, tmp_path, monkeypatch):
     assert len(FakeExtract.calls) == 1
 
 
-def test_translate_dialog_button_runs_only_empty_works(app, tmp_path, monkeypatch):
+def test_extract_values_follow_translation_settings(app):
+    from glossary.glossary_auto import extract_values
+    assert extract_values(120000) == (3, 5000, 3)                  # 주지 않으면 [21] 기본값
+    assert extract_values(120000, 2000, 6) == (8, 2000, 6)         # 분석량 15,000자 유지 (2,000자 x 8)
+    assert extract_values(9000, 2000, 2) == (None, 2000, 2)        # 분석량 이하이면 전체
+    assert extract_values(120000, 30000, 1) == (1, 30000, 1)
+
+
+def test_translate_start_builds_empty_glossaries_first(app, tmp_path, monkeypatch):
     import glossary.glossary_auto as ga
     import UI.trans_view.dialog as dlg_mod
-    from system.load_save import load_data
+    from system.load_save import load_data, update_data
     FakeExtract.calls = []
     monkeypatch.setattr(ga, 'GlossaryExtractThread', FakeExtract)
-    asked, infos = [], []
-    monkeypatch.setattr(dlg_mod.QMessageBox, 'question',
-                        lambda *a, **k: asked.append(a[2]) or QMessageBox.StandardButton.Yes)
-    monkeypatch.setattr(dlg_mod.QMessageBox, 'information', lambda *a, **k: infos.append(a[2]))
+    monkeypatch.setattr(dlg_mod.QMessageBox, 'information', lambda *a, **k: None)
     d = dlg_mod.TranslateDialog()
+    sp = d.settings_panel
     try:
         a = tmp_path / 'full.txt'; a.write_text('有る作品\n本文', encoding='utf-8')
         b = tmp_path / 'empty.txt'; b.write_text('B\n本文', encoding='utf-8')
         d.file_entries = [{'path': str(a), 'title': '有る作品', 'kind': 'TXT'},
                           {'path': str(b), 'title': '빈작품', 'kind': 'TXT'}]
         d.load_dictionary_for_title()
-        key_a = d.file_entries[0]['key']
-        key_b = d.file_entries[1]['key']
-        from system.load_save import update_data
+        key_a, key_b = d.file_entries[0]['key'], d.file_entries[1]['key']
         update_data(lambda data: data.setdefault('dictionary', {}).update({key_a: {'既存': '기존'}}))
-        btn = d.settings_panel.auto_glossary_btn
-        btn.click()
-        assert asked and '빈작품' in asked[0] and '有る作品' not in asked[0]
-        assert d._auto_glossary_running()
-        # 진행 중에는 번역 시작이 막힌다
-        d.file_path = str(a)
-        d.start_translate()
-        assert any('자동 생성 중' in t for t in infos)
+
+        # 용어집 사용(10-07)이 꺼져 있으면 체크박스도 못 쓰고 생성하지 않는다
+        sp.auto_glossary_check.setChecked(True)
+        sp.glossary_check.setChecked(False)
+        assert not sp.auto_glossary_check.isEnabled() and not sp.auto_glossary_enabled
+        assert d._start_auto_glossary() is False
+        sp.glossary_check.setChecked(True)
+        assert sp.auto_glossary_check.isEnabled() and sp.auto_glossary_enabled
+
+        sp.chars_combo.setCurrentText('2000')
+        sp.concurrency_combo.setCurrentText('2')
+        started = []
+        d.start_translate = lambda: started.append(d._skip_auto_glossary_once)
+        d.show(); QApplication.processEvents()   # 숨은 창이면 이어서 번역하지 않는다
+
+        # 생성 중에 [번역 시작](=용어집 생성 중지)을 누르면 멈추고 번역도 시작하지 않는다
+        assert d._start_auto_glossary() is True
+        assert d._auto_glossary_running() and d.start_btn.text().startswith('용어집 생성 중지')
+        dlg_mod.TranslateDialog.start_translate(d)
         assert _wait(lambda: not d._auto_glossary_running())
+        QTest.qWait(50)
+        assert started == [] and d.start_btn.text() == '번역 시작'
+        assert not load_data()['dictionary'].get(key_b)
+
+        # 끝까지 만들면 빈 작품만 추출해 저장하고 번역을 이어서 시작한다
+        FakeExtract.calls = []
+        assert d._start_auto_glossary() is True
+        assert _wait(lambda: started)
+        assert started == [True]
         assert len(FakeExtract.calls) == 1 and FakeExtract.calls[0]['text'].startswith('B')
+        c = FakeExtract.calls[0]
+        assert (c['chunk'], c['concurrency'], c['max_chunks']) == (2000, 2, None)
         assert load_data()['dictionary'][key_b] == {'B語': 'B어', '共通': '공통'}
         assert d.dictionaries_by_title[key_b] == {'B語': 'B어', '共通': '공통'}
-        assert '(2개)' in d.settings_panel.dictionary_rows[key_b].text()
-        assert btn.text() == '빈 용어집 자동 생성'
-        # 다시 누르면 빈 작품이 없다
-        infos.clear()
-        btn.click()
-        assert infos == ['용어가 없는 작품이 없습니다.']
+        # 이제 빈 작품이 없다: 바로 번역
+        assert d._start_auto_glossary() is False
+
+        # '닫을까요?' 질문 중에 생성이 끝나면 기다렸다가, 아니요면 그때 번역을 이어서 시작한다
+        update_data(lambda data: data['dictionary'].pop(key_b, None))
+        d.dictionaries_by_title.pop(key_b, None)
+        started.clear()
+        assert d._start_auto_glossary() is True
+        d.begin_close_prompt()
+        assert _wait(lambda: not d._auto_glossary_running())
+        QTest.qWait(50)
+        assert started == []
+        d.end_close_prompt(False)
+        assert _wait(lambda: started) and started == [True]
     finally:
         d.hide(); d.deleteLater()
 

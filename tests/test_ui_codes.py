@@ -386,7 +386,7 @@ def test_about_to_quit_removes_filter(app):
 # 실수로 번호가 바뀌면 여기서 걸린다. 의도한 변경이면 이 표와 DESIGN.md 를 같이 고친다.
 PIN_TRANSLATE = [
     ('10-01', '파일 찾기'), ('10-02', '추가'), ('10-03', '조회'), ('10-04', '검사하기'),
-    ('10-05', '저장'), ('10-06', '불러오기'), ('10-07', '활성'), ('10-08', '번역 중 새 용어 자동 추가'),
+    ('10-05', '저장'), ('10-06', '불러오기'), ('10-07', '번역에 용어집 사용'), ('10-08', '번역 중 새 용어 자동 추가'),
     ('10-09', '설정 전체 저장'), ('10-10', ''), ('10-11', '로그 추적 ON'), ('10-12', '지우기'),
     ('10-13', '번역 시작'), ('10-E01', 'QLineEdit'), ('10-E02', 'QLineEdit'), ('10-E03', 'selectedModelDisplay'),
     ('10-E04', 'detail_description'), ('10-C01', 'QComboBox'), ('10-C02', 'QComboBox'), ('10-C03', 'QComboBox'),
@@ -424,8 +424,8 @@ def test_pin_translate_dialog(app):
         late = [b for b in ui_codes.buttons_of(d) if ui_codes._rank(b, d)]
         n_fixed = sum(1 for c, _ in PIN_TRANSLATE if c[3:].isdigit())
         assert late and all(int(ui_codes.button_code(b)[3:]) > n_fixed for b in late)
-        # 용어집 탭 '빈 용어집 자동 생성'은 LAST: 맨 끝 번호
-        assert ui_codes.buttons_of(d)[-1] is d.settings_panel.auto_glossary_btn
+        # 용어집 탭 '번역 시작 시 빈 용어집 자동 생성'은 LAST: 맨 끝 번호 (버튼에서 체크박스로 바뀌어도 그대로)
+        assert ui_codes.buttons_of(d)[-1] is d.settings_panel.auto_glossary_check
         # 실제 창에서 켜고 끄기
         d.show(); QApplication.processEvents()
         btns = ui_codes.buttons_of(d)

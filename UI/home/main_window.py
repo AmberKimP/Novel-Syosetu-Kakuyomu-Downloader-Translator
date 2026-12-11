@@ -480,13 +480,23 @@ class MainWindow(QMainWindow):
         except RuntimeError:
             translating = auto_glossary = False
         if auto_glossary:
-            ans = QMessageBox.question(
-                self, '종료 확인',
-                '용어집 자동 생성이 진행 중입니다.\n중지하고 프로그램을 종료할까요?\n'
-                '(이미 끝난 작품의 용어집은 저장되어 있습니다)',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No)
-            if ans != QMessageBox.StandardButton.Yes:
+            # 질문 중에 생성이 끝나도 번역창이 번역을 이어서 시작하지 않게 한다 (답에 따라 정한다)
+            dlg.begin_close_prompt()
+            closing = False
+            try:
+                ans = QMessageBox.question(
+                    self, '종료 확인',
+                    '용어집 자동 생성이 진행 중입니다.\n중지하고 프로그램을 종료할까요?\n'
+                    '(이미 끝난 작품의 용어집은 저장되어 있습니다)',
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No)
+                closing = ans == QMessageBox.StandardButton.Yes
+            finally:
+                try:
+                    dlg.end_close_prompt(closing)
+                except RuntimeError:   # 번역창 C++ 객체가 이미 없다
+                    pass
+            if not closing:
                 return False
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:

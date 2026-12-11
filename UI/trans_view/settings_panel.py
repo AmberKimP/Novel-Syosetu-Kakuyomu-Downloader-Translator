@@ -246,26 +246,24 @@ class SettingsPanel(QTabWidget):
         self.dict_scroll.setWidget(self.dict_list_widget)
         tl.addWidget(self.dict_scroll, 1)
 
-        row = create_layout('h')
-        row.addWidget(create_label('번역에 용어집 사용'))
-        row.addStretch(1)
-        self.glossary_toggle_btn = create_button('', self.toggle_glossary, w=78, checkable=True)
-        row.addWidget(self.glossary_toggle_btn)
-        tl.addLayout(row)
+        self.glossary_check = QCheckBox('번역에 용어집 사용')
+        self.glossary_check.setChecked(True)
+        self.glossary_check.toggled.connect(self.toggle_glossary)
+        tl.addWidget(self.glossary_check)
 
         self.auto_new_terms_check = QCheckBox('번역 중 새 용어 자동 추가')
         self.auto_new_terms_check.setChecked(True)
         self.auto_new_terms_check.setToolTip('번역하면서 AI가 찾은 새 고유명사(인물·지명·단체·스킬)를 해당 작품 용어집에 자동으로 추가합니다.\n용어집 사용이 활성일 때만 동작합니다.')
         tl.addWidget(self.auto_new_terms_check)
 
-        self.auto_glossary_btn = create_button('빈 용어집 자동 생성')
-        self.auto_glossary_btn.setToolTip(
-            '번역 목록에서 용어가 하나도 없는 작품마다 AI 용어집 추출을 차례로 실행해 바로 저장합니다.\n'
-            '[AI 용어집 추가] 창의 기본값(분석 3청크·청크 5,000자·동시 3개)과 선택(●)한 모델을 씁니다.\n'
-            '진행 중에 다시 누르면 중지합니다.')
-        # 나중에 추가된 버튼: 이 창의 다른 LAST 위젯·LATE 행보다도 뒤 번호를 받도록 2 (기존 번호가 밀리지 않게)
-        self.auto_glossary_btn.setProperty(ui_codes.LAST, 2)
-        tl.addWidget(self.auto_glossary_btn)
+        self.auto_glossary_check = QCheckBox('번역 시작 시 빈 용어집 자동 생성')
+        self.auto_glossary_check.setToolTip(
+            '[번역 시작]을 누르면 번역 목록에서 용어가 하나도 없는 작품마다 AI 용어집 추출을 먼저 실행해 저장한 뒤 번역합니다.\n'
+            '선택(●)한 모델과 매개변수 탭의 청크 글자수·동시 작업 수를 씁니다 (분석량은 약 15,000자). AI 요청 비용이 듭니다.\n'
+            '용어집 사용이 체크되어 있을 때만 쓸 수 있습니다. 생성 중에 [번역 시작] 버튼을 누르면 중지합니다.')
+        # 나중에 추가된 위젯: 이 창의 다른 LAST 위젯·LATE 행보다도 뒤 번호를 받도록 2 (기존 번호가 밀리지 않게)
+        self.auto_glossary_check.setProperty(ui_codes.LAST, 2)
+        tl.addWidget(self.auto_glossary_check)
 
         self.set_dictionary_titles([], lambda _t: self.dictionary_btn.click())
 
@@ -745,9 +743,16 @@ class SettingsPanel(QTabWidget):
     def auto_new_terms_enabled(self):
         return self.auto_new_terms_check.isChecked()
 
+    @property
+    def auto_glossary_enabled(self):
+        """번역 시작 시 빈 용어집 자동 생성: 용어집 사용이 꺼져 있으면 체크와 상관없이 하지 않는다."""
+        return self.glossary_enabled and self.auto_glossary_check.isChecked()
+
     def update_glossary_button(self):
-        self.glossary_toggle_btn.setText('활성' if self.glossary_enabled else '비활성')
-        self.glossary_toggle_btn.setChecked(self.glossary_enabled)
+        self.glossary_check.blockSignals(True)
+        self.glossary_check.setChecked(self.glossary_enabled)
+        self.glossary_check.blockSignals(False)
+        self.auto_glossary_check.setEnabled(self.glossary_enabled)
 
     def on_inspect_mode_changed(self, mode_text):
         is_ratio = mode_text == '비율 모드'

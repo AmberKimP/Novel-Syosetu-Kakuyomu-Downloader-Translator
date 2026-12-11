@@ -1,6 +1,6 @@
 import threading
 import uuid
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from ai.models.playground import PlaygroundModel
 from PySide6.QtWidgets import (
     QDialog, QWidget, QSizePolicy, QProgressBar, QMessageBox
@@ -44,7 +44,10 @@ class TranslateDialog(QDialog):
         self.file_key = ''
         self.dict_dialogs = {}
         self.translate_thread = None  # 이름이 thread 면 QObject.thread() 를 가린다
-        self.auto_glossary_runner = None  # 용어집 탭 '빈 용어집 자동 생성'
+        self.auto_glossary_runner = None  # 용어집 탭 '번역 시작 시 빈 용어집 자동 생성'
+        self._skip_auto_glossary_once = False  # 용어집 생성이 끝나 번역을 이어서 시작할 때: 다시 생성하지 않는다
+        self._close_prompt = False      # '닫을까요?' 질문 중: 용어집 생성이 끝나도 번역을 이어서 시작하지 않는다
+        self._continue_pending = False  # 질문 중에 생성이 끝났다: '아니요'면 그때 번역을 이어서 시작한다
         self.current_run_id = None
 
         self.setWindowTitle('AI 번역')
@@ -120,7 +123,6 @@ class TranslateDialog(QDialog):
         # API 키는 입력 중에 저장하지 않는다: 시작·닫기·'설정 전체 저장' 때 save_app_settings가 타깃별로 반영한다
 
         self.settings_panel.dictionary_btn.clicked.connect(self.open_dictionary_dialog)
-        self.settings_panel.auto_glossary_btn.clicked.connect(self.toggle_auto_glossary)
         self.settings_panel.preset_save_btn.clicked.connect(self.save_preset)
         self.settings_panel.preset_load_btn.clicked.connect(self.load_preset)
 
@@ -300,53 +302,57 @@ class TranslateDialog(QDialog):
                 jobs.append((key, name or key, paths))
         return jobs
 
-    def toggle_auto_glossary(self):
-        if self._auto_glossary_running():
-            self.auto_glossary_runner.cancel()
-            return
-        if self.is_trans:
-            QMessageBox.information(self, '알림', '번역 중에는 용어집 자동 생성을 시작할 수 없습니다.\n번역이 끝나거나 중지한 뒤 다시 시도하세요.')
-            return
-        if not self.file_entries:
-            QMessageBox.warning(self, '알림', '먼저 번역할 파일을 선택하세요.')
-            return
+    def _start_auto_glossary(self):
+        """[번역 시작] 전에 용어가 없는 작품의 용어집을 AI로 만든다. 시작했으면 True: 끝나면 번역을 이어서 시작한다.
+
+        용어집 탭 '번역 시작 시 빈 용어집 자동 생성'이 체크되어 있고(용어집 사용도 체크) 빈 작품이 있을 때만.
+        청크 글자수·동시 작업 수는 매개변수 탭 값을 쓴다."""
+        if not self.settings_panel.auto_glossary_enabled or not self.file_entries:
+            return False
         try:
             self.load_dictionary_for_title()  # 다른 곳에서 바뀐 용어집을 반영한 뒤 고른다
         except Exception as e:
             self.log_panel.add_log(f'용어집 다시 읽기 실패: {e}')
         jobs = self._empty_glossary_jobs()
         if not jobs:
-            QMessageBox.information(self, '용어집 자동 생성', '용어가 없는 작품이 없습니다.')
-            return
-
+            return False
+        try:
+            chunk_size = int(self.settings_panel.chars_combo.currentText())
+            concurrency = int(self.settings_panel.concurrency_combo.currentText())
+        except ValueError:
+            chunk_size = concurrency = None   # 기본값([21] 창)으로
         model_name, rpm, ai_target = self._glossary_model()
         model_name = model_name or trans_config.MODEL_NAME
-        names = [name for _k, name, _p in jobs]
-        shown = '\n'.join(f' - {n}' for n in names[:10]) + (f'\n 외 {len(names) - 10}개' if len(names) > 10 else '')
-        answer = QMessageBox.question(
-            self, '빈 용어집 자동 생성',
-            f"용어가 없는 작품 {len(jobs)}개의 용어집을 AI로 만들어 바로 저장합니다.\n\n{shown}\n\n"
-            f"모델: {model_name}\n"
-            "설정: [AI 용어집 추가] 기본값 (분석 3청크(작으면 전체) · 청크 5,000자 · 동시 3개)\n"
-            "AI 요청 비용이 듭니다. 진행할까요?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No)
-        if answer != QMessageBox.StandardButton.Yes:
-            return
 
-        runner = GlossaryAutoRunner(jobs, model_name, rpm, ai_target, parent=self)
+        runner = GlossaryAutoRunner(jobs, model_name, rpm, ai_target, parent=self,
+                                    chunk_size=chunk_size, concurrency=concurrency)
         runner.log.connect(self.log_panel.add_log)
         runner.chunk.connect(self.log_panel.handle_chunk_event)
         runner.progress.connect(self._on_auto_glossary_progress)
         runner.saved.connect(self._on_auto_glossary_saved)
         runner.finished.connect(self._on_auto_glossary_finished)
         self.auto_glossary_runner = runner
+        self._set_settings_locked(True)
+        self.start_btn.setText('용어집 생성 중지')
         self.log_panel.reset_time()
-        self.log_panel.add_log(f'[용어집 자동 생성] 시작: {len(jobs)}개 작품 / 모델: {model_name}')
-        runner.start()
+        names = ', '.join(name for _k, name, _p in jobs[:10]) + (f' 외 {len(jobs) - 10}개' if len(jobs) > 10 else '')
+        self.log_panel.add_log(
+            f'[용어집 자동 생성] 번역 전에 용어가 없는 작품 {len(jobs)}개의 용어집을 만듭니다: {names} / 모델: {model_name} / '
+            f'청크 {chunk_size or "기본값"}자 · 동시 {concurrency or "기본값"}개. [용어집 생성 중지]를 누르면 번역도 시작하지 않습니다.')
+        try:
+            runner.start()
+        except Exception as e:
+            # 첫 작품 준비(원문 읽기·스레드 시작)에서 실패: 잠금·버튼을 되돌려 화면이 고착되지 않게 한다
+            self.auto_glossary_runner = None
+            runner.deleteLater()
+            self._set_settings_locked(False)
+            self.start_btn.setText('번역 시작')
+            self.log_panel.add_log(f'[용어집 자동 생성] 시작 실패: {e}. 번역을 시작하지 않았습니다.')
+            return True
+        return True
 
     def _on_auto_glossary_progress(self, i, total, name):
-        self.settings_panel.auto_glossary_btn.setText(f'자동 생성 중지 ({i}/{total})')
+        self.start_btn.setText(f'용어집 생성 중지 ({i}/{total})')
         self.log_panel.add_log(f'[용어집 자동 생성] ({i}/{total}) {name}')
 
     def _on_auto_glossary_saved(self, key, full):
@@ -361,7 +367,8 @@ class TranslateDialog(QDialog):
         runner, self.auto_glossary_runner = self.auto_glossary_runner, None
         if runner is not None:
             runner.deleteLater()
-        self.settings_panel.auto_glossary_btn.setText('빈 용어집 자동 생성')
+        self._set_settings_locked(False)
+        self.start_btn.setText('번역 시작')
         parts = [f"완료 {len(result['ok'])}개"]
         for k, label in (('empty', '용어 없음'), ('failed', '실패'), ('skipped', '원문 없음')):
             if result[k]:
@@ -369,8 +376,43 @@ class TranslateDialog(QDialog):
         summary = ' / '.join(parts)
         head = '중지됨' if result['cancelled'] else '종료'
         self.log_panel.add_log(f'[용어집 자동 생성] {head}: {summary}')
-        if self.isVisible() and not getattr(self, '_exiting', False):
-            QMessageBox.information(self, '용어집 자동 생성', f'용어집 자동 생성 {head}\n\n' + summary.replace(' / ', '\n'))
+        if result['cancelled'] or getattr(self, '_exiting', False):
+            self.log_panel.add_log('[용어집 자동 생성] 중지했으므로 번역을 시작하지 않았습니다 (끝난 작품의 용어집은 저장됨).')
+            return
+        # 실패·용어 없음인 작품은 용어집 없이 번역한다
+        if self._close_prompt:
+            self._continue_pending = True   # '닫을까요?'에 답한 뒤 정한다
+            return
+        self.start_btn.setEnabled(False)   # 이어서 시작하기 전에 눌려 번역이 두 번 시작되지 않게
+        QTimer.singleShot(0, self._continue_after_glossary)
+
+    def _continue_after_glossary(self):
+        """용어집 생성이 끝난 뒤 번역을 이어서 시작한다. 그사이 번역이 시작됐거나 창을 닫는 중이면 하지 않는다."""
+        self.start_btn.setEnabled(True)
+        if self.is_trans or self._auto_glossary_running() or getattr(self, '_exiting', False) or not self.isVisible():
+            return
+        self._skip_auto_glossary_once = True
+        self.start_translate()
+
+    def begin_close_prompt(self):
+        """'닫을까요?' 질문을 띄우기 전: 질문 중에 용어집 생성이 끝나도 번역을 시작하지 않게 한다."""
+        self._close_prompt = True
+        self._continue_pending = False
+
+    def end_close_prompt(self, closing):
+        """질문이 끝난 뒤: 닫으면 남은 생성을 멈추고, 닫지 않으면 질문 중에 끝난 생성 뒤의 번역을 이어서 시작한다."""
+        self._close_prompt = False
+        pending, self._continue_pending = self._continue_pending, False
+        if closing:
+            runner = self.auto_glossary_runner
+            if runner is not None:
+                self._exiting = True  # 닫으면서 중지: 완료 알림 창은 띄우지 않는다
+                try:
+                    runner.cancel()
+                finally:
+                    self._exiting = False
+        elif pending:
+            QTimer.singleShot(0, self._continue_after_glossary)
 
     def open_dictionary_dialog(self, target_title=None):
         title = self.file_key if (target_title is None or target_title is False) else target_title
@@ -466,8 +508,13 @@ class TranslateDialog(QDialog):
             return
 
         if self._auto_glossary_running():
-            QMessageBox.information(self, '알림', '용어집 자동 생성 중입니다.\n끝나거나 [자동 생성 중지]를 누른 뒤 번역을 시작하세요.')
+            # 번역 전 용어집 생성 중: 이 버튼은 '용어집 생성 중지'
+            runner = self.auto_glossary_runner
+            if runner.cancelled:
+                self.log_panel.add_log('[용어집 자동 생성] 중지 처리 중입니다: 진행 중이던 요청이 끝나면 멈춥니다.')
+            runner.cancel()
             return
+        skip_auto_glossary, self._skip_auto_glossary_once = self._skip_auto_glossary_once, False
         # 종료하려다 취소했거나(다른 창에서 아니요·Windows 종료 취소) 남은 표시: 새 실행의 결과 알림을 막지 않게 끈다
         self._exiting = False
 
@@ -497,6 +544,9 @@ class TranslateDialog(QDialog):
             self.settings_panel.focus_api_sub_tab(target)
             QMessageBox.warning(self, '알림', f'{missing} API 키가 설정되지 않았습니다.\n[API 설정] 탭에서 키를 입력하세요.')
             return
+
+        if not skip_auto_glossary and self._start_auto_glossary():
+            return   # 용어집을 다 만들면 _on_auto_glossary_finished가 번역을 이어서 시작한다
 
         model_names = ','.join(x['model'] for x in model_configs)
         rpms = tuple(x['rpm'] for x in model_configs)
@@ -736,21 +786,22 @@ class TranslateDialog(QDialog):
         super().closeEvent(event)
 
     def _confirm_stop_auto_glossary(self):
-        """용어집 자동 생성 중 창 닫기: '예'면 중지하고 닫는다. 창이 숨으면 진행·결과가 안 보이므로 묻는다."""
-        ans = QMessageBox.question(
-            self, '용어집 자동 생성 중',
-            '용어집 자동 생성이 진행 중입니다.\n중지하고 창을 닫을까요?\n'
-            '(이미 끝난 작품의 용어집은 저장되어 있습니다. 아니요를 누르면 창이 열린 채로 계속합니다)',
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No)
-        if ans != QMessageBox.StandardButton.Yes:
-            return False
-        self._exiting = True  # 닫으면서 중지: 완료 알림 창은 띄우지 않는다
+        """용어집 자동 생성 중 창 닫기: '예'면 중지하고 닫는다. 창이 숨으면 진행·결과가 안 보이므로 묻는다.
+
+        질문 창이 떠 있는 동안 생성이 끝날 수 있다: 그때 번역을 이어서 시작하지 않고 답을 기다린다."""
+        self.begin_close_prompt()
+        closing = False
         try:
-            self.auto_glossary_runner.cancel()
+            ans = QMessageBox.question(
+                self, '용어집 자동 생성 중',
+                '용어집 자동 생성이 진행 중입니다.\n중지하고 창을 닫을까요?\n'
+                '(이미 끝난 작품의 용어집은 저장되어 있습니다. 아니요를 누르면 창이 열린 채로 계속합니다)',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            closing = ans == QMessageBox.StandardButton.Yes
         finally:
-            self._exiting = False
-        return True
+            self.end_close_prompt(closing)
+        return closing
 
     def reject(self):
         # Esc 키는 closeEvent를 거치지 않고 reject()로 바로 온다 (Qt 6.3+)

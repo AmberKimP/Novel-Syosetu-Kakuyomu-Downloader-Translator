@@ -66,6 +66,7 @@ def load_app_settings(settings_panel, model_panel, status_callback, log_callback
     set_combo_value(settings_panel.chars_combo, max_chars)
 
     settings_panel.glossary_enabled = bool(data.get('translate_glossary_enabled', True))
+    settings_panel.auto_glossary_check.setChecked(bool(data.get('translate_auto_glossary', False)))
     settings_panel.update_glossary_button()
     auto_new_terms = bool(data.get('translate_auto_new_terms', True))
     settings_panel.auto_new_terms_check.setChecked(auto_new_terms)
@@ -197,6 +198,7 @@ def save_app_settings(settings_panel, model_panel, log_callback):
                 'translate_thinking_budget': first['thinking_budget'],
                 'translate_max_chars': int(settings_panel.chars_combo.currentText()),
                 'translate_glossary_enabled': settings_panel.glossary_enabled,
+                'translate_auto_glossary': settings_panel.auto_glossary_check.isChecked(),
                 'translate_auto_new_terms': settings_panel.auto_new_terms_enabled,
                 'translate_claude_budget': settings_panel.claude_budget_usd,
                 'translate_claude_batch': settings_panel.claude_batch_enabled,

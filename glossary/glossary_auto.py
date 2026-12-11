@@ -1,6 +1,7 @@
-"""[10] 용어집 탭 '빈 용어집 자동 생성': 용어가 없는 작품마다 AI 용어집 추출을 차례로 돌려 저장한다.
+"""[10] 용어집 탭 '번역 시작 시 빈 용어집 자동 생성': 용어가 없는 작품마다 AI 용어집 추출을 차례로 돌려 저장한다.
 
-[21] AI 용어집 추가 창을 열었을 때의 기본값(default_ai_values)을 그대로 쓰고, 창 없이 바로 저장한다.
+청크 글자수·동시 작업 수를 주지 않으면 [21] AI 용어집 추가 창의 기본값(default_ai_values)을 쓴다.
+주면(번역창의 청크 글자수·동시 작업) 그 값으로 나누되, 분석량은 기본값과 같은 글자 수로 맞춘다. 창 없이 바로 저장한다.
 한 번에 한 작품씩 돌린다(동시에 여러 작품을 돌리면 요청 속도 제한에 걸리기 쉽다).
 """
 import threading
@@ -12,7 +13,9 @@ from ai.models.playground import PlaygroundModel
 from main.thread_pyqt import GlossaryExtractThread, start_glossary_thread
 from system.debug_log import get_logger
 from system.load_save import update_data
-from glossary.trans_glossary import default_ai_values, read_source_text
+from glossary.trans_glossary import (
+    DEFAULT_ANALYZE_CHUNKS, DEFAULT_CHUNK_SIZE, default_ai_values, read_source_text,
+)
 
 try:
     from shiboken6 import isValid as _is_valid
@@ -21,6 +24,22 @@ except Exception:  # pragma: no cover
         return True
 
 logger = get_logger("glossary")
+
+
+def extract_values(text_length, chunk_size=None, concurrency=None):
+    """(분석 청크 수 또는 None=전체, 청크 글자수, 동시 작업 수).
+
+    chunk_size 를 주면 그 크기로 나누고, 분석량은 기본값(DEFAULT_ANALYZE_CHUNKS x DEFAULT_CHUNK_SIZE 글자)에 맞춘다:
+    청크 수만 고정하면 청크가 작을 때 분석량이 너무 적고 클 때 비용이 커진다."""
+    max_chunks, chunk, conc = default_ai_values(text_length)
+    if chunk_size:
+        chunk = max(1, int(chunk_size))
+        total = max(1, -(-max(0, int(text_length or 0)) // chunk))
+        budget = max(1, -(-(DEFAULT_ANALYZE_CHUNKS * DEFAULT_CHUNK_SIZE) // chunk))
+        max_chunks = None if total <= budget else budget
+    if concurrency:
+        conc = max(1, int(concurrency))
+    return max_chunks, chunk, conc
 
 
 def save_new_terms(key, terms):
@@ -60,8 +79,10 @@ class GlossaryAutoRunner(QObject):
     chunk = Signal(dict)                 # 청크 진행(로그 패널의 청크 창용)
     finished = Signal(dict)              # 결과 요약
 
-    def __init__(self, jobs, model, rpm, ai_target, parent=None):
+    def __init__(self, jobs, model, rpm, ai_target, parent=None, chunk_size=None, concurrency=None):
         super().__init__(parent)
+        self.chunk_size = chunk_size
+        self.concurrency = concurrency
         self.jobs = list(jobs)
         self.model = model
         self.rpm = rpm
@@ -112,7 +133,7 @@ class GlossaryAutoRunner(QObject):
             QTimer.singleShot(0, self._next)
             return
 
-        max_chunks, chunk, concurrency = default_ai_values(len(text))
+        max_chunks, chunk, concurrency = extract_values(len(text), self.chunk_size, self.concurrency)
         self.session_id = f"glossary_auto_{uuid.uuid4().hex[:8]}"
         th = GlossaryExtractThread(
             text, 100, chunk, self.model, self.rpm, None,
