@@ -92,3 +92,22 @@ def test_rebuild_failure_is_logged(monkeypatch, tmp_path, caplog):
     with caplog.at_level(logging.ERROR, logger="app.epub"):
         assert change_translator.Change_file(str(backup), chunk=10000) == ""
     assert any("EPUB 재생성 실패" in r.getMessage() and r.exc_info for r in caplog.records)
+
+
+def test_plain_txt_keeps_all_chapters(outfolder, monkeypatch):
+    # 앱 형식(+---+)이 아닌 일반 TXT: 예전에는 장이 0개가 되어 본문이 통째로 빠졌다
+    monkeypatch.chdir(outfolder)
+    import xml.dom.minidom
+    import zipfile
+    src = outfolder / "평범한 소설 1-2.txt"
+    src.write_text("﻿## 프롤로그: 시작\n\n첫 줄 & 둘째.\n\n========\n\n## 제1장: 끝\n\n마지막 줄.\n", encoding="utf-8")
+    assert down.create_epub_from_merged_txt(str(src)) is True
+    with zipfile.ZipFile(outfolder / "epub" / "평범한 소설 1-2.epub") as z:
+        chapters = sorted(n for n in z.namelist() if "chapter_" in n)
+        assert len(chapters) == 2
+        for n in chapters:
+            xml.dom.minidom.parseString(z.read(n))  # 맨 & 가 있으면 여기서 깨진다
+        body = "".join(z.read(n).decode("utf-8") for n in chapters)
+    assert "프롤로그: 시작" in body and "제1장: 끝" in body
+    assert "첫 줄 &amp; 둘째." in body and "마지막 줄." in body
+    assert "========" not in body and "## " not in body

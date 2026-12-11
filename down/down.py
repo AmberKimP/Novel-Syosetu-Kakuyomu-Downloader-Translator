@@ -101,6 +101,28 @@ def epub_out_dir(out_base, translated):
     return os.path.join(folder, TRANSLATED_EPUB_DIR) if translated else folder
 
 
+_PLAIN_SEP_RE = re.compile(r"^\s*([=\-*_])\1{3,}\s*$")
+_PLAIN_HEADING_RE = re.compile(r"^\s*#{1,3}\s+(.+?)\s*#*\s*$")
+
+
+def plain_txt_to_raw(content, title):
+    """앱 형식(+---+ 구분자, (raw) 머리줄)이 아닌 일반 TXT 를 원문(raw) 형식으로 바꾼다.
+    예전에는 이런 파일이 비-raw 경로로 가서 구분자가 없으니 장이 0개가 되고, 본문 전체가 빠진 채
+    표지와 제목 쪽만 있는 EPUB 이 만들어졌다.
+    `## 제목` 줄을 장 제목으로 삼고, 장 사이의 `====`·`----` 같은 구분선은 버린다.
+    제목 줄이 없으면 본문 전체가 한 장이 된다(raw 경로의 대체 처리)."""
+    out = [title, "", "(raw)", "+---+"]
+    for line in content.split("\n"):
+        if _PLAIN_SEP_RE.match(line):
+            continue
+        m = _PLAIN_HEADING_RE.match(line)
+        if m:
+            out += ["", "=" * 30, m.group(1), "=" * 30, ""]
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
 def is_translated_txt(path):
     """번역이 남기는 병합 txt 폴더({OUTFOLDER}/epub/txt)의 파일인가: 직접 EPUB으로 다시 만들 때 번역 폴더에 넣는다."""
     try:
@@ -128,7 +150,7 @@ def create_epub_from_merged_txt(input_txt_path="", base_dir=".", txt_value="", R
             if not os.path.exists(input_txt_path):
                 return False
             try:
-                with open(input_txt_path, "r", encoding="utf-8") as f:
+                with open(input_txt_path, "r", encoding="utf-8-sig") as f:
                     content = f.read()
             except UnicodeDecodeError:
                 with open(input_txt_path, "r", encoding="cp949") as f:
@@ -146,6 +168,9 @@ def create_epub_from_merged_txt(input_txt_path="", base_dir=".", txt_value="", R
                 content = f"{ff}\n{s}\n+---+\n" + content
                 RAW = True
         content = content.replace("\r\n", "\n").replace("\r", "\n")
+        if not RAW and input_txt_path and txt_value == "" and downin.SPLIT_POINT not in content:
+            content = plain_txt_to_raw(content, os.path.splitext(os.path.basename(input_txt_path))[0])
+            RAW = True
         delimiter = downin.SPLIT_POINT
         out_folder_base = downin.base_data.OUTFOLDER
         src_img_dir = os.path.join(out_folder_base, "img")
@@ -324,6 +349,7 @@ def create_epub_from_merged_txt(input_txt_path="", base_dir=".", txt_value="", R
                         continue
                     cleaned, ruby_map = protect_ruby_tags(cleaned)
                     cleaned = cleaned.replace("「", "“").replace("」", "”").replace("｢", "“").replace("｣", "”").replace("<", "〈").replace(">", "〉")
+                    cleaned = re.sub(r"&(?!#?\w+;)", "&amp;", cleaned)  # 맨 & 는 XHTML 을 깨뜨려 그 뒤 본문이 안 보인다
                     cleaned = re.sub(r"\*\*(.*?)\*\*", r"<b>\1</b>", cleaned)
                     if ruby_map:
                         cleaned = restore_ruby_tags(cleaned, ruby_map)
@@ -417,6 +443,7 @@ def create_epub_from_merged_txt(input_txt_path="", base_dir=".", txt_value="", R
                             if globals().get("USE_Quotation_marks", True)
                             else protected_line
                         )
+                        cleaned = re.sub(r"&(?!#?\w+;)", "&amp;", cleaned)  # 맨 & 는 XHTML 을 깨뜨려 그 뒤 본문이 안 보인다
                         cleaned = re.sub(r"\*\*(.*?)\*\*", r"<b>\1</b>", cleaned)
                         if ruby_map:
                             cleaned = restore_ruby_tags(cleaned, ruby_map)
