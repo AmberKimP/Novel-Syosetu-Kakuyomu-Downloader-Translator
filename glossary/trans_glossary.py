@@ -306,7 +306,7 @@ class DictionaryDialog(QDialog):
         layout.addLayout(bottom_layout)
 
         # 초기화 버튼은 작업 줄에 보이지만, 위젯 트리에는 맨 뒤에 붙여(이미 설치된 레이아웃에 추가하면 그때 부모가 정해진다)
-        # 기존 버튼 번호(20-01~20-05)를 밀지 않고 20-06 을 받는다.
+        # 기존 버튼 번호(20-b01~20-b05)를 밀지 않고 20-b06 을 받는다.
         reset_btn = QPushButton('초기화')
         reset_btn.setObjectName('dictionaryAdd')
         reset_btn.setMinimumHeight(36)
@@ -425,7 +425,7 @@ class DictionaryDialog(QDialog):
     def read_source_text(self):
         """이 용어집에 속한 파일(들)의 원문을 이어 붙인다.
 
-        예전에는 부모 창의 file_path(번역 목록의 첫 파일)만 읽었다. [10-02] 추가로 파일을 덧붙이면
+        예전에는 부모 창의 file_path(번역 목록의 첫 파일)만 읽었다. [10-b02] 추가로 파일을 덧붙이면
         첫 파일은 예전에 넣은 다른 작품이라, 선택한 작품이 아닌 엉뚱한 원문으로 용어집이 만들어졌다.
         """
         parent = self.parent()

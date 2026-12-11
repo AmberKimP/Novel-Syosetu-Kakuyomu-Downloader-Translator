@@ -129,7 +129,7 @@ def test_toggle_relabels_and_restores(app):
     QApplication.processEvents()
     size_a = w.b_a.size()
     _ctrl_d(w)
-    assert (w.b_a.text(), w.b_b.text(), w.b_c.text()) == ("F0-01", "F0-02", "F0-03")
+    assert (w.b_a.text(), w.b_b.text(), w.b_c.text()) == ("F0-b01", "F0-b02", "F0-b03")
     assert w.b_a.minimumSize() == size_a
     assert w.b_a.property("_ui_code_orig_text") == "가"
     assert _badge(w.edit) is not None and _badge(w.edit).text() == "F0-E01"
@@ -147,7 +147,7 @@ def test_new_window_labeled_and_app_text_change_kept(app):
     _ctrl_d(w1)
     w2 = _window()
     QTest.qWait(50)
-    assert w2.b_a.text() == "F0-01"
+    assert w2.b_a.text() == "F0-b01"
     w2.b_a.setText("바뀜")
     _ctrl_d(w1)
     assert w2.b_a.text() == "바뀜" and w2.b_b.text() == "나"
@@ -159,14 +159,14 @@ def test_click_in_debug_copies_and_swallows(app):
     w = _window()
     _ctrl_d(w)
     QTest.mouseClick(w.b_b, Qt.MouseButton.LeftButton)
-    assert QApplication.clipboard().text() == "F0-02"
+    assert QApplication.clipboard().text() == "F0-b02"
     assert w.fired == []
     w.b_c.setFocus()
     QTest.keyClick(w.b_c, Qt.Key.Key_Space)
     QTest.keyClick(w.b_c, Qt.Key.Key_Return)
-    assert QApplication.clipboard().text() == "F0-03"
+    assert QApplication.clipboard().text() == "F0-b03"
     assert w.fired == []
-    assert "[DEBUG-COPY] F0-02" in _log_text()
+    assert "[DEBUG-COPY] F0-b02" in _log_text()
     _ctrl_d(w)
     QTest.mouseClick(w.b_b, Qt.MouseButton.LeftButton)
     assert w.fired == ["나"]
@@ -188,7 +188,7 @@ def test_click_logged_outside_debug(app):
     w.b_c.setText("고유버튼")
     QTest.mouseClick(w.b_c, Qt.MouseButton.LeftButton)
     assert w.fired == ["고유버튼"]
-    assert "[CLICK] [F0] 테스트창 | 고유버튼 | F0-03" in _log_text()
+    assert "[CLICK] [F0] 테스트창 | 고유버튼 | F0-b03" in _log_text()
     w.close()
 
 
@@ -264,12 +264,12 @@ def test_late_button_does_not_shift_others(app):
     row = QWidget(); row.setProperty(ui_codes.LATE, True)
     row_btn = QPushButton("행버튼", row)
     box_lay.addWidget(row)                        # 조상에 붙은 LATE 도 적용
-    assert [ui_codes.button_code(b) for b in btns] == ["F0-01", "F0-02", "F0-03"]
-    assert ui_codes.button_code(late) == "F0-04"
-    assert ui_codes.button_code(row_btn) == "F0-05"
-    assert ui_codes.button_code(last) == "F0-06"
+    assert [ui_codes.button_code(b) for b in btns] == ["F0-b01", "F0-b02", "F0-b03"]
+    assert ui_codes.button_code(late) == "F0-b04"
+    assert ui_codes.button_code(row_btn) == "F0-b05"
+    assert ui_codes.button_code(last) == "F0-b06"
     box_lay.addWidget(QPushButton("표시 없음"))
-    assert ui_codes.button_code(btns[0]) == "F0-02"  # 표시가 없으면 밀린다(대조)
+    assert ui_codes.button_code(btns[0]) == "F0-b02"  # 표시가 없으면 밀린다(대조)
     w.deleteLater()
 
 
@@ -281,7 +281,7 @@ def test_late_button_shown_in_debug_gets_label(app):
     w.layout().insertWidget(0, late)
     late.show()
     QTest.qWait(30)
-    assert late.text() == "F0-04" and w.b_a.text() == "F0-01"
+    assert late.text() == "F0-b04" and w.b_a.text() == "F0-b01"
     _ctrl_d(w)
     assert late.text() == "늦게"
     w.close()
@@ -298,7 +298,7 @@ def test_owner_stops_at_uncoded_window(app):
     assert ui_codes.owner_of(inner) is None
     child = TstChild(w)
     cb = QPushButton("자식", child)
-    assert ui_codes.button_code(cb) == "F2-01"
+    assert ui_codes.button_code(cb) == "F2-b01"
     assert [b.text() for b in ui_codes.buttons_of(w)] == ["가", "나", "다"]  # 자식/메시지 창 버튼 제외
     # 디버그 중에도 코드 없는 창의 버튼은 그대로 동작
     fired = []
@@ -385,10 +385,10 @@ def test_about_to_quit_removes_filter(app):
 # ---------- 창별 번호 고정 ----------
 # 실수로 번호가 바뀌면 여기서 걸린다. 의도한 변경이면 이 표와 DESIGN.md 를 같이 고친다.
 PIN_TRANSLATE = [
-    ('10-01', '파일 찾기'), ('10-02', '추가'), ('10-03', '조회'), ('10-04', '검사하기'),
-    ('10-05', '저장'), ('10-06', '불러오기'), ('10-07', '번역에 용어집 사용'), ('10-08', '번역 중 새 용어 자동 추가'),
-    ('10-09', '설정 전체 저장'), ('10-10', ''), ('10-11', '로그 추적 ON'), ('10-12', '지우기'),
-    ('10-13', '번역 시작'), ('10-E01', 'QLineEdit'), ('10-E02', 'QLineEdit'), ('10-E03', 'selectedModelDisplay'),
+    ('10-b01', '파일 찾기'), ('10-b02', '추가'), ('10-b03', '조회'), ('10-b04', '검사하기'),
+    ('10-b05', '저장'), ('10-b06', '불러오기'), ('10-b07', '번역에 용어집 사용'), ('10-b08', '번역 중 새 용어 자동 추가'),
+    ('10-b09', '설정 전체 저장'), ('10-b10', ''), ('10-b11', '로그 추적 ON'), ('10-b12', '지우기'),
+    ('10-b13', '번역 시작'), ('10-E01', 'QLineEdit'), ('10-E02', 'QLineEdit'), ('10-E03', 'selectedModelDisplay'),
     ('10-E04', 'detail_description'), ('10-C01', 'QComboBox'), ('10-C02', 'QComboBox'), ('10-C03', 'QComboBox'),
     ('10-C04', 'QComboBox'), ('10-C05', 'QComboBox'), ('10-C06', 'QComboBox'), ('10-C07', 'QComboBox'),
     ('10-C08', 'QComboBox'), ('10-C09', 'QComboBox'), ('10-C10', 'QComboBox'), ('10-C11', 'QComboBox'),
@@ -396,20 +396,20 @@ PIN_TRANSLATE = [
 ]
 
 PIN_DICTIONARY = [
-    ('20-01', '+ 용어 추가'), ('20-02', 'AI 용어집 추가'), ('20-03', '전체 삭제'),
-    ('20-04', '취소'), ('20-05', '저장'), ('20-06', '초기화'),
+    ('20-b01', '+ 용어 추가'), ('20-b02', 'AI 용어집 추가'), ('20-b03', '전체 삭제'),
+    ('20-b04', '취소'), ('20-b05', '저장'), ('20-b06', '초기화'),
 ]
 
 PIN_GLOSSARY_AI = [
-    ('21-01', '취소'), ('21-02', 'AI 용어집 추출'),
+    ('21-b01', '취소'), ('21-b02', 'AI 용어집 추출'),
     ('21-C01', 'QComboBox'), ('21-C02', 'QComboBox'), ('21-C03', 'QComboBox'),
 ]
 
 PIN_MAIN = [
-    ('01-01', 'AI 작품 추천'), ('01-02', '용어집 관리'), ('01-03', 'EPUB 변환'), ('01-04', 'AI 번역'),
-    ('01-05', '번역 목록'), ('01-06', '환경 설정'), ('01-07', '나로우 검색'), ('01-08', '카쿠요무 검색'),
-    ('01-09', '하멜른 검색'), ('01-10', '미드나이트 검색'), ('01-11', '녹턴 검색'),
-    ('01-12', '하멜른18 검색'), ('01-13', '추가'), ('01-14', '새로고침'), ('01-15', '남은 화수 있음'),
+    ('01-b01', 'AI 작품 추천'), ('01-b02', '용어집 관리'), ('01-b03', 'EPUB 변환'), ('01-b04', 'AI 번역'),
+    ('01-b05', '번역 목록'), ('01-b06', '환경 설정'), ('01-b07', '나로우 검색'), ('01-b08', '카쿠요무 검색'),
+    ('01-b09', '하멜른 검색'), ('01-b10', '미드나이트 검색'), ('01-b11', '녹턴 검색'),
+    ('01-b12', '하멜른18 검색'), ('01-b13', '추가'), ('01-b14', '새로고침'), ('01-b15', '남은 화수 있음'),
     ('01-E01', 'QLineEdit'), ('01-E02', 'QLineEdit'), ('01-C01', 'QComboBox'),
 ]
 
@@ -422,8 +422,8 @@ def test_pin_translate_dialog(app):
         assert _describe(d) == PIN_TRANSLATE
         # 모델 행(선택/삭제)과 용어집 행(설정)은 LATE: 고정 번호 뒤에 온다
         late = [b for b in ui_codes.buttons_of(d) if ui_codes._rank(b, d)]
-        n_fixed = sum(1 for c, _ in PIN_TRANSLATE if c[3:].isdigit())
-        assert late and all(int(ui_codes.button_code(b)[3:]) > n_fixed for b in late)
+        n_fixed = sum(1 for c, _ in PIN_TRANSLATE if c[3:4] == "b")
+        assert late and all(int(ui_codes.button_code(b)[4:]) > n_fixed for b in late)
         # 용어집 탭 '번역 시작 시 빈 용어집 자동 생성'은 LAST: 맨 끝 번호 (버튼에서 체크박스로 바뀌어도 그대로)
         assert ui_codes.buttons_of(d)[-1] is d.settings_panel.auto_glossary_check
         # 실제 창에서 켜고 끄기
@@ -444,7 +444,7 @@ def test_pin_dictionary_dialog(app):
     d = DictionaryDialog(None, "t", {"a": "b", "c": "d"}, model="m", rpm=5, ai_target=None)
     assert _describe(d) == PIN_DICTIONARY
     rows = [b for b in ui_codes.buttons_of(d) if b.text() == "×"]
-    assert [ui_codes.button_code(b) for b in rows] == ["20-07", "20-08"]
+    assert [ui_codes.button_code(b) for b in rows] == ["20-b07", "20-b08"]
     d.add_row("x", "y")
     assert _describe(d) == PIN_DICTIONARY            # 행 추가해도 고정 버튼 번호 그대로
     d.deleteLater()
@@ -465,11 +465,11 @@ def test_pin_main_window(app):
         assert w.windowTitle().startswith("[01] MINE DOWNLOADER")
         assert _describe(w) == PIN_MAIN
         # 나중에 넣은 '배치 번역'은 LAST: 기존 번호(작품 행 포함)를 밀지 않고 맨 뒤에 온다
-        assert ui_codes.button_code(w.header_bar.batch_btn) == "01-16"
+        assert ui_codes.button_code(w.header_bar.batch_btn) == "01-b16"
         # 그 뒤에 넣은 그룹 콤보/삭제 버튼도 LAST: 배치 번역 번호를 밀지 않는다
-        assert ui_codes.button_code(w.control_bar.group_del_btn) == "01-17"
+        assert ui_codes.button_code(w.control_bar.group_del_btn) == "01-b17"
         # 다운로드 중지 버튼(하단 바)도 LAST: 맨 뒤 번호
-        assert ui_codes.button_code(w.bottom_bar.stop_btn) == "01-18"
+        assert ui_codes.button_code(w.bottom_bar.stop_btn) == "01-b18"
         assert len(ui_codes.buttons_of(w)) == 18
         assert ui_codes.fields_of(w)["C"][-1] is w.control_bar.group_combo
     finally:

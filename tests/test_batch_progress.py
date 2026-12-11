@@ -114,7 +114,7 @@ def test_batch_dialog_filter_and_send(pfile, tmp_path, monkeypatch):
         assert d.table.item(1, batch_dialog.COL_STATE).text().startswith("추가 번역 가능 (+30")
         # 기본 보기: 추가 번역 가능한 작품만 (18-01)
         assert d.current_view() == batch_dialog.VIEW_PENDING
-        assert ui_codes.button_code(d.view_buttons[batch_dialog.VIEW_PENDING]) == "18-01"
+        assert ui_codes.button_code(d.view_buttons[batch_dialog.VIEW_PENDING]) == "18-b01"
         assert d.table.isRowHidden(0) and not d.table.isRowHidden(1)
         d.set_view(batch_dialog.VIEW_DONE)          # 번역 완료: 8화까지 받고 8화까지 번역한 나로우 작품만
         assert not d.table.isRowHidden(0) and d.table.isRowHidden(1)
@@ -264,9 +264,9 @@ def test_batch_dialog_check_error_rows(monkeypatch):
     d = batch_dialog.BatchTranslateDialog()
     try:
         assert d.check_errors_btn.text() == "번역 오류 있는 항목 모두 체크" and d.check_errors_btn.isEnabled()
-        assert ui_codes.button_code(d.view_buttons[batch_dialog.VIEW_PENDING]) == "18-01"
-        assert ui_codes.button_code(d.trans_all_btn) == "18-08"           # 기존 번호 그대로
-        assert ui_codes.button_code(d.check_errors_btn) == "18-09"        # 새 버튼은 맨 뒤 번호
+        assert ui_codes.button_code(d.view_buttons[batch_dialog.VIEW_PENDING]) == "18-b01"
+        assert ui_codes.button_code(d.trans_all_btn) == "18-b08"           # 기존 번호 그대로
+        assert ui_codes.button_code(d.check_errors_btn) == "18-b09"        # 새 버튼은 맨 뒤 번호
         d.table.item(1, batch_dialog.COL_CHECK).setCheckState(Qt.CheckState.Checked)
         d.set_view(batch_dialog.VIEW_DONE)                                # 오류 작품이 숨은 보기
         d.check_errors_btn.click()

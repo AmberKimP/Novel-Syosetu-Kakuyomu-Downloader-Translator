@@ -1,7 +1,7 @@
 """창/버튼/입력칸 번호(UI 코드).
 
 - 창 제목 앞에 항상 `[코드]` 를 붙인다. 예: `[10] AI 번역`
-- Ctrl+D 디버그 모드: 버튼 글자가 `10-08` 같은 번호로 바뀌고, 입력칸/콤보/목록/라벨/진행 막대/탭 왼쪽 위에
+- Ctrl+D 디버그 모드: 버튼 글자가 `10-b08` 같은 번호로 바뀌고, 입력칸/콤보/목록/라벨/진행 막대/탭 왼쪽 위에
   `10-E01` 같은 노란 딱지가 붙는다. 이때 버튼/딱지를 누르면 번호만 클립보드에 복사되고
   원래 동작은 실행되지 않는다.
 
@@ -229,7 +229,7 @@ def fields_of(owner):
 
 
 def button_code(btn):
-    """`10-08` 형식. 코드 없는 창의 버튼이면 None."""
+    """`10-b08` 형식. 코드 없는 창의 버튼이면 None."""
     owner = owner_of(btn)
     if owner is None or _is_sub_button(btn):
         return None
@@ -237,7 +237,7 @@ def button_code(btn):
         n = buttons_of(owner).index(btn) + 1
     except ValueError:
         return None
-    return f"{code_of(owner)}-{n:02d}"
+    return f"{code_of(owner)}-b{n:02d}"
 
 
 def field_code(widget):
@@ -375,7 +375,7 @@ class UiCodes(QObject):
         for owner in owners:
             code = code_of(owner)
             for n, b in enumerate(buttons_of(owner), 1):
-                _label_button(b, f"{code}-{n:02d}")
+                _label_button(b, f"{code}-b{n:02d}")
             for kind, items in fields_of(owner).items():
                 for n, f in enumerate(items, 1):
                     _attach_badge(f, f"{code}-{kind}{n:02d}")
