@@ -43,6 +43,26 @@ def test_epub_created_with_cp949_stdout(outfolder):
     assert os.path.exists(outfolder / "epub" / "테스트 작품_번역 _ 1 ~ 2.epub")
 
 
+def test_translated_epub_goes_to_subfolder(outfolder):
+    # 번역 결과는 RAW 형식이어도 번역 폴더로: 같은 이름의 원문 EPUB을 덮어쓰지 않는다
+    raw_text = "작품\n작가\n(raw)\n+---+\n1화\n본문\n"
+    assert down.create_epub_from_merged_txt(txt_value=raw_text, RAW=True) is True
+    assert down.create_epub_from_merged_txt(txt_value=raw_text, RAW=True, translated=True) is True
+    assert os.path.exists(outfolder / "epub" / "작품 _ 작가.epub")
+    assert os.path.exists(outfolder / "epub" / "번역" / "작품 _ 작가.epub")
+
+
+def test_manual_conversion_of_translated_txt_goes_to_subfolder(outfolder):
+    txt_dir = outfolder / "epub" / "txt"
+    txt_dir.mkdir(parents=True)
+    src = txt_dir / "작품 _ 1 ~ 2.txt"
+    src.write_text(SAMPLE, encoding="utf-8")
+    assert down.is_translated_txt(str(src))
+    assert not down.is_translated_txt(str(outfolder / "작품.txt"))
+    assert down.create_epub_from_merged_txt(str(src)) is True
+    assert os.path.exists(outfolder / "epub" / "번역" / "테스트 작품_번역 _ 1 ~ 2.epub")
+
+
 def test_emit_logs_exception_to_app_log(monkeypatch, outfolder, caplog):
     def boom(**kw):
         raise RuntimeError("변환 오류")

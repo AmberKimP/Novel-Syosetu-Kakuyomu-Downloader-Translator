@@ -253,7 +253,7 @@ def Change_file(
                 raw_header.append(episode)
             epub_text = '\n'.join(raw_header) + f'\n+---+\n{final_result}'
         else:
-            normal_header = [f'{clean_book_title}_번역']
+            normal_header = [clean_book_title]
             if author:
                 normal_header.append(author)
             if episode:

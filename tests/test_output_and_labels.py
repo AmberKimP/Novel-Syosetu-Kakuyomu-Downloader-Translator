@@ -11,7 +11,7 @@ def test_epub_output_always_writes_merged_txt(tmp_path):
     text = '책/제목_번역\n1~10\n+---+\n본문'
     with mock.patch.object(chunk_utils, 'down', fake_down):
         assert chunk_utils.emit_translation_output(text, raw=False, log_callback=logs.append) is True
-        fake_down.create_epub_from_merged_txt.assert_called_once_with(txt_value=text, RAW=False)
+        fake_down.create_epub_from_merged_txt.assert_called_once_with(txt_value=text, RAW=False, translated=True)
         out = tmp_path / 'epub' / 'txt' / '책_제목_번역 _ 1~10.txt'
         assert out.read_text(encoding='utf-8') == text
         # txt 저장이 실패해도 EPUB은 만든다

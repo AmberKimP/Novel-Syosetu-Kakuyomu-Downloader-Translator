@@ -382,7 +382,7 @@ def emit_translation_output(epub_text, raw, log_callback=None):
     """번역 결과로 EPUB을 만들고, 같은 내용의 병합 txt도 항상 함께 저장한다. EPUB 성공 여부를 돌려준다."""
     save_merged_txt(epub_text, log_callback)  # txt 저장 실패가 EPUB 생성을 막지 않는다
     try:
-        ok = down.create_epub_from_merged_txt(txt_value=epub_text, RAW=raw)
+        ok = down.create_epub_from_merged_txt(txt_value=epub_text, RAW=raw, translated=True)
     except Exception:
         # 호출부(번역 창 로그, EPUB 재생성)는 메시지만 보여 주거나 삼키므로 원인을 앱 로그에 남긴다.
         from system import debug_log

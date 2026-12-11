@@ -91,7 +91,7 @@ def test_overlapping_range_skips_translated_episodes_and_builds_volume(env, max_
     assert any('전체 4화 중 2화는 이미 번역됨' in l for l in logs)
 
     vol = env["epubs"][-1]
-    assert vol.startswith('作品A_번역\n1 ~ 100\n+---+\n')        # 1~100화 권 하나로
+    assert vol.startswith('作品A\n1 ~ 100\n+---+\n')        # 1~100화 권 하나로
     body = vol.split('+---+', 1)[1]
     order = [body.index(f'[KO]제{n}화') for n in range(1, 6)]
     assert order == sorted(order)                                  # 1~5화가 순서대로 모두 들어 있다
@@ -101,14 +101,14 @@ def test_overlapping_range_skips_translated_episodes_and_builds_volume(env, max_
 def test_volume_split_by_100_episodes(env):
     assert _run(_novel(99, 102))
     vols = env["epubs"][-2:]
-    assert vols[0].startswith('作品A_번역\n1 ~ 100\n') and '[KO]제99화' in vols[0] and '第101話' not in vols[0]
-    assert vols[1].startswith('作品A_번역\n101 ~ 200\n') and '[KO]제102화' in vols[1] and '第100話' not in vols[1]
+    assert vols[0].startswith('作品A\n1 ~ 100\n') and '[KO]제99화' in vols[0] and '第101話' not in vols[0]
+    assert vols[1].startswith('作品A\n101 ~ 200\n') and '[KO]제102화' in vols[1] and '第100話' not in vols[1]
 
 
 def test_unknown_range_falls_back_to_single_epub_but_still_caches(env):
     text = '作品A\n1 ~ 10\n' + _novel(1, 3).split('\n', 2)[2]          # 화 개수(3) ≠ 범위(10)
     assert _run(text)
-    assert env["epubs"][-1].startswith('作品A_번역\n1 ~ 10\n+---+\n')   # 예전 방식 한 권
+    assert env["epubs"][-1].startswith('作品A\n1 ~ 10\n+---+\n')   # 예전 방식 한 권
     n = len(env["calls"])
     assert _run(_novel(1, 3))                                          # 같은 화 → 번역 요청 없음
     assert len(env["calls"]) == n
@@ -150,7 +150,7 @@ def test_multi_batch_uses_shared_cache(env, tmp_path):
     assert saved
     assert '第3話' in ''.join(env["calls"]) and '第1話' not in ''.join(env["calls"])
     vol = env["epubs"][-1]
-    assert vol.startswith('作品A_번역\n1 ~ 100\n') and all(f'[KO]제{n}화' in vol for n in (1, 2, 3))
+    assert vol.startswith('作品A\n1 ~ 100\n') and all(f'[KO]제{n}화' in vol for n in (1, 2, 3))
 
 
 # ---------- 단위 ----------
@@ -211,14 +211,14 @@ def test_failed_episode_falls_back_to_single_epub(env, monkeypatch):
     logs = []
     _run(_novel(1, 3), max_chars=20, logs=logs)
     epub = env["epubs"][-1]
-    assert epub.startswith('作品A_번역\n1 ~ 3\n') and '[번역 실패' in epub
+    assert epub.startswith('作品A\n1 ~ 3\n') and '[번역 실패' in epub
     assert any('화 캐시에 없어' in l for l in logs)
     monkeypatch.setattr(pipeline, "translate_chunk_safe_async",
                         lambda chunk, **kw: _async_ko(env, chunk))
     env["calls"].clear()
     assert _run(_novel(1, 3), max_chars=20)        # 실패 표시는 캐시에 없으므로 2화만 다시 번역
     assert len(env["calls"]) == 1 and '第2話' in env["calls"][0]
-    assert env["epubs"][-1].startswith('作品A_번역\n1 ~ 100\n')
+    assert env["epubs"][-1].startswith('作品A\n1 ~ 100\n')
 
 
 async def _async_ko(env, chunk):

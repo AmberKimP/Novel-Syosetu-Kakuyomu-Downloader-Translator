@@ -448,7 +448,7 @@ def build_volume_text(cache, vol, episodes):
     texts = [t for _, t in episodes]
     if cache.raw:
         return f'{title}\n{lo} ~ {hi}\n(raw)\n{MARKER}\n{MARKER}\n' + '\n\n'.join(texts)
-    return f'{title}_번역\n{lo} ~ {hi}\n{MARKER}\n' + f'\n{MARKER}\n'.join(texts)
+    return f'{title}\n{lo} ~ {hi}\n{MARKER}\n' + f'\n{MARKER}\n'.join(texts)
 
 
 def emit_volumes(ai_dir, log_callback=None):

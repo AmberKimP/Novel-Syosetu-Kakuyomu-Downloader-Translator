@@ -112,7 +112,8 @@ class EpubConvertThread(QThread):
             for path in self.txt_paths:
                 DOWN.create_epub_from_merged_txt(path)
 
-            output_dir = os.path.join(DOWN.downin.base_data.OUTFOLDER, "epub")
+            translated = bool(self.txt_paths) and all(DOWN.is_translated_txt(p) for p in self.txt_paths)
+            output_dir = DOWN.epub_out_dir(DOWN.downin.base_data.OUTFOLDER, translated)
             self.finished_signal.emit(True, "EPUB 변환이 완료되었습니다.", output_dir)
         except Exception as e:
             self.finished_signal.emit(False, str(e), "")
@@ -359,7 +360,7 @@ class TranslateThread(QThread):
                         trans_ai.Change_file(json, self.max_chars, self.check, self.check_i)
                         self.log_changed.emit("일본어 자동 수정 후 EPUB 재생성 완료")
 
-                output_dir = os.path.join(DOWN.downin.base_data.OUTFOLDER, "epub")
+                output_dir = DOWN.epub_out_dir(DOWN.downin.base_data.OUTFOLDER, True)
                 problems = []
                 if failed_chunks:
                     problems.append(f"실패한 청크 {len(failed_chunks)}개")

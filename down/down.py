@@ -91,7 +91,26 @@ rp {{ display: none; }}
 .no-indent {{ text-indent: 0; }}
 @page {{ margin: 5%; }}"""
 
-def create_epub_from_merged_txt(input_txt_path="", base_dir=".", txt_value="", RAW=False):
+TRANSLATED_EPUB_DIR = "번역"
+
+
+def epub_out_dir(out_base, translated):
+    """EPUB 저장 폴더. 번역 EPUB은 제목에 '_번역'을 붙이지 않으므로 같은 작품의 원문 EPUB과 이름이 겹치지 않게 하위 폴더에 둔다.
+    (RAW는 원문 형식('(raw)'·'====' 구분)일 뿐 번역 여부가 아니다: raw 형식도 번역 결과일 수 있다)"""
+    folder = os.path.join(out_base, "epub")
+    return os.path.join(folder, TRANSLATED_EPUB_DIR) if translated else folder
+
+
+def is_translated_txt(path):
+    """번역이 남기는 병합 txt 폴더({OUTFOLDER}/epub/txt)의 파일인가: 직접 EPUB으로 다시 만들 때 번역 폴더에 넣는다."""
+    try:
+        txt_dir = os.path.normcase(os.path.abspath(os.path.join(downin.base_data.OUTFOLDER, "epub", "txt")))
+        return os.path.normcase(os.path.dirname(os.path.abspath(path))) == txt_dir
+    except Exception:
+        return False
+
+
+def create_epub_from_merged_txt(input_txt_path="", base_dir=".", txt_value="", RAW=False, translated=None):
     global IS_START
     if USE_LOCAL_AI:
         while AI_MODEL_INSTANCE is None:
@@ -447,7 +466,9 @@ def create_epub_from_merged_txt(input_txt_path="", base_dir=".", txt_value="", R
             f.write(toc_ncx)
         out_folder = downin.base_data.OUTFOLDER
         os.makedirs(out_folder, exist_ok=True)
-        out_folder = os.path.join(out_folder, "epub")
+        if translated is None:
+            translated = bool(input_txt_path) and is_translated_txt(input_txt_path)
+        out_folder = epub_out_dir(out_folder, translated)
         os.makedirs(out_folder, exist_ok=True)
         safe_epub_base = re.sub(r'[\\/:*?"<>|]', "_", book_title)
         output_epub_path = os.path.join(out_folder, safe_epub_base + ".epub")

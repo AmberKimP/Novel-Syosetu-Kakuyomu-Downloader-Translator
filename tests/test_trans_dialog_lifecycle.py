@@ -91,7 +91,8 @@ def _run_thread(tmp_path, monkeypatch, fail_idx):
     src = tmp_path / "a.txt"
     src.write_text("작품\n작가\n+---+\n본문", encoding="utf-8")
     monkeypatch.setattr(tp, "DOWN", types.SimpleNamespace(
-        downin=types.SimpleNamespace(base_data=types.SimpleNamespace(OUTFOLDER=str(tmp_path)))))
+        downin=types.SimpleNamespace(base_data=types.SimpleNamespace(OUTFOLDER=str(tmp_path))),
+        epub_out_dir=lambda base, translated: os.path.join(base, "epub", "번역" if translated else "")))
 
     def fake_all(text, chunk_callback=None, **k):
         for i in (1, 2):

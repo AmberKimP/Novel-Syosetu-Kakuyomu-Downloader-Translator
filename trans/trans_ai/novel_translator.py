@@ -293,7 +293,7 @@ def TransAi_All(
 
             return saved_json_path
 
-        A = '_번역\n'
+        A = '\n'  # 제목에 '_번역'을 붙이지 않는다 (번역 EPUB은 epub/번역 폴더에 따로 저장)
 
         if '+---+' in txt:
             split_pos = txt.find('+---+')
@@ -501,7 +501,7 @@ async def _TransAi_Multi_async(
                             hdr.append(ep)
                         return '\n'.join(hdr) + f'\n+---+\n{final_res}'
                     else:
-                        hdr = [f'{r_book}_번역']
+                        hdr = [r_book]
                         if auth:
                             hdr.append(auth)
                         if ep:
@@ -577,7 +577,7 @@ async def _TransAi_Multi_async(
                     work=work
                 ))
             else:
-                A = '_번역\n'
+                A = '\n'  # 제목에 '_번역'을 붙이지 않는다 (번역 EPUB은 epub/번역 폴더에 따로 저장)
                 if '+---+' in txt:
                     split_pos = txt.find('+---+')
                     f_hdr = txt[:split_pos - 1]

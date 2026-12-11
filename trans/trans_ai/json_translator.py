@@ -186,7 +186,7 @@ async def _TransAi_From_Json_async(
                 raw_header.append(episode)
             return '\n'.join(raw_header) + f'\n+---+\n{final_result}'
         else:
-            normal_header = [f'{restored_book_title}_번역']
+            normal_header = [restored_book_title]
             if author:
                 normal_header.append(author)
             if episode:
