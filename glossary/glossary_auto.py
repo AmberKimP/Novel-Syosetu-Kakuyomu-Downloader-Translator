@@ -134,7 +134,8 @@ class GlossaryAutoRunner(QObject):
         if self.chunk_size:
             # 번역창 청크 글자수 x (동시 작업 수 + 1): 번역 시작 때 한꺼번에 번역될 앞부분만 통째로 분석한다
             text, chunk = first_batch_text(text, self.chunk_size, self.concurrency)
-            max_chunks, concurrency = None, max(1, int(self.concurrency or 1))
+            # 앞부분 청크(동시 작업 수 + 1개)를 한 차례에 모두 보낸다
+            max_chunks, concurrency = None, max(1, int(self.concurrency or 1)) + 1
         else:
             max_chunks, chunk, concurrency = default_ai_values(len(text))
         self.session_id = f"glossary_auto_{uuid.uuid4().hex[:8]}"

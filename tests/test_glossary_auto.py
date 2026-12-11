@@ -174,7 +174,7 @@ def test_translate_start_builds_empty_glossaries_first(app, tmp_path, monkeypatc
         assert started == [True]
         assert len(FakeExtract.calls) == 1 and FakeExtract.calls[0]['text'].startswith('B')
         c = FakeExtract.calls[0]
-        assert (c['chunk'], c['concurrency'], c['max_chunks']) == (2000, 2, None)
+        assert (c['chunk'], c['concurrency'], c['max_chunks']) == (2000, 3, None)   # 동시 2 + 1
         assert c['text'] == 'B\n本文'   # 앞부분(2,000자 x 3)보다 짧은 원문: 전체
         assert load_data()['dictionary'][key_b] == {'B語': 'B어', '共通': '공통'}
         assert d.dictionaries_by_title[key_b] == {'B語': 'B어', '共通': '공통'}
