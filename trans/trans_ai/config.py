@@ -27,6 +27,9 @@ USE_ADVANCED_CENSOR = False
 CENSOR_SHUFFLE = True
 CENSOR_EXTRACT_MODE = "word"
 CENSOR_PAPAGO = False
+# 나눠도 검열 차단이 풀리지 않는 가장 작은 조각만 로컬 Ollama로 번역한다 (Ollama가 아닌 AI로 번역할 때)
+CENSOR_OLLAMA = False
+CENSOR_OLLAMA_MODEL = 'qwen3.5:9b'
 
 IMG_TAG_PATTERN = re.compile(r'-img-:[^\s\r\n]+')
 

@@ -99,6 +99,8 @@ def data_clean(data: dict):
     d.get_data("CENSOR_SHUFFLE", False)
     d.get_data("CENSOR_MODE", "word")
     d.get_data("CENSOR_PAPAGO", False)
+    d.get_data("CENSOR_OLLAMA", False)
+    d.get_data("CENSOR_OLLAMA_MODEL", "qwen3.5:9b")
     d.get_data("miniprom", False)
     d.get_data("auto_check", False)
     d.get_data("MAX_RETRIES", 3)

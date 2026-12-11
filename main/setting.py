@@ -181,6 +181,34 @@ class SettingLogLinesCombo(SettingComboBox):
         self.combo.setCurrentText(str(trans_log.parse_max_lines(value if value is not None else self.default)))
 
 
+class SettingTextCombo(SettingComboBox):
+    """목록에서 고르거나 직접 입력하는 글자 콤보. 값은 보이는 글자 그대로다."""
+
+    def __init__(self, key, label_text="", items=None, default="", parent=None):
+        super().__init__(key, label_text=label_text, items=items, default=None, stretch=True, parent=parent)
+        self.default = default
+        self.combo.setEditable(True)
+        self.set_value(default)
+
+    def get_value(self):
+        return self.combo.currentText().strip() or self.default
+
+    def set_value(self, value):
+        self.combo.setCurrentText(str(value or self.default))
+
+
+def _ollama_models():
+    """로컬에 받아 둔 Ollama 모델 (없거나 Ollama가 없으면 빈 목록)."""
+    # 'ollama list'는 창 모드 exe에서 콘솔 창이 깜빡이므로 서버 API로 묻는다 (꺼져 있으면 1초 안에 포기)
+    try:
+        import requests
+        from ai.models.ollama import OllamaModel
+        resp = requests.get(f"{OllamaModel()._get_base_url()}/api/tags", timeout=1)
+        return sorted(m["name"] for m in resp.json().get("models", []) if m.get("name"))
+    except Exception:
+        return []
+
+
 class SettingTextEdit(BaseSettingItem):
     def __init__(self, key, default="", placeholder="", min_height=70, parent=None):
         super().__init__(key, default)
@@ -441,6 +469,25 @@ class TranslationTab(BaseSettingsTab):
         censor_desc.setObjectName("lbl_original_title")
         censor_desc.setWordWrap(True)
         censor_layout.addWidget(censor_desc)
+
+        self.censor_ollama_item = self.register_item(
+            SettingCheckBox("CENSOR_OLLAMA", text="나눠도 검열 차단이 풀리지 않는 부분만 Ollama(로컬)로 번역",
+                            default=False, clickable_label=True, parent=self)
+        )
+        censor_layout.addWidget(self.censor_ollama_item.widget)
+        self.censor_ollama_model_item = self.register_item(
+            SettingTextCombo("CENSOR_OLLAMA_MODEL", label_text="Ollama 모델:", items=_ollama_models(),
+                             default="qwen3.5:9b", parent=self)
+        )
+        self.censor_ollama_model_item.widget.setContentsMargins(16, 0, 0, 0)
+        self.censor_ollama_model_item.widget.setVisible(False)
+        self.censor_ollama_item.checkbox.toggled.connect(self.censor_ollama_model_item.widget.setVisible)
+        censor_layout.addWidget(self.censor_ollama_model_item.widget)
+        censor_ollama_desc = QLabel("※ 차단 분할 한계까지 나눠도 막힌 가장 작은 조각만 로컬 Ollama로 보냅니다 (Ollama 서버가 켜져 있어야 함).\n"
+                                    "실패하면 지금처럼 실패 청크로 남습니다.")
+        censor_ollama_desc.setObjectName("lbl_original_title")
+        censor_ollama_desc.setWordWrap(True)
+        censor_layout.addWidget(censor_ollama_desc)
 
         layout.addWidget(censor_group)
 

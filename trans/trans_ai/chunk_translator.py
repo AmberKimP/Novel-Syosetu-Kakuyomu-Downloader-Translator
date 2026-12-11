@@ -2,6 +2,8 @@ from app_state import state
 
 import os
 import asyncio
+import weakref
+import contextvars
 import re
 
 from ai import AiRoute, AiTarget
@@ -127,8 +129,14 @@ def _keeps_sibling(err):
 
 
 def _halt(ai_target, reason):
-    """이 AI의 남은 요청을 모두 멈춘다(다른 AI가 있으면 그쪽이 이어 받는다). 처음 멈춘 호출이면 True."""
+    """이 AI의 남은 요청을 모두 멈춘다(다른 AI가 있으면 그쪽이 이어 받는다). 처음 멈춘 호출이면 True.
+    검열 차단 조각의 Ollama 대체 번역 중이면 Ollama 워커는 두고 이번 실행의 대체 번역만 끈다."""
     run = ai_usage.current_run()
+    if _IN_OLLAMA_FALLBACK.get():
+        if run is None or run in _OLLAMA_FALLBACK_OFF:
+            return False
+        _OLLAMA_FALLBACK_OFF.add(run)
+        return True
     return run.halt(ai_target, reason) if run is not None else True
 
 
@@ -286,6 +294,34 @@ def _build_chunk_system_prompt(current_chunk, masked_chunk, raw, expected_img_co
                 log_callback(f'{prefix_log} 용어집 사용: {glossary_log}')
 
     return system_prompt
+
+
+_OLLAMA_FALLBACK_LIMITER = None
+_IN_OLLAMA_FALLBACK = contextvars.ContextVar('in_ollama_fallback', default=False)
+_OLLAMA_FALLBACK_OFF = weakref.WeakSet()  # 대체 번역이 서버 꺼짐·모델 없음·시간 초과로 멈춘 번역 실행
+_OLLAMA_FALLBACK_SEMS = weakref.WeakKeyDictionary()  # 이벤트 루프 -> Semaphore(1): 로컬 모델은 한 번에 하나씩
+
+
+def _ollama_fallback_model(ai_target):
+    """검열 차단 조각을 넘길 Ollama 모델. 설정이 꺼져 있거나 이미 Ollama로 번역 중이면 ''."""
+    if not config.CENSOR_OLLAMA or int(ai_target) == int(AiTarget.OLLAMA):
+        return ''
+    run = ai_usage.current_run()
+    if run is not None and (run in _OLLAMA_FALLBACK_OFF or run.is_halted(AiTarget.OLLAMA)):
+        return ''
+    return str(config.CENSOR_OLLAMA_MODEL or '').strip()
+
+
+def _ollama_fallback_slots():
+    global _OLLAMA_FALLBACK_LIMITER
+    if _OLLAMA_FALLBACK_LIMITER is None:
+        from .rate_limiter import AsyncRateLimiter
+        _OLLAMA_FALLBACK_LIMITER = AsyncRateLimiter(60, target=AiTarget.OLLAMA)
+    loop = asyncio.get_running_loop()
+    sem = _OLLAMA_FALLBACK_SEMS.get(loop)
+    if sem is None:
+        sem = _OLLAMA_FALLBACK_SEMS[loop] = asyncio.Semaphore(1)
+    return _OLLAMA_FALLBACK_LIMITER, sem
 
 
 async def translate_chunk_safe_async(chunk, *args, raw=False, **kwargs):
@@ -903,6 +939,36 @@ async def _translate_chunk_core(
         # 일본어 원문을 성공처럼 돌려주지 않는다: 청크 파일에 '완료'로 저장되면 다시 실행해도 재번역되지 않는다
         why = (f'나눠도 검열 차단이 계속됨 (차단 분할 한계 {BLOCK_SPLIT_MAX_DEPTH}단계)' if block_limit and not at_limit
                else f'분할 한계 도달 ({len(lines)}줄, {depth}단계)')
+        fb_model = _ollama_fallback_model(ai_target) if (split_for_block or last_reply_empty) else ''
+        if fb_model:
+            # 더 나눌 수 없는 가장 작은 조각만 로컬 Ollama로 번역한다. 실패하면 아래 원래 실패 처리로 간다
+            if log_callback and not (check_i and check_i()):
+                log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] 경고: {why} -> 이 조각({len(lines)}줄)만 Ollama({fb_model})로 번역 시도')
+            fb_limiter, fb_sem = _ollama_fallback_slots()
+            fb_text = None
+            fb_token = _IN_OLLAMA_FALLBACK.set(True)  # 안에서 나는 중지급 오류가 Ollama 워커를 멈추지 않게 (_halt)
+            try:
+                fb_text, fb_lines, fb_ignore = await _translate_chunk_core(
+                    chunk, fb_model, None, fb_limiter, temperature=temperature, max_retries=max_retries,
+                    depth=depth, log_callback=log_callback, chunk_idx=chunk_idx, raw=raw, dicts=dicts,
+                    check=check, check_i=check_i, br_start=0, isno_x=False, thinking_budget=None,
+                    ai_target=AiTarget.OLLAMA, semaphore=fb_sem, concurrency=1, session_id=session_id,
+                    term_collector=term_collector, piece_dir=None, piece_path=piece_path,
+                )
+            except ForceStopException:
+                raise
+            except Exception as fb_err:
+                if log_callback and not (check_i and check_i()):
+                    log_callback(f'[{chunk_idx} - {fb_model}] [{dtag}] Ollama 대체 번역 실패: {_err_text(fb_err)}')
+            else:
+                if fb_text is not None and not fb_ignore:
+                    if log_callback and not (check_i and check_i()):
+                        log_callback(f'[{chunk_idx} - {fb_model}] [{dtag}] -> 성공: 검열 차단 조각을 Ollama로 번역')
+                    return fb_text, fb_lines, False
+            finally:
+                _IN_OLLAMA_FALLBACK.reset(fb_token)
+            if _is_stopped(check, check_i):
+                return None, 0, True
         jp_chars = len(JP_PATTERN.findall(chunk))
         if jp_chars <= KEEP_ORIGINAL_MAX_JP_CHARS:
             if log_callback and not (check_i and check_i()):
