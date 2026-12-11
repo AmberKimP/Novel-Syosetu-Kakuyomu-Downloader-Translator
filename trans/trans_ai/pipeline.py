@@ -636,8 +636,6 @@ async def run_translation_batch(
                 return
 
             if item.pre_translated is not None:
-                if log_callback and not (check_i and check_i()):
-                    log_callback(f'[{item.idx}/{total_items}] [{worker.model_name}] 기존 번역 청크 통과 (인덱스 {item.idx - 1})')
                 result_text = item.pre_translated
             else:
                 if chunk_callback:
@@ -1215,8 +1213,6 @@ async def run_multi_translation_batch(
                 return
 
             if item.pre_translated is not None:
-                if log_callback and not (check_i and check_i()):
-                    log_callback(f'[{job.title}] [{g_idx} - {worker.model_name}] 기존 번역 청크 통과')
                 result_text = item.pre_translated
             else:
                 if chunk_callback:
