@@ -164,6 +164,21 @@ def _split_glossary_text(text, chunk):
     return chunks
 
 
+def _split_into_parts(text, n):
+    """text 를 줄 단위로 n 개 이하의 비슷한 크기로 나눈다 (줄 중간은 자르지 않는다)."""
+    lines = text.splitlines(keepends=True)
+    total = len(text)
+    if n <= 1 or len(lines) <= 1 or total <= 0:
+        return [text] if text else []
+    parts = [[] for _ in range(n)]
+    pos = 0
+    for line in lines:
+        mid = pos + len(line) / 2.0   # 줄 가운데가 속한 구간으로 보낸다
+        parts[min(n - 1, int(mid * n / total))].append(line)
+        pos += len(line)
+    return [''.join(p) for p in parts if p]
+
+
 def _is_kanji_char(code):
     return (
         0x3400 <= code <= 0x4DBF
@@ -493,8 +508,10 @@ async def _extract_glossary_body(
         return {}
 
     chunks = _split_glossary_text(sample_text, chunk_value)
-    if max_chunks_value is not None:
-        chunks = chunks[:max_chunks_value]
+    if max_chunks_value is not None and len(chunks) > max_chunks_value:
+        # 줄 단위로 자르면 청크가 정해진 수보다 조금 더 생긴다. 앞에서부터 그 수만큼만 쓰면 샘플의 뒷부분(작품 후반부)이
+        # 빠져 용어집이 초반부 용어로 치우친다: 샘플 전체를 그 수로 다시 나눠 처음부터 끝까지 고르게 보낸다
+        chunks = _split_into_parts(sample_text, max_chunks_value)
     if not chunks:
         return {}
 

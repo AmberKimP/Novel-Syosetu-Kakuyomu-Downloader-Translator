@@ -13,9 +13,7 @@ from ai.models.playground import PlaygroundModel
 from main.thread_pyqt import GlossaryExtractThread, start_glossary_thread
 from system.debug_log import get_logger
 from system.load_save import update_data
-from glossary.trans_glossary import (
-    DEFAULT_ANALYZE_CHUNKS, DEFAULT_CHUNK_SIZE, default_ai_values, read_source_text,
-)
+from glossary.trans_glossary import default_ai_values, read_source_text
 
 try:
     from shiboken6 import isValid as _is_valid
@@ -32,16 +30,16 @@ MIN_AUTO_CHUNK = 1000  # 번역 청크 글자수가 이보다 작아도 추출�
 def extract_values(text_length, chunk_size=None, concurrency=None):
     """(분석 청크 수 또는 None=전체, 청크 글자수, 동시 작업 수).
 
-    chunk_size 를 주면 그 크기로 나누고, 분석량은 기본값(DEFAULT_ANALYZE_CHUNKS x DEFAULT_CHUNK_SIZE 글자)에 맞춘다:
-    청크 수만 고정하면 청크가 작을 때 분석량이 너무 적고 클 때 비용이 커진다."""
+    chunk_size 를 주면(번역창 청크 글자수, 최소 MIN_AUTO_CHUNK) 분석량은 청크 글자수 x 동시 작업 수다:
+    동시 작업 수만큼의 청크를 한 번에 보내 한 차례에 끝난다. 원문이 그보다 짧으면 전체를 분석한다.
+    주지 않으면 [21] AI 용어집 추가 창의 기본값."""
     max_chunks, chunk, conc = default_ai_values(text_length)
+    if concurrency:
+        conc = max(1, int(concurrency))
     if chunk_size:
         chunk = max(MIN_AUTO_CHUNK, int(chunk_size))
         total = max(1, -(-max(0, int(text_length or 0)) // chunk))
-        budget = max(1, -(-(DEFAULT_ANALYZE_CHUNKS * DEFAULT_CHUNK_SIZE) // chunk))
-        max_chunks = None if total <= budget else budget
-    if concurrency:
-        conc = max(1, int(concurrency))
+        max_chunks = None if total <= conc else conc
     return max_chunks, chunk, conc
 
 

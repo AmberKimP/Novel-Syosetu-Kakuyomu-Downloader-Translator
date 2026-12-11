@@ -130,3 +130,24 @@ def test_only_proper_nouns_kept():
         }, False
     result = _run(fake, max_chunks=1)
     assert result == {"勇者": "용사", "カープァ王国": "카르파 왕국"}
+
+
+def test_split_into_parts_balanced_and_complete():
+    text = "".join(f"{i:02d}" + "あ" * 97 + "\n" for i in range(10))   # 100자 x 10줄
+    parts = gt._split_into_parts(text, 3)
+    assert len(parts) == 3 and "".join(parts) == text
+    assert max(map(len, parts)) - min(map(len, parts)) <= 100
+    assert gt._split_into_parts(text, 1) == [text]
+
+
+def test_max_chunks_keeps_end_of_text():
+    """줄 단위로 자르면 청크가 정해진 수보다 많아진다: 뒤를 버리지 않고 끝까지 고르게 다시 나눈다 (후반부 용어도 추출)."""
+    text = "".join(("終盤" if i == 6 else f"{i:02d}") + "あ" * 97 + "\n" for i in range(7))   # 700자
+    sent = []
+
+    async def fake(chunk_text, chunk_idx, **kw):
+        sent.append(chunk_text)
+        return True, {}, False
+    _run(fake, all_text=text, chunk=250, max_chunks=3)   # 분석량 750자 >= 700자: 전체, 줄 단위로는 4청크
+    assert len(sent) == 3
+    assert "".join(sorted(sent, key=text.index)) == text and any("終盤" in s for s in sent)
