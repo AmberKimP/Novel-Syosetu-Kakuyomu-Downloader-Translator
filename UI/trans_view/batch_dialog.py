@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from system import progress
+from UI import ui_codes
 
 COL_CHECK, COL_TITLE, COL_DOWN, COL_TRANS, COL_STATE, COL_ERROR = range(6)
 HEADERS = ["", "제목", "다운로드", "번역", "상태", "번역 오류"]
@@ -94,6 +95,10 @@ class BatchTranslateDialog(QDialog):
         bottom = QHBoxLayout()
         self.check_all_btn = QPushButton("보이는 항목 모두 체크")
         self.check_all_btn.clicked.connect(lambda: self._set_visible_checks(True))
+        self.check_errors_btn = QPushButton("번역 오류 있는 항목 모두 체크")
+        self.check_errors_btn.setToolTip("실패로 남은 청크가 있는 작품을 모두 체크합니다 (다른 체크는 그대로 둡니다)")
+        self.check_errors_btn.setProperty(ui_codes.LAST, True)   # 기존 버튼 번호가 바뀌지 않게 번호는 맨 뒤
+        self.check_errors_btn.clicked.connect(self.check_error_rows)
         self.uncheck_btn = QPushButton("체크 해제")
         self.uncheck_btn.clicked.connect(lambda: self._set_visible_checks(False))
         self.trans_checked_btn = QPushButton("체크 항목 번역")
@@ -101,6 +106,7 @@ class BatchTranslateDialog(QDialog):
         self.trans_all_btn = QPushButton("전체 번역")
         self.trans_all_btn.clicked.connect(self.translate_all)
         bottom.addWidget(self.check_all_btn)
+        bottom.addWidget(self.check_errors_btn)
         bottom.addWidget(self.uncheck_btn)
         bottom.addStretch()
         bottom.addWidget(self.trans_checked_btn)
@@ -170,6 +176,7 @@ class BatchTranslateDialog(QDialog):
         pending = sum(1 for r in self._rows if row_visible(r, VIEW_PENDING))
         done = sum(1 for r in self._rows if row_visible(r, VIEW_DONE))
         errors = sum(1 for r in self._rows if r.get("failed"))
+        self.check_errors_btn.setEnabled(errors > 0)
         self.summary_lbl.setText(
             f"작품 {len(self._rows)}개 · 추가 번역 가능 {pending}개 · 번역 완료 {done}개"
             + (f" · 번역 오류 {errors}개" if errors else "") + f" · 표시 {shown}개")
@@ -179,6 +186,15 @@ class BatchTranslateDialog(QDialog):
         for i in range(len(self._rows)):
             if not self.table.isRowHidden(i):
                 self.table.item(i, COL_CHECK).setCheckState(state)
+
+    def check_error_rows(self):
+        """번역 오류(실패 청크)가 남은 작품을 모두 체크한다. 숨은 행은 번역 대상이 아니므로, 오류 작품이 안 보이는 보기면 '추가 번역 가능'으로 바꾼다."""
+        error_rows = [i for i, r in enumerate(self._rows) if int(r.get("failed") or 0) > 0]
+        if any(self.table.isRowHidden(i) for i in error_rows):
+            self.set_view(VIEW_PENDING)   # 번역 오류 작품은 모두 '추가 번역 가능'에 보인다
+        for i in error_rows:
+            self.table.item(i, COL_CHECK).setCheckState(Qt.CheckState.Checked)
+        return len(error_rows)
 
     def checked_rows(self):
         return [r for i, r in enumerate(self._rows)  # 필터로 숨은 행은 넣지 않는다

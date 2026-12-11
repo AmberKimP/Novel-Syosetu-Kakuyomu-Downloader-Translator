@@ -248,3 +248,35 @@ def test_failed_work_needs_work_even_if_fully_translated():
     assert not batch_dialog.row_visible(failed, batch_dialog.VIEW_DONE)
     assert batch_dialog.row_visible(done, batch_dialog.VIEW_DONE)
 
+
+
+def test_batch_dialog_check_error_rows(monkeypatch):
+    """'번역 오류 있는 항목 모두 체크': 실패 청크가 남은 작품만 체크하고, 다른 체크는 그대로 둔다."""
+    from UI.trans_view import batch_dialog
+    from UI import ui_codes
+
+    def row(title, failed=0, pending=False):
+        return {"title": title, "downloaded": 10, "translated": 10 if not pending else 5, "translated_count": 10,
+                "pending": pending, "failed": failed, "failed_detail": []}
+    rows = [row("오류 작품", failed=3), row("새 화 작품", pending=True), row("오류 작품2", failed=1), row("완료 작품")]
+    monkeypatch.setattr(progress, "sync_all", lambda *a, **k: {})
+    monkeypatch.setattr(progress, "rows", lambda works=None, list_data=None: [dict(r) for r in rows])
+    d = batch_dialog.BatchTranslateDialog()
+    try:
+        assert d.check_errors_btn.text() == "번역 오류 있는 항목 모두 체크" and d.check_errors_btn.isEnabled()
+        assert ui_codes.button_code(d.view_buttons[batch_dialog.VIEW_PENDING]) == "18-01"
+        assert ui_codes.button_code(d.trans_all_btn) == "18-08"           # 기존 번호 그대로
+        assert ui_codes.button_code(d.check_errors_btn) == "18-09"        # 새 버튼은 맨 뒤 번호
+        d.table.item(1, batch_dialog.COL_CHECK).setCheckState(Qt.CheckState.Checked)
+        d.set_view(batch_dialog.VIEW_DONE)                                # 오류 작품이 숨은 보기
+        d.check_errors_btn.click()
+        assert d.current_view() == batch_dialog.VIEW_PENDING              # 체크한 작품이 보이도록
+        assert [r["title"] for r in d.checked_rows()] == ["오류 작품", "새 화 작품", "오류 작품2"]
+    finally:
+        d.deleteLater()
+    rows[:] = [row("완료 작품")]
+    d = batch_dialog.BatchTranslateDialog()
+    try:
+        assert not d.check_errors_btn.isEnabled()                         # 번역 오류 작품이 없으면 누를 수 없다
+    finally:
+        d.deleteLater()
