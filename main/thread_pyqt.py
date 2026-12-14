@@ -442,6 +442,7 @@ class GlossaryExtractThread(QThread):
         self.ai_target = ai_target
         self.session_id = session_id
         self.check = check
+        self.complete = False   # 모든 청크를 읽었는가 (중지됐을 때 결과를 저장해도 되는지 판단)
 
     def run(self):
         try:
@@ -475,6 +476,7 @@ class GlossaryExtractThread(QThread):
 
             if not isinstance(result, dict):
                 result = {}
+            self.complete = bool(getattr(result, "complete", False))
 
             self.finished_signal.emit(result, "")
 

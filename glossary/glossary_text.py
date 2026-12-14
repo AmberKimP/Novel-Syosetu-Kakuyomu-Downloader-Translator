@@ -385,6 +385,27 @@ def _split_in_half(text):
     return text[:cut + 1], text[cut + 1:]
 
 
+# 서버 혼잡(503 등) 대기: 번역(chunk_translator)처럼 10·20·40·80초 기다리며 같은 청크를 다시 보낸다.
+# 대기 없이 라운드만 돌면 혼잡이 1분 안에 풀리지 않을 때 청크를 버린다 (2026-12-14 로그: 40초 만에 5개 중 1개 포기).
+# 용어집은 번역 전에 돌므로 번역(최대 6회, 약 10분)보다 짧게 잡는다.
+GLOSSARY_OVERLOAD_WAITS = 4
+GLOSSARY_OVERLOAD_BASE_WAIT = 10.0
+GLOSSARY_SOFT_OVERLOAD_WAITS = 2   # 500·504는 요청 자체 문제일 수 있어 이만큼만 기다린다 (번역과 같은 규칙)
+
+
+async def _sleep_unless_checked(seconds, check):
+    """seconds 동안 기다린다. 그사이 중지되면 False."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + seconds
+    while True:
+        if check and check():
+            return False
+        left = end - loop.time()
+        if left <= 0:
+            return True
+        await asyncio.sleep(min(0.5, left))
+
+
 async def _call_chunk_api_once(
     chunk_text,
     chunk_idx,
@@ -405,6 +426,7 @@ async def _call_chunk_api_once(
         return False, None, False
     route, target, model_name = _get_route(model, ai_target)
     prefix = f"[용어집 {chunk_idx}/{total_chunks}]"
+    overload_hits = 0
 
     while True:
         api_key = _target_api_key(target)
@@ -452,9 +474,47 @@ async def _call_chunk_api_once(
                 if log_callback:
                     log_callback(f"{prefix} 세션 연결 끊김 -> 재연결 완료")
 
+            if _should_wait_overload(route, e, target, overload_hits):
+                overload_hits += 1
+                wait = GLOSSARY_OVERLOAD_BASE_WAIT * (2 ** (overload_hits - 1))
+                if log_callback:
+                    log_callback(f"{prefix} 서버 혼잡: {_short_err(e)} -> {int(wait)}초 후 다시 요청 "
+                                 f"(혼잡 대기 {overload_hits}/{GLOSSARY_OVERLOAD_WAITS})")
+                if not await _sleep_unless_checked(wait, check):
+                    return False, None, False
+                await rate_limiter.wait()
+                continue
+
             if log_callback:
                 log_callback(f"{prefix} 일시 오류: {e} (다른 청크로 순서 양보)")
             return False, None, False
+
+
+def _should_wait_overload(route, err, target, hits):
+    """서버 혼잡이라 기다렸다 같은 청크를 다시 보낼까."""
+    if hits >= GLOSSARY_OVERLOAD_WAITS:
+        return False
+    try:
+        if not route.is_overload_error(err, target=target):
+            return False
+        # 500·504가 계속되면 기다려도 소용없을 수 있다: 503(혼잡)만 끝까지 기다린다
+        return hits < GLOSSARY_SOFT_OVERLOAD_WAITS or route.is_busy_error(err, target=target)
+    except Exception:
+        return False
+
+
+def _short_err(err):
+    text = str(err).replace("\n", " ")
+    return text if len(text) <= 120 else text[:117] + "..."
+
+
+class GlossaryResult(dict):
+    """추출 결과 용어집. complete: 모든 청크를 읽었는가 (검열로 건너뛴 청크도 읽은 것으로 친다).
+
+    중지했을 때 끝까지 받은 결과만 저장하려고 쓴다: 일부만 받은 용어집을 저장하면
+    그 작품은 '용어집 있음'이 되어 다음 자동 생성에서 빠진다.
+    """
+    complete = False
 
 
 def _select_best_category(categories):
@@ -546,6 +606,7 @@ async def _extract_glossary_body(
     pending_queue = list(enumerate(chunks, 1))
 
     glossary_raw_data = {}
+    finished_idx = set()   # 다 읽은 청크 번호 (성공 + 검열로 건너뜀)
     no_key = False
     censored_chunks = []   # 안전 검열로 버린 청크 번호 (끝 요약에 알린다)
 
@@ -631,6 +692,7 @@ async def _extract_glossary_body(
                         if log_callback:
                             log_callback(f"[용어집 {idx}/{total_chunks}] 검열로 차단되어 이 청크는 건너뜁니다")
                         censored_chunks.append(idx)
+                        finished_idx.add(idx)
                         return None
                     success = True
 
@@ -656,6 +718,7 @@ async def _extract_glossary_body(
             if not ok:
                 failed_queue.append((idx, chunk_text))
                 continue
+            finished_idx.add(idx)
             for src, (tgt, cat) in parsed_dict.items():
                 if src not in glossary_raw_data:
                     glossary_raw_data[src] = {"targets": [], "categories": []}
@@ -668,7 +731,8 @@ async def _extract_glossary_body(
         log_callback(f"[경고] 최종적으로 {len(pending_queue)}개 청크가 처리되지 못했습니다.")
 
     # 용어집에는 고유명사(이름·고유명사)만 넣는다. 호칭·관직·제도(명칭·제도)와 일반 단어는 버린다.
-    final_glossary = {}
+    final_glossary = GlossaryResult()
+    final_glossary.complete = len(finished_idx) == total_chunks
     ignored_general = 0
     ignored_invalid = 0
 

@@ -104,7 +104,7 @@ class GlossaryAutoRunner(QObject):
         if not self.running or self.cancelled:
             return
         self.cancelled = True
-        self.log.emit('[용어집 자동 생성] 중지: 진행 중이던 작품의 결과는 버리고 멈춥니다 (끝난 작품은 저장됨).')
+        self.log.emit('[용어집 자동 생성] 중지: 진행 중이던 작품은 결과를 끝까지 받았을 때만 저장하고 멈춥니다 (끝난 작품은 저장됨).')
         sid = self.session_id
         if sid:
             threading.Thread(target=PlaygroundModel.force_stop_session, args=(sid,), daemon=True).start()
@@ -161,12 +161,17 @@ class GlossaryAutoRunner(QObject):
     def _on_done(self, glossary, error):
         if not _is_valid(self):
             return
-        self.extract_thread = None
+        th, self.extract_thread = self.extract_thread, None
+        complete = bool(th is not None and getattr(th, 'complete', False))
         sid, self.session_id = self.session_id, None
         if sid:
             threading.Thread(target=PlaygroundModel.close_session, args=(sid,), daemon=True).start()
         key, name = self.current
         if self.cancelled:
+            # 중지 직후에 모든 청크 응답이 도착했으면 버리지 않는다 (2026-12-14 로그: 중지 3초 뒤 45개 완성분을 버림).
+            # 일부만 받은 결과는 저장하지 않는다: 저장하면 그 작품은 다음 자동 생성에서 빠진다
+            if complete and not error and glossary:
+                self._save(key, name, glossary)
             self._finish()
             return
         if error:
@@ -176,17 +181,20 @@ class GlossaryAutoRunner(QObject):
             self.log.emit(f'[용어집 자동 생성] {name}: 추출된 용어가 없습니다.')
             self.result['empty'].append(name)
         else:
-            try:
-                full, added = save_new_terms(key, glossary)
-            except OSError as e:
-                self.log.emit(f'[용어집 자동 생성] {name}: 저장 실패 ({e})')
-                self.result['failed'].append(name)
-            else:
-                self.log.emit(f'[용어집 자동 생성] {name}: 추출 {len(glossary)}개 / 새로 추가 {added}개')
-                self.result['ok'].append(name)
-                if full is not None:
-                    self.saved.emit(key, full)
+            self._save(key, name, glossary)
         QTimer.singleShot(0, self._next)
+
+    def _save(self, key, name, glossary):
+        try:
+            full, added = save_new_terms(key, glossary)
+        except OSError as e:
+            self.log.emit(f'[용어집 자동 생성] {name}: 저장 실패 ({e})')
+            self.result['failed'].append(name)
+        else:
+            self.log.emit(f'[용어집 자동 생성] {name}: 추출 {len(glossary)}개 / 새로 추가 {added}개')
+            self.result['ok'].append(name)
+            if full is not None:
+                self.saved.emit(key, full)
 
     def _finish(self):
         if not self.running:

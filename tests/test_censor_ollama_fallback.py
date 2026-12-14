@@ -109,3 +109,52 @@ def test_fallback_failure_does_not_halt_ollama_worker(env, monkeypatch):
     _, err, _, sent = _run(monkeypatch, "ok")
     assert isinstance(err, ct.CensorBlockedError)
     assert all(s[0] != int(AiTarget.OLLAMA) for s in sent)
+
+
+def test_input_block_then_censor_tag_failures_still_goes_to_ollama(env, monkeypatch):
+    # 2026-12-14 로그: 입력 차단 -> 세분화 검열이 3번 모두 '태그 누락'(글 있는 응답)으로 끝나면
+    # 마지막 응답이 빈 응답이 아니라는 이유로 Ollama를 건너뛰고 실패로 남았다
+    monkeypatch.setattr(config, "USE_ADVANCED_CENSOR", True)
+    monkeypatch.setattr(ct, "make_statrt_stain", lambda text, **kw: ({"data": [0]}, "CENSORED:" + text))
+    monkeypatch.setattr(ct, "check_statrt_stain", lambda data, text: (False, "태그가 번역 결과에서 누락되었습니다"))
+    logs, sent = [], []
+
+    async def fake_send(message, setting=None):
+        src = message.split("\n", 1)[1]
+        target = int(setting["ai_target"])
+        sent.append((target, src))
+        if target != int(AiTarget.OLLAMA):
+            if "CENSORED:" in message:
+                return AiResponse(KO + "\n")          # 세분화 검열 응답: 글은 왔지만 태그가 빠짐
+            if BLOCK in message:
+                return AiResponse("", reason="입력 차단: PROHIBITED_CONTENT")
+        return AiResponse("\n".join(KO for _ in src.splitlines()) + "\n")
+    monkeypatch.setattr(config.ai_route, "send_text", fake_send)
+
+    text, n_lines, ignore = asyncio.run(ct.translate_chunk_safe_async(
+        _chunk(), "gemini-3.5-flash-lite", None, _RL(), max_retries=1,
+        ai_target=AiTarget.GEMINI, log_callback=logs.append))
+    assert not ignore and n_lines == 16 and "これは" not in text
+    assert any("세분화 검열 무결성 검증 실패" in l for l in logs)
+    ollama = [s for s in sent if s[0] == int(AiTarget.OLLAMA)]
+    assert len(ollama) == 1 and BLOCK in ollama[0][1]
+
+
+def test_input_block_then_censor_tag_failures_is_censor_failure_without_ollama(env, monkeypatch):
+    # Ollama 대체 번역이 꺼져 있어도 실패 사유는 검열 차단으로 남긴다 (다시 실행 때 같은 자리에서 나눈다)
+    monkeypatch.setattr(config, "USE_ADVANCED_CENSOR", True)
+    monkeypatch.setattr(config, "CENSOR_OLLAMA", False)
+    monkeypatch.setattr(ct, "make_statrt_stain", lambda text, **kw: ({"data": [0]}, "CENSORED:" + text))
+    monkeypatch.setattr(ct, "check_statrt_stain", lambda data, text: (False, "태그 누락"))
+
+    async def fake_send(message, setting=None):
+        if "CENSORED:" in message:
+            return AiResponse(KO + "\n")
+        if BLOCK in message:
+            return AiResponse("", reason="입력 차단: PROHIBITED_CONTENT")
+        src = message.split("\n", 1)[1]
+        return AiResponse("\n".join(KO for _ in src.splitlines()) + "\n")
+    monkeypatch.setattr(config.ai_route, "send_text", fake_send)
+    with pytest.raises(ct.CensorBlockedError):
+        asyncio.run(ct.translate_chunk_safe_async(
+            _chunk(), "gemini-3.5-flash-lite", None, _RL(), max_retries=1, ai_target=AiTarget.GEMINI))

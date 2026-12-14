@@ -448,6 +448,8 @@ async def _translate_chunk_core(
     delim_split_at = None     # '+---+' 개수가 틀리면 같은 크기로 다시 보내지 않고 이 줄에서 나눈다
     got_response = True    # 직전 회차에 실제 응답을 받았는가(세분화 검열 시도 횟수는 응답이 있을 때만 센다)
     last_reply_empty = False  # 마지막 응답이 빈 응답(검열 차단)이었는가: 시도를 다 써서 실패해도 검열 차단으로 분류한다
+    seen_block = False  # 이 조각이 한 번이라도 검열 차단(빈 응답)을 받았는가: 뒤에 글 있는 응답이 와도 지우지 않는다
+    # (2026-12-14 로그: 입력 차단 뒤 세분화 검열이 '태그 누락'으로 끝나면 Ollama 대체 번역을 건너뛰고 실패로 남았다)
     cur_thinking_budget = thinking_budget
     glossary_logged = False
     ratio_fails = 0   # 번역 조건 미달 횟수: 다시 받은 응답은 남은 일본어 글자 수를 더 너그럽게 본다
@@ -845,6 +847,7 @@ async def _translate_chunk_core(
                 # 빈 응답의 이유 (모델이 알려 준 경우): 검열 때문인지 다른 이유인지 로그에서 구분한다
                 why = getattr(response, 'reason', '') if response is not None else ''
                 last_reply_empty = _looks_censored(why)
+                seen_block = seen_block or last_reply_empty
                 input_blocked = str(why or '').startswith(INPUT_BLOCKED_PREFIX)
                 why = f' (사유: {why})' if why else ''
 
@@ -971,7 +974,8 @@ async def _translate_chunk_core(
                 log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] 경고: {why} -> 한글 {best_reply[0]:.1f}%인 응답을 씁니다. '
                              f'일본어가 남아 있으니 일본어 검사로 고치세요')
             return keep, len(lines), False
-        fb_model = _ollama_fallback_model(ai_target) if (split_for_block or last_reply_empty) else ''
+        blocked = split_for_block or last_reply_empty or seen_block
+        fb_model = _ollama_fallback_model(ai_target) if blocked else ''
         if fb_model:
             # 더 나눌 수 없는 가장 작은 조각만 로컬 Ollama로 번역한다. 실패하면 아래 원래 실패 처리로 간다
             if log_callback and not (check_i and check_i()):
@@ -1008,7 +1012,7 @@ async def _translate_chunk_core(
             return chunk, len(lines), False
         if log_callback and not (check_i and check_i()):
             log_callback(f'[{chunk_idx} - {model_name}] [{dtag}] 오류: {why} -> 번역 실패로 남깁니다 (원문 유지 안 함, 다시 실행하면 {"성공한 조각은 두고 이 부분만 다시 요청" if depth and (piece_dir or _IN_OLLAMA_FALLBACK.get()) else "이 청크를 다시 번역"})')
-        err_cls = CensorBlockedError if (split_for_block or last_reply_empty) else ChunkFailedError
+        err_cls = CensorBlockedError if blocked else ChunkFailedError
         raise err_cls(f'청크 번역 실패: {why}')
 
     if resume_mid is not None:

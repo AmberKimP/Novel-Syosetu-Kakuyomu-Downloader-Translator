@@ -132,6 +132,8 @@ def test_start_failure_restores_state(no_popups, monkeypatch, tmp_path):
     src = tmp_path / "a.txt"
     src.write_text("작품\n작가\n+---+\n본문", encoding="utf-8")
     d = dlg_mod.TranslateDialog()
+    # 빈 용어집 자동 생성(기본 켜짐)은 번역 시작 전에 따로 돈다: 이 테스트는 번역 시작 흐름만 본다
+    d.settings_panel.auto_glossary_check.setChecked(False)
     d.preselect_files([str(src)])
     monkeypatch.setattr(d.model_panel, "get_active_model_config", lambda: {
         "model": "m", "rpm": 15, "temperature": 0.1, "concurrency": 1, "br_start": 0,
@@ -150,6 +152,8 @@ def test_start_blocked_without_api_key(no_popups, monkeypatch, tmp_path):
     src = tmp_path / "a.txt"
     src.write_text("작품\n작가\n+---+\n본문", encoding="utf-8")
     d = dlg_mod.TranslateDialog()
+    # 빈 용어집 자동 생성(기본 켜짐)은 번역 시작 전에 따로 돈다: 이 테스트는 번역 시작 흐름만 본다
+    d.settings_panel.auto_glossary_check.setChecked(False)
     d.preselect_files([str(src)])
     monkeypatch.setattr(d.model_panel, "get_active_model_config", lambda: {
         "model": "m", "rpm": 15, "temperature": 0.1, "concurrency": 1, "br_start": 0,
@@ -182,6 +186,8 @@ def test_settings_locked_during_translation(no_popups, monkeypatch, tmp_path):
     src = tmp_path / "a.txt"
     src.write_text("작품\n작가\n+---+\n본문", encoding="utf-8")
     d = dlg_mod.TranslateDialog()
+    # 빈 용어집 자동 생성(기본 켜짐)은 번역 시작 전에 따로 돈다: 이 테스트는 번역 시작 흐름만 본다
+    d.settings_panel.auto_glossary_check.setChecked(False)
     d.preselect_files([str(src)])
     monkeypatch.setattr(d.model_panel, "get_active_model_config", lambda: {
         "model": "m", "rpm": 15, "temperature": 0.1, "concurrency": 1, "br_start": 0,
