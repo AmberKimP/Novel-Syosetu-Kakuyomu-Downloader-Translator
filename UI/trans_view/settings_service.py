@@ -66,7 +66,7 @@ def load_app_settings(settings_panel, model_panel, status_callback, log_callback
     set_combo_value(settings_panel.chars_combo, max_chars)
 
     settings_panel.glossary_enabled = bool(data.get('translate_glossary_enabled', True))
-    settings_panel.auto_glossary_check.setChecked(bool(data.get('translate_auto_glossary', False)))
+    settings_panel.auto_glossary_check.setChecked(bool(data.get('translate_auto_glossary', True)))
     settings_panel.update_glossary_button()
     auto_new_terms = bool(data.get('translate_auto_new_terms', True))
     settings_panel.auto_new_terms_check.setChecked(auto_new_terms)

@@ -257,6 +257,7 @@ class SettingsPanel(QTabWidget):
         tl.addWidget(self.auto_new_terms_check)
 
         self.auto_glossary_check = QCheckBox('번역 시작 시 빈 용어집 자동 생성')
+        self.auto_glossary_check.setChecked(True)
         self.auto_glossary_check.setToolTip(
             '[번역 시작]을 누르면 번역 목록에서 용어가 하나도 없는 작품마다 AI 용어집 추출을 먼저 실행해 저장한 뒤 번역합니다.\n'
             '분석하는 곳은 번역을 시작하면 한꺼번에 번역되는 앞부분(청크 글자수(최소 1,000자) × (동시 작업 수 + 1))입니다:\n'
