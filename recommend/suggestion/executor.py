@@ -1,10 +1,12 @@
 from typing import Dict, Any, Optional
 from collections.abc import Callable
 import requests
+from system.net_events import TracedSession
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
 import find.site as datas
+from system import events
 from .cache import get_cached, set_cached
 from .utils import PrintIo, RecommendationCancelled, check_cancelled, sleep_with_cancel, site_delay, site_delay_all
 
@@ -12,7 +14,7 @@ from .utils import PrintIo, RecommendationCancelled, check_cancelled, sleep_with
 class SearchExecutor:
     def __init__(self, check_callback: Optional[Callable[[], bool]] = None):
         self.check = check_callback or (lambda: False)
-        self.http_session = requests.Session()
+        self.http_session = TracedSession()
 
         retry_strategy = Retry(
             total=3,
@@ -31,6 +33,16 @@ class SearchExecutor:
             except Exception:
                 pass
 
+    @staticmethod
+    def _log_search_result(site, params, res, attempt):
+        """이벤트 로그: 사이트 검색 한 번의 결과 수 (검색어 자체는 길이만 남긴다)."""
+        try:
+            items = res.get("items", []) if isinstance(res, dict) else []
+            events.emit("search.result", site=site, n=len(items), page=params.get("page", 1),
+                        qlen=len(str(params.get("query") or "")), attempt=attempt)
+        except Exception:
+            pass
+
     def run_search_with_retry(self, site: str, site_cls, params: Dict[str, Any], max_attempts: int = 5) -> Dict[str, Any]:
         for attempt in range(1, max_attempts + 1):
             check_cancelled(self.check)
@@ -39,6 +51,7 @@ class SearchExecutor:
 
                 res = site_cls.fetch_search_results(params)
                 check_cancelled(self.check)
+                self._log_search_result(site, params, res, attempt)
                 return res
 
             except RecommendationCancelled:

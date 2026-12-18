@@ -11,6 +11,8 @@ from system import events
 
 LOG_DIR = os.path.join(DATA_FOLDER, "logs")
 KEEP_DAYS = 7
+CRASH_MAX_BYTES = 1024 * 1024   # crash.log 상한: 넘으면 시작할 때 끝부분만 남긴다
+CRASH_KEEP_BYTES = 256 * 1024
 _ROOT_NAME = "app"
 _installed = False
 _crash_file = None
@@ -53,6 +55,27 @@ def _cleanup_old_logs():
                 pass
     except OSError:
         pass
+
+
+def trim_crash_log(path=None, max_bytes=None, keep_bytes=None):
+    """crash.log가 상한(1MB)을 넘으면 마지막 256KB만 남긴다. faulthandler가 파일을 열기 전에 부른다."""
+    path = path or os.path.join(LOG_DIR, "crash.log")
+    max_bytes = CRASH_MAX_BYTES if max_bytes is None else max_bytes
+    keep_bytes = CRASH_KEEP_BYTES if keep_bytes is None else keep_bytes
+    try:
+        if os.path.getsize(path) <= max_bytes:
+            return False
+        with open(path, "rb") as f:
+            f.seek(-keep_bytes, os.SEEK_END)
+            tail = f.read()
+        nl = tail.find(b"\n")  # 잘린 첫 줄은 버린다
+        if nl >= 0:
+            tail = tail[nl + 1:]
+        with open(path, "wb") as f:
+            f.write(tail)
+        return True
+    except OSError:
+        return False
 
 
 def _formatter():
@@ -107,14 +130,7 @@ def install(app=None):
     # 반복되는 Qt 경고 등으로 하루 파일이 끝없이 커지지 않게 5MB x 3개로 제한
     handler = _DailyFileHandler("app", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
     handler.setFormatter(_formatter())
-    # 요청마다 남는 사용량 기록(app.usage INFO)은 따로 쓴다: 앱 로그의 95%를 차지해 다른 이벤트가 묻혔다.
-    # 경고 이상(요금표에 없는 모델 등)은 앱 로그에도 남긴다.
-    handler.addFilter(lambda r: not (r.name == "app.usage" and r.levelno < logging.WARNING))
     logger.addHandler(handler)
-    usage_handler = _DailyFileHandler("usage", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
-    usage_handler.setFormatter(_formatter())
-    usage_handler.addFilter(lambda r: r.name == "app.usage")
-    logger.addHandler(usage_handler)
     logger.info("=== 로그 시작 (pid=%s) ===", os.getpid())
     try:
         from system.v import V
@@ -153,6 +169,7 @@ def install(app=None):
 
     threading.excepthook = _thread_hook
 
+    trim_crash_log()
     try:
         _crash_file = open(os.path.join(LOG_DIR, "crash.log"), "a", encoding="utf-8")
         # faulthandler는 시각을 남기지 않는다: 실행마다 시작 줄을 먼저 적어 어느 실행의 충돌인지 앱 로그와 맞춰 볼 수 있게 한다

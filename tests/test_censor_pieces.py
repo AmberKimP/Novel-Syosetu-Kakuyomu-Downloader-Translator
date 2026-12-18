@@ -148,11 +148,11 @@ def test_pipeline_records_reason_and_warns_after_streak(monkeypatch, tmp_path):
 def test_short_err_keeps_code_and_message():
     e = Exception("503 UNAVAILABLE. {'error': {'code': 503, 'message': 'The model is overloaded. Please try again later.', "
                   "'status': 'UNAVAILABLE', 'details': [" + "x" * 500 + "]}}")
-    assert ct._short_err(e) == "503 The model is overloaded. Please try again later."
+    assert ct._short_err(e) == "서버 혼잡(503)"
     assert len(ct._short_err(Exception("y" * 400))) <= 161
     # 아포스트로피가 든 메시지(repr에서 큰따옴표)와 메시지 안의 숫자
     e = Exception("""UNAVAILABLE {'error': {'code': 503, 'message': "The model's overloaded, retry in 120s"}}""")
-    assert ct._short_err(e) == "503 The model's overloaded, retry in 120s"
+    assert ct._short_err(e) == "서버 혼잡(503)"
 
 
 def test_looks_censored_only_for_block_reasons():

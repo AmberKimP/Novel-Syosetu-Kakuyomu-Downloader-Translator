@@ -107,7 +107,10 @@ class GlossaryAutoRunner(QObject):
         self.cancelled = True
         events.emit("stop.req", what="glossary_auto", sid=self.session_id)
         events.snapshot("stop.req")
-        self.log.emit('[용어집 자동 생성] 중지: 진행 중이던 작품은 결과를 끝까지 받았을 때만 저장하고 멈춥니다 (끝난 작품은 저장됨).')
+        from system.trans_log import waiting_note
+        note = waiting_note()
+        self.log.emit('[용어집 자동 생성] 중지: 진행 중이던 작품은 결과를 끝까지 받았을 때만 저장하고 멈춥니다 (끝난 작품은 저장됨).'
+                      + (f' —{note}' if note else ''))
         sid = self.session_id
         if sid:
             threading.Thread(target=PlaygroundModel.force_stop_session, args=(sid,), daemon=True).start()
@@ -131,6 +134,7 @@ class GlossaryAutoRunner(QObject):
         if not text.strip():
             self.log.emit(f'[용어집 자동 생성] {name}: 분석할 원문이 없어 건너뜁니다.')
             self.result['skipped'].append(name)
+            events.emit("glossary_auto.done", sid=None, work=events.ref("work", name), result='skipped', terms=0)
             QTimer.singleShot(0, self._next)
             return
 
@@ -173,22 +177,33 @@ class GlossaryAutoRunner(QObject):
         if sid:
             threading.Thread(target=PlaygroundModel.close_session, args=(sid,), daemon=True).start()
         key, name = self.current
+        n_ok, n_failed = len(self.result['ok']), len(self.result['failed'])
         if self.cancelled:
             # 중지 직후에 모든 청크 응답이 도착했으면 버리지 않는다 (2026-12-14 로그: 중지 3초 뒤 45개 완성분을 버림).
             # 일부만 받은 결과는 저장하지 않는다: 저장하면 그 작품은 다음 자동 생성에서 빠진다
             if complete and not error and glossary:
                 self._save(key, name, glossary)
+            self._emit_done(sid, name, 'ok' if len(self.result['ok']) > n_ok else 'cancelled', glossary)
             self._finish()
             return
         if error:
             self.log.emit(f'[용어집 자동 생성] {name}: 추출 실패 ({error})')
             self.result['failed'].append(name)
+            outcome = 'failed'
         elif not glossary:
             self.log.emit(f'[용어집 자동 생성] {name}: 추출된 용어가 없습니다.')
             self.result['empty'].append(name)
+            outcome = 'empty'
         else:
             self._save(key, name, glossary)
+            outcome = 'failed' if len(self.result['failed']) > n_failed else 'ok'
+        self._emit_done(sid, name, outcome, glossary, error)
         QTimer.singleShot(0, self._next)
+
+    def _emit_done(self, sid, name, result, glossary, error=None):
+        """작품 하나가 끝났음을 이벤트 로그에 남긴다: glossary_auto.job 의 시작 줄과 같은 sid 로 짝을 이룬다."""
+        events.emit("glossary_auto.done", sid=sid, work=events.ref("work", name), result=result,
+                    terms=len(glossary or {}), error=str(error)[:200] if error else None)
 
     def _save(self, key, name, glossary):
         try:
@@ -208,4 +223,7 @@ class GlossaryAutoRunner(QObject):
         self.running = False
         self.result['cancelled'] = self.cancelled
         logger.info("빈 용어집 자동 생성 종료: %s", self.result)
+        events.emit("glossary_auto.end", ok=len(self.result['ok']), empty=len(self.result['empty']),
+                    failed=len(self.result['failed']), skipped=len(self.result['skipped']),
+                    cancelled=self.cancelled, jobs=len(self.jobs))
         self.finished.emit(dict(self.result))

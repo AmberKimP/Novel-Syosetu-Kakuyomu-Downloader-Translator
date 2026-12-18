@@ -7,6 +7,7 @@ from typing import Optional
 
 from ai import AiRoute, AiTarget
 from system import events
+from system.trans_log import summarize_api_error
 from trans.prompt_sanitizer import get_safety_settings
 from glossary.glossary import extract_glossary_sample as _extract_glossary_sample
 from trans.prom import SYSTEM_PROMPT_EXTRACTION
@@ -515,6 +516,9 @@ def _should_wait_overload(route, err, target, hits):
 
 
 def _short_err(err):
+    brief = summarize_api_error(err)
+    if brief:
+        return brief
     text = str(err).replace("\n", " ")
     return text if len(text) <= 120 else text[:117] + "..."
 

@@ -1,8 +1,9 @@
 from datetime import datetime, timedelta
 import requests
+from system.net_events import TracedSession
 from ..base import BaseSearchSite
 
-http_session = requests.Session()
+http_session = TracedSession()
 
 
 class SyosetuApiSearchBase(BaseSearchSite):

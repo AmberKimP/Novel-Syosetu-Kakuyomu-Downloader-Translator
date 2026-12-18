@@ -165,7 +165,7 @@ def test_thoughts_tokens_logged(caplog):
     usage = {"prompt_token_count": 100, "candidates_token_count": 50, "thoughts_token_count": 30}
     with caplog.at_level(logging.INFO, logger="app.usage"):
         ai_usage.record("gemini-3.5-flash-lite", usage)
-    assert "out=80 (추론 30)" in caplog.text
+    assert "요청 model=" not in caplog.text  # 요청마다 줄을 남기지 않는다
     assert run.thoughts_tokens == 30 and "(추론 30)" in run.summary()
 
 

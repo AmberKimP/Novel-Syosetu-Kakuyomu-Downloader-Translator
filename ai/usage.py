@@ -1,6 +1,6 @@
 """유료 AI(Claude·Gemini·Vertex) 사용량·비용 계측.
 
-- record(): 요청마다 토큰과 추정 비용을 app.usage 로그에 남기고 누적한다.
+- record(): 요청마다 토큰과 추정 비용을 이벤트 로그(ai.usage)에 남기고 누적한다. 앱 로그에는 실행이 끝날 때 log_summary() 한 줄만 남긴다.
 - start_run(): 번역 실행 하나의 계측기(CostRun)를 ContextVar에 건다.
   이후 만들어지는 asyncio 태스크는 컨텍스트를 복사하므로 워커·분할 태스크 모두 같은 계측기를 본다.
   계측기는 비용 상한(budget), 상한이 걸리는 AI 목록, 배치 모드 여부도 함께 들고 다닌다.
@@ -309,6 +309,13 @@ class CostRun:
             return ""
         return f" (AI 누적 약 ${self.cost:.2f})"
 
+    def log_summary(self, label: str = "번역", failed: int = 0):
+        """실행이 끝났을 때 앱 로그에 한 줄로 남긴다. 요청마다 적던 사용량 줄을 대신한다(요청별 내용은 이벤트 로그 ai.usage)."""
+        if not self.requests and not failed:
+            return
+        _log.info("%s 완료 요약: 요청 %d / 실패 %d / 비용 $%.2f / 출력 토큰 %s",
+                  label, self.requests, failed, self.cost, f"{self.output_tokens:,}")
+
     def summary(self) -> str:
         parts = " · ".join(f"{target_label(t)} ${c:.2f}" for t, c in sorted(self.cost_by_target.items()))
         text = (f"AI 사용량: 요청 {self.requests}건 · 입력 {self.input_tokens:,} · "
@@ -358,17 +365,8 @@ def record(model: str, usage: Any, batch: bool = False, target: Optional[int] = 
         run.add(tokens, cost, target)
     with _total_lock:
         _process_total += cost
-        total = _process_total
     events.emit("ai.usage", model=model, target=int(target), batch=batch or None,
                 in_tok=tokens["input_tokens"], cache_w=tokens["cache_creation_input_tokens"],
                 cache_r=tokens["cache_read_input_tokens"], out_tok=tokens["output_tokens"],
                 think_tok=tokens.get("thoughts_tokens") or None, cost=round(cost, 6))
-    think = f" (추론 {tokens['thoughts_tokens']})" if tokens.get("thoughts_tokens") else ""
-    _log.info(
-        "%s 요청 model=%s%s in=%d cache_w=%d cache_r=%d out=%d%s 비용≈$%.4f 실행누적≈%s 프로세스누적≈$%.2f",
-        target_label(target), model, " [batch]" if batch else "",
-        tokens["input_tokens"], tokens["cache_creation_input_tokens"],
-        tokens["cache_read_input_tokens"], tokens["output_tokens"], think,
-        cost, f"${run.cost:.2f}" if run is not None else "-", total,
-    )
     return cost

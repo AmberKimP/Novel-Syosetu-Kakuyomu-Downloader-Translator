@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 import anthropic
 
 from ai import usage
+from system import events
 from ai.registry import register_ai
 from ai.targets import AiTarget
 from .base import BaseAiModel, AiResponse, ProviderError
@@ -96,6 +97,17 @@ async def _with_retries(make_call, what: str, attempts: int = 8):
             await asyncio.sleep(delay)
 
 
+def _log_client(client):
+    """ai.client: 실제 적용된 시간 제한·SDK 재시도 (SDK 기본값 포함)."""
+    try:
+        t = getattr(client, "timeout", None)
+        total = getattr(t, "read", None) if hasattr(t, "read") else t
+        events.client_once(AiTarget.CLAUDE, sdk=getattr(anthropic, "__version__", None),
+                           http_timeout=total or "none", sdk_retry=getattr(client, "max_retries", None))
+    except Exception:
+        pass
+
+
 class _BatchCollector:
     """같은 이벤트 루프·같은 키의 요청을 잠깐 모아 Message Batches API(50% 할인)로 보낸다.
 
@@ -148,6 +160,7 @@ class _BatchCollector:
             _log.info(msg)
 
     async def _cancel_batch(self, batch_id: str):
+        events.emit("batch.cancel", target=int(AiTarget.CLAUDE), job_name=batch_id)
         try:
             await asyncio.wait_for(self.client.messages.batches.cancel(batch_id), timeout=15)
             self._notify(f"Claude 배치 {batch_id} 취소 요청 완료 (처리되지 않은 요청은 청구되지 않습니다)")
@@ -155,6 +168,7 @@ class _BatchCollector:
             _log.warning("Claude 배치 %s 취소 실패: %s", batch_id, e)
 
     async def _run(self, items):
+        events.clean_context()   # 첫 요청자의 컨텍스트(청크·시도 필드)를 복사해 받았으니 비운다
         futs = {cid: fut for cid, _, fut in items}
         batch_id = None
         try:
@@ -162,9 +176,11 @@ class _BatchCollector:
                 requests=[{"custom_id": cid, "params": params} for cid, params, _ in items]
             )
             batch_id = batch.id
+            events.emit("batch.submit", target=int(AiTarget.CLAUDE), job_name=batch_id, n=len(items))
             self._notify(f"Claude 배치 제출: 요청 {len(items)}건 (id {batch_id}) - 결과까지 수 분~최대 24시간 걸릴 수 있습니다")
             loop = asyncio.get_running_loop()
-            last_progress = loop.time()
+            started = last_progress = loop.time()
+            last_state = None
             next_poll = loop.time() + self.POLL_INTERVAL
             while True:
                 if all(f.done() for f in futs.values()):
@@ -176,7 +192,12 @@ class _BatchCollector:
                     continue
                 next_poll = loop.time() + self.POLL_INTERVAL
                 info = await _with_retries(lambda: self.client.messages.batches.retrieve(batch_id), "Claude 배치 상태 조회")
+                if info.processing_status != last_state:
+                    last_state = info.processing_status
+                    events.emit("batch.state", target=int(AiTarget.CLAUDE), job_name=batch_id, n=len(items), state=last_state)
                 if info.processing_status == "ended":
+                    events.emit("batch.done", target=int(AiTarget.CLAUDE), job_name=batch_id, n=len(items),
+                                state="ended", dur_s=int(loop.time() - started))
                     break
                 if loop.time() - last_progress >= self.PROGRESS_EVERY:
                     last_progress = loop.time()
@@ -270,6 +291,7 @@ class ClaudeModel(BaseAiModel):
         pool = self._loop_client_pools.setdefault(loop, {})
         if key not in pool:
             pool[key] = anthropic.AsyncAnthropic(api_key=key)
+            _log_client(pool[key])
         return pool[key]
 
     def refresh_client(self, api_key: Optional[str] = None):

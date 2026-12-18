@@ -167,6 +167,7 @@ class _GeminiBatchCollector:
             _log.info(msg)
 
     async def _cancel_job(self, name: str):
+        events.emit("batch.cancel", target=int(AiTarget.GEMINI), job_name=name)
         try:
             await asyncio.wait_for(self.client.aio.batches.cancel(name=name), timeout=15)
             self._notify(f"Gemini 배치 {name} 취소 요청 완료 (처리되지 않은 요청은 청구되지 않습니다)")
@@ -174,6 +175,7 @@ class _GeminiBatchCollector:
             _log.warning("Gemini 배치 %s 취소 실패: %s", name, e)
 
     async def _run(self, items):
+        events.clean_context()   # 첫 요청자의 컨텍스트(청크·시도 필드)를 복사해 받았으니 비운다
         futs = {cid: fut for cid, _, _, fut in items}
         order = [cid for cid, _, _, _ in items]
         name = None
@@ -193,9 +195,11 @@ class _GeminiBatchCollector:
                     raise GeminiBatchUnavailableError(e) from e
                 raise
             name = job.name
+            events.emit("batch.submit", target=int(AiTarget.GEMINI), model=self.model_name, job_name=name, n=len(items))
             self._notify(f"Gemini 배치 제출: 요청 {len(items)}건 ({self.model_name}, id {name}) - 결과까지 수 분~최대 24시간 걸릴 수 있습니다")
             loop = asyncio.get_running_loop()
             started = last_progress = loop.time()
+            last_state = None
             next_poll = loop.time() + self.POLL_INTERVAL
             while True:
                 if all(f.done() for f in futs.values()):
@@ -208,6 +212,9 @@ class _GeminiBatchCollector:
                 next_poll = loop.time() + self.POLL_INTERVAL
                 job = await _with_retries(lambda: self.client.aio.batches.get(name=name), "Gemini 배치 상태 조회")
                 state = _state_name(job.state)
+                if state != last_state:
+                    last_state = state
+                    events.emit("batch.state", target=int(AiTarget.GEMINI), job_name=name, n=len(items), state=state)
                 if state in _JOB_DONE_OK or state in _JOB_DONE_FAIL:
                     break
                 if loop.time() - last_progress >= self.PROGRESS_EVERY:
@@ -215,6 +222,8 @@ class _GeminiBatchCollector:
                     mins = int((loop.time() - started) // 60)
                     self._notify(f"Gemini 배치 진행 중 (id {name}, {state.replace('JOB_STATE_', '').lower()}): {len(items)}건 · {mins}분 경과")
 
+            events.emit("batch.done", target=int(AiTarget.GEMINI), job_name=name, n=len(items), state=state,
+                        dur_s=int(loop.time() - started))
             if state in _JOB_DONE_FAIL:
                 err = getattr(job, "error", None)
                 msg = str(getattr(err, "message", None) or err or "배치 작업이 끝나지 못했습니다.")

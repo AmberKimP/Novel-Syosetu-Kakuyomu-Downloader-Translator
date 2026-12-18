@@ -10,6 +10,7 @@ import re
 from ai import AiRoute, AiTarget
 from ai import usage as ai_usage
 from system import events
+from system.trans_log import summarize_api_error
 from trans.prom import (
     SPLIT_PROMPT_RULE,
     SPLIT_PROMPT_RULE_MINI,
@@ -75,6 +76,9 @@ class CensorBlockedError(ChunkFailedError):
 def _err_text(e):
     """로그용 오류 문구: 메시지가 비면(asyncio.TimeoutError 등) 예외 이름이라도 남긴다."""
     text = str(e).strip()
+    brief = summarize_api_error(text)
+    if brief:
+        return brief
     return f'{type(e).__name__}: {text}' if text else type(e).__name__
 
 
@@ -86,6 +90,9 @@ _ERR_MSG_RE = re.compile(r"""['"]message['"]\s*:\s*(?:'([^']*)'|"([^"]*)")""")
 def _short_err(e, limit=160):
     """서버 혼잡처럼 자주 찍히는 오류는 상태 코드와 메시지만 남긴다 (오류 JSON 전체가 줄마다 들어가 로그가 커지지 않게)."""
     text = ' '.join(str(e).split())
+    brief = summarize_api_error(text)
+    if brief:
+        return brief
     m = _ERR_MSG_RE.search(text)
     if m:
         code = _ERR_CODE_FIELD_RE.search(text) or _ERR_CODE_LEAD_RE.search(text)

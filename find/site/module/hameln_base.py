@@ -4,12 +4,13 @@ import re
 from urllib.parse import urljoin, urlencode, unquote_plus
 from bs4 import BeautifulSoup
 import requests
+from system.net_events import TracedSession
 
 import find.site.site_data as sf
 from trans.trans import Translator
 from ..base import BaseSearchSite
 
-http_session = requests.Session()
+http_session = TracedSession()
 
 _RE_NUMBER = re.compile(r'[\d,]+')
 _RE_DATE = re.compile(r'(20\d{2})[./年-](\d{1,2})[./月-](\d{1,2})')

@@ -13,6 +13,7 @@ except ImportError:
 
 from ai.registry import register_ai
 from ai.targets import AiTarget
+from system import events
 from ..base import AiResponse, BaseAiModel
 from .options import (
     build_config,
@@ -656,6 +657,8 @@ class PlaygroundModel(BaseAiModel):
             concurrency = 1
 
         send_kwargs = build_send_kwargs(message, setting)
+        # 브라우저 자동화: 이 쪽에서 거는 요청 시간 제한·SDK 재시도는 없다 (플레이그라운드 라이브러리가 응답을 기다림)
+        events.client_once(AiTarget.PLAYGROUND, http_timeout="none", sdk_retry="none", concurrency=concurrency)
 
         def _call() -> Any:
             self._check_session_stopped(session_id)

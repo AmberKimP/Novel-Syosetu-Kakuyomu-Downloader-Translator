@@ -1,11 +1,14 @@
 from app_state import state
 
+import contextvars
 import os
 import re
 import threading
 import time
 import requests
+from system.net_events import TracedSession
 
+from system import events
 from .storage import EpisodeStorage
 from .media import MediaHandler
 from .utils import prepare_title_path
@@ -217,7 +220,7 @@ class BaseSite:
         return self.base_data.DELAY if self.base_data else 0.3
 
     def create_session(self):
-        session = requests.Session()
+        session = TracedSession()
         headers = self.base_data.HEADERS if self.base_data else {}
         session.headers.update(headers)
         return session
@@ -355,7 +358,18 @@ class BaseSite:
                 finally:
                     session.close()
 
-    def download(
+    def download(self, novel_code, start, end, trs_path, label, raw_title, act_massage="", cancel_event=None) -> dict:
+        """작품 하나를 받는다 (이벤트 로그의 download.job 로 감싼다). 자세한 동작은 _download."""
+        with events.job("download.job", work=events.ref("work", raw_title), site=self.site_name,
+                        start=start, end=end, episodes=end - start + 1) as sp:
+            result = self._download(novel_code, start, end, trs_path, label, raw_title, act_massage, cancel_event)
+            try:
+                sp.update(n_ok=len(result["ok"]), n_failed=len(result["failed"]), n_missing=len(result["missing"]))
+            except Exception:
+                pass
+            return result
+
+    def _download(
         self,
         novel_code: str,
         start: int,
@@ -422,7 +436,9 @@ class BaseSite:
         threads = []
         for idx, ep in enumerate(target_episodes):
             current_idx = idx + start
-            thread = threading.Thread(target=_run, args=(ep, current_idx), daemon=True)
+            # 화 스레드의 이벤트(net.req)에도 download.job id가 붙도록 컨텍스트를 복사해서 실행한다
+            thread = threading.Thread(
+                target=contextvars.copy_context().run, args=(_run, ep, current_idx), daemon=True)
             threads.append(thread)
             thread.start()
 

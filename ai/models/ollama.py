@@ -7,6 +7,7 @@ import subprocess
 
 from ai.registry import register_ai
 from ai.targets import AiTarget
+from system import events
 from .base import BaseAiModel, AiResponse, ProviderError
 
 
@@ -131,6 +132,8 @@ class OllamaModel(BaseAiModel):
         # qwen3.5 같은 추론(thinking) 모델은 기본으로 추론을 켜서 num_predict를 추론 토큰으로 다 쓰고
         # 번역문 없이 'length'로 끝난다(한 문장도 1500토큰 추론). 번역에는 추론이 필요 없으니 끈다.
         payload["think"] = False
+
+        events.client_once(AiTarget.OLLAMA, http_timeout=OLLAMA_TIMEOUT, sdk_retry="none")   # requests 직접 호출: SDK 재시도 없음
 
         def _post():
             resp = requests.post(url, json=payload, timeout=OLLAMA_TIMEOUT)

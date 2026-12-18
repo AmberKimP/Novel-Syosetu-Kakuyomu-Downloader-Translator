@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import inspect
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -14,6 +15,26 @@ def _enum_name(val):
         return None
     name = getattr(val, "name", None)
     return str(name if name is not None else val)
+
+
+def _is_batch(target, model_name, setting) -> bool:
+    """이 요청이 배치 API로 나가는지 (각 모델의 use_batch 판단과 같은 조건)."""
+    try:
+        from . import usage
+        run = usage.current_run()
+        if run is None or setting.get("no_batch") or not run.is_batch(target):
+            return False
+        if int(target) == int(AiTarget.GEMINI):
+            return str(model_name or "").strip().lower().startswith("gemini")
+        return int(target) == int(AiTarget.CLAUDE)
+    except Exception:
+        return False
+
+
+def _key_tag(key):
+    """어떤 API 키로 보냈는지 구분하는 6자리 해시 (키 자체는 남기지 않는다)."""
+    key = (key or "").strip() if isinstance(key, str) else ""
+    return hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:6] if key else None
 
 
 def _finish_info(response):
@@ -205,7 +226,9 @@ class AiRoute(metaclass=_AiRouteMeta):
 
         model = self.get_model(target)
         # 모든 AI 요청의 시작·끝을 짝으로 남긴다: end가 없는 요청 = 아직 응답을 기다리는 중
-        with events.span("ai.req", target=int(target), model=model_name, in_chars=len(message or "")) as sp:
+        with events.span("ai.req", target=int(target), model=model_name, in_chars=len(message or ""),
+                         batch=_is_batch(target, model_name, setting) or None,
+                         key=_key_tag(setting.get("api_key", getattr(model, "api_key", None)))) as sp:
             response = await model.send_text(message, setting)
             text = getattr(response, "text", None)
             sp["out_chars"] = len(text) if isinstance(text, str) else 0

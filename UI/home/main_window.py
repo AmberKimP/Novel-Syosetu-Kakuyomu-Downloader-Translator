@@ -373,6 +373,11 @@ class MainWindow(QMainWindow):
             event.ignore()
             self.hide()
             self._exit_waiting = set(running)
+            names = [self._thread_name(t) for t in running]
+            from system import debug_log, events
+            debug_log.get_logger().warning("창 숨김: 스레드 %d개(%s) 끝나기를 기다림", len(names), ", ".join(names))
+            events.emit("exit.wait", threads=names)
+            events.snapshot("exit.wait")
             for t in running:
                 t.finished.connect(lambda t=t: self._on_exit_thread_finished(t), Qt.ConnectionType.QueuedConnection)
             # isRunning() 확인과 connect 사이에 끝난 스레드는 finished 를 놓친다: 주기적으로도 확인한다
@@ -423,6 +428,8 @@ class MainWindow(QMainWindow):
             thread.wait()   # finished 직후: 곧 끝난다
         except RuntimeError:
             pass
+        from system import debug_log
+        debug_log.get_logger().info("종료 대기 스레드 끝남: %s (남은 %d개)", self._thread_name(thread), len(waiting))
         if not waiting and not getattr(self, "_shut_down", False):
             self._shutdown_app()
 
@@ -439,6 +446,13 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         QApplication.quit()
+
+    @staticmethod
+    def _thread_name(thread):
+        try:
+            return thread.objectName() or type(thread).__name__
+        except RuntimeError:
+            return "?"
 
     def _running_threads(self):
         """종료 전에 끝나야 하는 스레드 중 아직 도는 것 (다운로드, 제목 조회, 번역, AI 용어집 추출)."""

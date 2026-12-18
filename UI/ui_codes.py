@@ -323,6 +323,73 @@ def _is_badge(obj):
     return isinstance(obj, QLabel) and obj.objectName() == BADGE_NAME
 
 
+# ---------- 클릭 로그용 이름 ----------
+_VERSION_RE = re.compile(r"\s+-\s+v\d+(?:\.\d+)*\S*\s*$")
+
+
+def _clean_title(title):
+    return _VERSION_RE.sub("", title or "").strip()
+
+
+def click_window_title(btn):
+    """클릭 로그의 창 이름. 코드 없는 대화상자(메시지 상자 등)는 부모 창을 앞에 붙인다: '[10] AI 번역 › 제목'."""
+    owner = owner_of(btn)
+    if owner is not None:
+        return _clean_title(owner.window().windowTitle())
+    win = btn.window()
+    own = _clean_title(win.windowTitle())
+    parent = win.parentWidget()
+    if parent is not None:
+        top = owner_of(parent) or parent.window()
+        head = _clean_title(top.windowTitle())
+        if head and top is not win:
+            return f"{head} › {own}" if own else head
+    return own
+
+
+def _plain(text):
+    """'&Yes' 같은 단축키 표시를 뗀다 ('&&' 는 '&' 하나로)."""
+    return str(text or "").replace("&&", "\0").replace("&", "").replace("\0", "&")
+
+
+def _nearby_label(btn):
+    """아이콘·글자 없는 버튼(켜고 끄는 스위치 등) 옆에서 이름이 될 라벨을 찾는다: buddy, 아니면 같은 줄에서 가장 가까운 라벨."""
+    parent = btn.parentWidget()
+    if parent is None:
+        return ""
+    labels = [lb for lb in parent.findChildren(QLabel) if (lb.text() or "").strip() and lb.isVisible()]
+    for lb in labels:
+        if lb.buddy() is btn:
+            return lb.text().strip()
+    try:
+        c = btn.mapTo(parent, btn.rect().center())
+    except RuntimeError:
+        return ""
+    best, best_d = "", None
+    for lb in labels:
+        r = lb.geometry()
+        if lb.parentWidget() is not parent or not (r.top() <= c.y() <= r.bottom()):
+            continue
+        d = min(abs(r.right() - c.x()), abs(r.left() - c.x()))
+        if best_d is None or d < best_d:
+            best, best_d = lb.text().strip(), d
+    return best
+
+
+def click_label(btn):
+    text = _plain(_orig_text(btn)).strip()
+    if not text:
+        # 아이콘만 있는 버튼(×, ⚙, 스위치 등): 이름표, 툴팁, 옆 라벨, objectName 순으로 무엇을 눌렀는지 남긴다
+        hint = (btn.accessibleName() or btn.toolTip() or "").strip() or _nearby_label(btn)
+        hint = _plain(hint) or btn.objectName() or type(btn).__name__
+        text = f"(아이콘: {hint})"
+    if btn.isCheckable():
+        # 앱 필터는 버튼보다 먼저 이벤트를 받으므로 아직 바뀌기 전 상태다
+        new = (not btn.isChecked()) or btn.autoExclusive()
+        text += " → 켬" if new else " → 끔"
+    return text
+
+
 # ---------- 앱 전체 이벤트 필터 ----------
 class UiCodes(QObject):
     def __init__(self, app):
@@ -412,13 +479,8 @@ class UiCodes(QObject):
         clicks = getattr(self, "clicks", None)
         if clicks is None:
             return
-        owner = owner_of(btn)
-        title = (owner or btn.window()).windowTitle()
-        text = _orig_text(btn)
-        if not str(text or '').strip():
-            # 아이콘만 있는 버튼(×, ⚙ 등): 툴팁이나 objectName으로 무엇을 눌렀는지 남긴다
-            hint = (btn.toolTip() or '').strip() or btn.objectName() or type(btn).__name__
-            text = f'(아이콘: {hint})'
+        title = click_window_title(btn)
+        text = click_label(btn)
         clicks(title, text, button_code(btn) or "-")
 
     # ----- 필터 -----

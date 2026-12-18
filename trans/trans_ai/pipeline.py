@@ -52,6 +52,18 @@ def _start_claude_run(workers, pending_items, log_callback, check_i):
     return run, _log
 
 
+def work_tag(n, title, width=10):
+    """로그 줄머리에 쓰는 짧은 작품 이름표: '#2 이세계 식당_1'. 전체 이름은 시작할 때 '작품 #2 = 이름' 한 줄로 남긴다."""
+    return f'#{n} {str(title or "").strip()[:width]}'.rstrip()
+
+
+def _chunk_logger(log_callback, tag):
+    """여러 작품을 함께 돌릴 때 청크 줄('[467 - 모델] [0] [시도 1/3] ...')에 작품 이름표를 붙인다."""
+    if not log_callback or not tag:
+        return log_callback
+    return lambda msg: log_callback(f'[{tag}] {msg}')
+
+
 class _Handoff:
     """크레딧 소진·비용 상한으로 막힌 AI의 청크를 아직 쓸 수 있는 다른 AI 워커에게 넘긴다.
 
@@ -862,6 +874,7 @@ async def _run_translation_batch_body(
             term_collector.finish()  # 완료·중지·오류 모두에서 새 용어 저장
         if claude_run.requests:
             _run_log(claude_run.summary())
+        claude_run.log_summary("번역", len(failed_now))
         for it in _reconcile_retried(ai_dir, items, translated_parts, failed_now, fail_times, ok_now):
             if chunk_callback:   # 청크 탭에서 다시 번역해 성공한 청크: 작업 창의 실패 수를 고친다
                 chunk_callback({'type': 'status', 'session_id': session_id or f'trans_{id(items)}',
@@ -930,6 +943,7 @@ class MultiTranslationJob:
         self.term_collector = None
         self.session_id = session_id
         self.title = title
+        self.tag = title   # 로그용 짧은 이름표 (실행이 시작되면 work_tag 로 바뀐다)
         self.max_chars = max_chars
         self.json_path = json_path
         self.json_title = json_title
@@ -993,17 +1007,21 @@ async def _run_multi_translation_batch_body(
     collectors = {}  # 작품명 -> 새 용어 수집기
     warned_glossaries = set()  # 한 글자 원어 알림을 이미 띄운 용어집
 
-    for job in jobs:
+    for n, job in enumerate(jobs, 1):
+        # 긴 작품명을 줄마다 되풀이하지 않도록, 시작할 때 한 번 적고 이후 줄은 짧은 이름표를 쓴다
+        job.tag = work_tag(n, job.title)
+        if log_callback:
+            log_callback(f'작품 #{n} = {job.title}')
         out, safe, ai_dir = prepare_output_paths(job.title, job.max_chars)
         job.out = out
         job.safe = safe
         job.ai_dir = ai_dir
         batch_targets.append(ai_dir)
-        _write_plan(job.work, ai_dir, job.items, log_callback, check_i, label=f'[{job.title}] ')
+        _write_plan(job.work, ai_dir, job.items, log_callback, check_i, label=f'[{job.tag}] ')
         attach_last_success(job.items, job.json_path)
-        _log_previous_failed(ai_dir, job.items, log_callback, check_i, label=f'[{job.title}] ')
+        _log_previous_failed(ai_dir, job.items, log_callback, check_i, label=f'[{job.tag}] ')
         job_plan = _plan_chunks(ai_dir, job.items, job.work, job.raw)
-        _log_plan_summary(ai_dir, job.items, log_callback, check_i, label=f'[{job.title}] ', plan=job_plan)
+        _log_plan_summary(ai_dir, job.items, log_callback, check_i, label=f'[{job.tag}] ', plan=job_plan)
         warn_key = job.glossary_title or id(job.dicts)   # 용어집 이름이 없는 작업은 용어집마다 따로 알린다
         if warn_key not in warned_glossaries:
             warned_glossaries.add(warn_key)
@@ -1102,11 +1120,11 @@ async def _run_multi_translation_batch_body(
                 json_saved = True
             except Exception as e:
                 if log_callback and not (check_i and check_i()):
-                    log_callback(f'[{job.title}] JSON 저장 실패: {e}')
+                    log_callback(f'[{job.tag}] JSON 저장 실패: {e}')
 
             if job.ignored or _is_stopped(check, check_i):
                 if log_callback and not (check_i and check_i()):
-                    log_callback(f'[{job.title}] 중지됨 → EPUB 변환을 생략합니다.')
+                    log_callback(f'[{job.tag}] 중지됨 → EPUB 변환을 생략합니다.')
                 return
 
             final_result = '\n\n'.join(p for p in job.translated_parts if p)
@@ -1118,7 +1136,7 @@ async def _run_multi_translation_batch_body(
                         await asyncio.to_thread(save_translation_txt, job.translated_parts, r_title, txt_path)
                 except Exception as e:
                     if log_callback and not (check_i and check_i()):
-                        log_callback(f'[{job.title}] RAW TXT 저장 실패: {e}')
+                        log_callback(f'[{job.tag}] RAW TXT 저장 실패: {e}')
 
             saved_path = job.json_path if (json_saved and os.path.exists(job.json_path)) else (job.json_path if json_saved else '')
             job.saved_json_path = saved_path
@@ -1128,12 +1146,12 @@ async def _run_multi_translation_batch_body(
                     await asyncio.to_thread(job.on_completed, saved_path)
                 except Exception as e:
                     if log_callback and not (check_i and check_i()):
-                        log_callback(f'[{job.title}] 자동 검사 중 오류: {e}')
+                        log_callback(f'[{job.tag}] 자동 검사 중 오류: {e}')
 
             if job.work is not None and job.work.numbered and not _is_stopped(check, check_i):
                 # 화 번호를 아는 작품: 100화 단위 권으로 만든다 (자동 검사가 고친 청크 파일도 화 캐시에 반영)
                 try:
-                    def _log(msg, _t=job.title):
+                    def _log(msg, _t=job.tag):
                         if log_callback and not (check_i and check_i()):
                             log_callback(f'[{_t}] {msg}')
                     vol_ok = await asyncio.to_thread(emit_volumes, job.ai_dir, _log)
@@ -1144,7 +1162,7 @@ async def _run_multi_translation_batch_body(
                 except Exception as e:
                     job.epub_error = str(e)
                     if log_callback and not (check_i and check_i()):
-                        log_callback(f'[{job.title}] 오류: EPUB 생성 실패 ({e})')
+                        log_callback(f'[{job.tag}] 오류: EPUB 생성 실패 ({e})')
                     return
 
             if job.epub_text_builder and not _is_stopped(check, check_i):
@@ -1169,13 +1187,13 @@ async def _run_multi_translation_batch_body(
                         epub_ok = await asyncio.to_thread(emit_translation_output, epub_text, job.raw)
                         if log_callback and not (check_i and check_i()):
                             if epub_ok:
-                                log_callback(f'[{job.title}] EPUB 생성 완료')
+                                log_callback(f'[{job.tag}] EPUB 생성 완료')
                             else:
-                                log_callback(f'[{job.title}] 오류: EPUB 생성 실패 (본문 없음 또는 변환 오류)')
+                                log_callback(f'[{job.tag}] 오류: EPUB 생성 실패 (본문 없음 또는 변환 오류)')
                 except Exception as e:
                     job.epub_error = str(e)
                     if log_callback and not (check_i and check_i()):
-                        log_callback(f'[{job.title}] 오류: EPUB 생성 실패 ({e})')
+                        log_callback(f'[{job.tag}] 오류: EPUB 생성 실패 ({e})')
 
     def _emit_fixed(fixed):
         """청크 탭에서 다시 번역해 성공으로 바꾼 청크를 '완료'로 알린다 (작업 창의 실패 수를 고친다)."""
@@ -1194,7 +1212,7 @@ async def _run_multi_translation_batch_body(
         g_idx = getattr(item, 'global_idx', item.idx)
         if _is_stopped(check, check_i):
             if log_callback and not (check_i and check_i()):
-                log_callback(f'[{job.title}] [{g_idx}] 중지: 대기 중인 청크 건너뜀')
+                log_callback(f'[{job.tag}] [{g_idx}] 중지: 대기 중인 청크 건너뜀')
             return
 
         file_path = f'{job.ai_dir}/{item.idx}.txt'
@@ -1205,14 +1223,14 @@ async def _run_multi_translation_batch_body(
                     file_path, item.source_text or item.orig_text, strict=bool(getattr(item, 'ep_meta', None))))
                 saved_text = _repair_saved_markers(file_path, saved_text, item, job.raw)
                 if saved_text and not is_failure_text(saved_text) and not _stale_untranslated(
-                        saved_text, item, f'[{job.title}] [{g_idx} - {worker.model_name}] ', log_callback, check_i):
+                        saved_text, item, f'[{job.tag}] [{g_idx} - {worker.model_name}] ', log_callback, check_i):
                     if log_callback and not (check_i and check_i()):
-                        log_callback(f'[{job.title}] [{g_idx} - {worker.model_name}] 이미 저장된 파일 존재 → 건너뜀')
+                        log_callback(f'[{job.tag}] [{g_idx} - {worker.model_name}] 이미 저장된 파일 존재 → 건너뜀')
                     should_finalize = False
-                    why = _harvest(job.work, item, saved_text, log_callback, check_i, label=f'[{job.title}] ', skip_cached=True)
+                    why = _harvest(job.work, item, saved_text, log_callback, check_i, label=f'[{job.tag}] ', skip_cached=True)
                     broken = _boundary_broken(why)
                     if broken:
-                        _log_boundary_failed(log_callback, check_i, f'[{job.title}] ', item, why)
+                        _log_boundary_failed(log_callback, check_i, f'[{job.tag}] ', item, why)
                         _shelve_broken_chunk(job.ai_dir, item.idx)
                     if chunk_callback:
                         chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx,
@@ -1249,7 +1267,7 @@ async def _run_multi_translation_batch_body(
                 if chunk_callback:
                     chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx, 'status': '진행중'})
                 if item.log_extra and log_callback and not (check_i and check_i()):
-                    log_callback(f'[{job.title}] {item.log_extra}')
+                    log_callback(f'[{job.tag}] {item.log_extra}')
                 _use_shelved_chunk(job.ai_dir, item)
                 if job.term_collector is not None:
                     job.term_collector.pop_conflicts(g_idx)   # 다른 AI로 넘겨졌다 다시 오는 청크: 지난 시도의 충돌은 버린다
@@ -1262,7 +1280,7 @@ async def _run_multi_translation_batch_body(
                     safety_settings=safety_settings,
                     rate_limiter=worker.rate_limiter,
                     temperature=worker.temperature,
-                    log_callback=log_callback,
+                    log_callback=_chunk_logger(log_callback, job.tag if len(jobs) > 1 else ''),
                     chunk_idx=g_idx,
                     raw=job.raw,
                     dicts=job.dicts,
@@ -1285,7 +1303,7 @@ async def _run_multi_translation_batch_body(
                         if chunk_callback:
                             chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx, 'status': '대기중'})
                         if log_callback and not (check_i and check_i()):
-                            log_callback(f'[{job.title}] [{g_idx} - {worker.model_name}] 이 AI는 멈춤 -> 다른 AI가 이어서 처리합니다')
+                            log_callback(f'[{job.tag}] [{g_idx} - {worker.model_name}] 이 AI는 멈춤 -> 다른 AI가 이어서 처리합니다')
                         return
                     async with lock:
                         job.ignored = True
@@ -1307,11 +1325,11 @@ async def _run_multi_translation_batch_body(
                         write_chunk_cache(f'{job.ai_dir}/{it.idx}.txt', text, it.source_text or it.orig_text)
                     except Exception as save_err:
                         if log_callback and not (check_i and check_i()):
-                            log_callback(f'[{job.title}] [{_chunk_tag(it)}] 파일 저장 실패: {save_err}')
-                    why = _harvest(job.work, it, text, log_callback, check_i, label=f'[{job.title}] ')
+                            log_callback(f'[{job.tag}] [{_chunk_tag(it)}] 파일 저장 실패: {save_err}')
+                    why = _harvest(job.work, it, text, log_callback, check_i, label=f'[{job.tag}] ')
                     bad = _boundary_broken(why)
                     if bad:
-                        _log_boundary_failed(log_callback, check_i, f'[{job.title}] ', it, why)
+                        _log_boundary_failed(log_callback, check_i, f'[{job.tag}] ', it, why)
                         _shelve_broken_chunk(job.ai_dir, it.idx)
                     else:
                         _drop_error_file(job.ai_dir, it.idx)
@@ -1338,13 +1356,13 @@ async def _run_multi_translation_batch_body(
                 clear_pieces(job.ai_dir, item.idx)
             except Exception as save_err:
                 if log_callback and not (check_i and check_i()):
-                    log_callback(f'[{job.title}] [{_chunk_tag(item)}] 파일 저장 실패: {save_err}')
+                    log_callback(f'[{job.tag}] [{_chunk_tag(item)}] 파일 저장 실패: {save_err}')
             broken = False
             if item.pre_translated is None:
-                why = _harvest(job.work, item, result_text, log_callback, check_i, label=f'[{job.title}] ')
+                why = _harvest(job.work, item, result_text, log_callback, check_i, label=f'[{job.tag}] ')
                 broken = _boundary_broken(why)
                 if broken:
-                    _log_boundary_failed(log_callback, check_i, f'[{job.title}] ', item, why)
+                    _log_boundary_failed(log_callback, check_i, f'[{job.tag}] ', item, why)
                     _shelve_broken_chunk(job.ai_dir, item.idx)
                 else:
                     _drop_error_file(job.ai_dir, item.idx)
@@ -1373,7 +1391,7 @@ async def _run_multi_translation_batch_body(
                 chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx,
                                 'status': '오류' if broken else '완료', 'result': result_text})
             if item.pre_translated is None and log_callback and not (check_i and check_i()):
-                log_callback(f'[{job.title}] [{item.idx}/{job_total}] [{worker.model_name}] 청크 번역 완료: 성공{claude_run.cost_suffix()}')
+                log_callback(f'[{job.tag}] [{item.idx}/{job_total}] [{worker.model_name}] 청크 번역 완료: 성공{claude_run.cost_suffix()}')
 
         except (ForceStopException, asyncio.CancelledError):
             result_ignore_back = True
@@ -1388,16 +1406,16 @@ async def _run_multi_translation_batch_body(
                 if chunk_callback:
                     chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx, 'status': '대기중'})
                 if log_callback and not (check_i and check_i()):
-                    log_callback(f'[{job.title}] └ [{_chunk_tag(item)}] {OVERLOAD_RETRY_LOG}')
+                    log_callback(f'[{job.tag}] └ [{_chunk_tag(item)}] {OVERLOAD_RETRY_LOG}')
                 return
             if chunk_callback:
                 chunk_callback({'type': 'status', 'session_id': batch_id, 'idx': g_idx, 'status': '오류', 'result': str(e)})
             if log_callback and not (check_i and check_i()):
-                log_callback(f'[{job.title}] └ [{_chunk_tag(item)}] [{worker.model_name}] 번역 최종 실패: {e}')
+                log_callback(f'[{job.tag}] └ [{_chunk_tag(item)}] [{worker.model_name}] 번역 최종 실패: {e}')
 
             # 실패한 청크는 청크 파일(마지막 성공본이 있을 수 있음)을 덮어쓰지 않고 번호만 기억한다
             if getattr(item, 'prev_translation', None) and log_callback and not (check_i and check_i()):
-                log_callback(f'[{job.title}] └ [{_chunk_tag(item)}] 마지막으로 성공한 번역을 그대로 둡니다')
+                log_callback(f'[{job.tag}] └ [{_chunk_tag(item)}] 마지막으로 성공한 번역을 그대로 둡니다')
             async with lock:
                 job.failed_now[item.idx] = item.source_text or item.orig_text or ''
                 job.fail_reasons[item.idx] = _fail_reason(e)
@@ -1474,6 +1492,7 @@ async def _run_multi_translation_batch_body(
             collector.finish()  # 완료·중지·오류 모두에서 새 용어 저장
         if claude_run.requests:
             _run_log(claude_run.summary())
+        claude_run.log_summary("번역", sum(len(j.failed_now) for j in jobs))
         for job in jobs:
             if job.ai_dir:
                 fixed = _reconcile_retried(job.ai_dir, job.items, job.translated_parts, job.failed_now, job.fail_times, job.ok_now)
@@ -1482,10 +1501,10 @@ async def _run_multi_translation_batch_body(
                 if fixed and job.finalized and not job.ignored and not _stop_requested(check, check_i):
                     # 작품을 마무리(EPUB 생성)한 뒤 청크 탭에서 다시 번역해 고친 청크: 그 결과로 다시 마무리한다
                     if log_callback and not (check_i and check_i()):
-                        log_callback(f'[{job.title}] 마무리 뒤 청크 탭에서 다시 번역한 청크 {len(fixed)}개 '
+                        log_callback(f'[{job.tag}] 마무리 뒤 청크 탭에서 다시 번역한 청크 {len(fixed)}개 '
                                      f'({", ".join(str(it.idx) for it in fixed)})를 반영해 저장 JSON과 EPUB을 다시 만듭니다')
                     _schedule_finalize(job)
-                _finish_failed(job.ai_dir, job.failed_now, job.ok_now, log_callback, check_i, label=f'[{job.title}] ', reasons=job.fail_reasons)
+                _finish_failed(job.ai_dir, job.failed_now, job.ok_now, log_callback, check_i, label=f'[{job.tag}] ', reasons=job.fail_reasons)
     if finalize_tasks:
         await asyncio.gather(*finalize_tasks, return_exceptions=True)
     _is_stopped(check, check_i)

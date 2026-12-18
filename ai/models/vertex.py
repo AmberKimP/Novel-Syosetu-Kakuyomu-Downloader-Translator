@@ -11,6 +11,7 @@ from google.oauth2 import service_account
 from ai.registry import AiRegistry, register_ai
 from ai.targets import AiTarget
 from ai import usage
+from system import events
 from .base import BaseAiModel, AiResponse
 from .gemini import build_thinking_config, to_ai_response
 
@@ -128,7 +129,16 @@ class VertexModel(BaseAiModel):
         if direct_key:
             kwargs["api_key"] = direct_key
 
-        return genai.Client(**kwargs)
+        client = genai.Client(**kwargs)
+        try:
+            opts = getattr(getattr(client, "_api_client", None), "_http_options", None)
+            retry = getattr(opts, "retry_options", None)
+            events.client_once(AiTarget.VERTEX, sdk=getattr(genai, "__version__", None),
+                               http_timeout=getattr(opts, "timeout", None) or "none",   # none = 무한정 기다림
+                               sdk_retry=(getattr(retry, "attempts", None) or "default") if retry is not None else "off")
+        except Exception:
+            pass
+        return client
 
     def get_client(
         self,

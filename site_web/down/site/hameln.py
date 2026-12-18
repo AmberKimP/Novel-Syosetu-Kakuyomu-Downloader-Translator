@@ -3,6 +3,7 @@ import threading
 import time
 from datetime import datetime
 import requests
+from system.net_events import TracedSession
 from bs4 import BeautifulSoup
 
 import find.site.site_data as sf
@@ -65,7 +66,7 @@ class HamelnSite(BaseSite):
         return nid, is_r18
 
     def create_session(self):
-        session = requests.Session()
+        session = TracedSession()
         session.headers.update(sf.BASE_HEADERS)
 
         if self.is_r18:

@@ -3,10 +3,11 @@ import re
 import urllib.parse
 from bs4 import BeautifulSoup
 import requests
+from system.net_events import TracedSession
 
 from ..base import BaseSearchSite, register_search
 
-http_session = requests.Session()
+http_session = TracedSession()
 
 _RE_EP_DIGIT = re.compile(r'(\d+)話')
 _RE_KAKU_STATUS_EP = re.compile(r'^(連載中|完結済)[\s・]*(?:(\d+)\s*話)?$')

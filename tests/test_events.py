@@ -129,7 +129,8 @@ def test_snapshot_lists_inflight(ev):
         events.snapshot("stop.req")
     snap = [r for r in read() if r["evt"] == "snapshot"][0]
     assert snap["reason"] == "stop.req"
-    assert [s["model"] for s in snap["inflight"]] == ["slow"]
+    assert [s["model"] for s in snap["oldest"]] == ["slow"] and snap["n"] == 1
+    assert snap["groups"] == [{"name": "ai.req", "model": "slow", "batch": False, "n": 1}]
 
 
 def test_query_inflight_latency_errors(ev):
@@ -143,7 +144,7 @@ def test_query_inflight_latency_errors(ev):
     cm.__enter__()
     events.emit("tick")
 
-    recs, _ = events_query.pick_pid(events_query.load(path), None)
+    recs, _ = events_query.pick_run(events_query.load(path), None)
     flying = events_query.inflight(recs)
     assert [(r["model"], r["chunk"]) for r in flying] == [("slow", 4)]
     lat = {row["model"]: row for row in events_query.latency(recs)}
@@ -167,7 +168,7 @@ def test_queue_waits_and_query(ev):
     q = [r for r in read() if r["evt"] == "queue"]
     assert [(r["kind"], r["task"], r["chunk"]) for r in q] == [("rpm", "translate", 1)]
     assert q[0]["ms"] >= 40
-    recs, _ = events_query.pick_pid(events_query.load(path), None)
+    recs, _ = events_query.pick_run(events_query.load(path), None)
     row = [r for r in events_query.queue(recs) if r["task"] == "translate"][0]
     assert row["req_n"] == 1 and row["by_kind"]["rpm"] >= 0.04
 
@@ -200,7 +201,7 @@ def test_job_collects_requests_verdicts_cost_and_queue(ev):
             sp["stopped"] = None
 
     asyncio.run(main())
-    recs, _ = events_query.pick_pid(events_query.load(path), None)
+    recs, _ = events_query.pick_run(events_query.load(path), None)
     (job,) = events_query.jobs(recs)
     assert job["name"] == "translate.job" and job["chunks"] == 2 and job["ok"] is True
     assert job["req_n"] == 2 and job["req_fail"] == 0
@@ -238,7 +239,7 @@ def test_lat_groups_by_model_from_start_line(ev):
         pass
     with events.span("ai.req", model="slow"):
         _t.sleep(0.05)
-    recs, _ = events_query.pick_pid(events_query.load(path), None)
+    recs, _ = events_query.pick_run(events_query.load(path), None)
     lat = {row["model"]: row for row in events_query.latency(recs)}
     assert set(lat) == {"fast", "slow"} and lat["fast"]["n"] == 1 and lat["slow"]["n"] == 1
     assert lat["slow"]["max_s"] >= lat["fast"]["max_s"]
@@ -274,3 +275,181 @@ def test_daily_handler_switches_file_at_midnight(tmp_path, monkeypatch):
     assert len(files) == 1 and files[0].startswith("app_")   # 오늘 파일로 다시 열어 이어 씀
     text = open(os.path.join(tmp_path, files[0]), encoding="utf-8").read()
     assert "after" in text and _re.match(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} INFO", text)
+
+
+def test_snapshot_groups_batch_and_limits_oldest(ev):
+    read, _ = ev
+    cms = [events.span("ai.req", model="b", batch=True) for _ in range(30)]
+    cms.append(events.span("ai.req", model="n"))
+    for cm in cms:
+        cm.__enter__()
+    events.snapshot("periodic")
+    for cm in cms:
+        cm.__exit__(None, None, None)
+    snap = [r for r in read() if r["evt"] == "snapshot"][0]
+    assert snap["n"] == 31 and len(snap["oldest"]) == 5
+    assert {(g["model"], g["batch"]): g["n"] for g in snap["groups"]} == {("b", True): 30, ("n", False): 1}
+
+
+def test_route_marks_batch_and_key_tag(ev, monkeypatch):
+    read, _ = ev
+    from ai import AiRoute, usage
+    from ai.models.base import AiResponse
+
+    class _Model:
+        api_key = ""
+
+        async def send_text(self, message, setting):
+            return AiResponse("ok")
+
+    class _Run:
+        def is_batch(self, target):
+            return int(target) == 3
+
+    route = AiRoute()
+    monkeypatch.setattr(route, "get_model", lambda target=None: _Model())
+    monkeypatch.setattr(usage, "current_run", lambda: _Run())
+    from ai.targets import AiTarget
+    asyncio.run(route.send_text("x", {"model_name": "claude-x", "ai_target": int(AiTarget.CLAUDE), "api_key": "sk-ant-SECRET"}))
+    asyncio.run(route.send_text("x", {"model_name": "claude-x", "ai_target": int(AiTarget.CLAUDE), "no_batch": True}))
+    starts = [r for r in read() if r["evt"] == "ai.req.start"]
+    monkeypatch.undo()
+    assert "SECRET" not in json.dumps(starts)
+    assert starts[0].get("key") and len(starts[0]["key"]) == 6 and "key" not in starts[1]
+    assert starts[1].get("batch") is None
+
+
+def test_run_field_on_every_line_and_query_default_run(ev, tmp_path):
+    read, path = ev
+    with events.span("ai.req", model="m"):
+        pass
+    recs = read()
+    assert {r["run"] for r in recs} == {events.RUN_ID} and len(events.RUN_ID) == 8
+    other = [{"run": "zzzzzzzz", "pid": 1, "evt": "run.start", "t": 0, "ts": "2026-01-01T00:00:00.000"}]
+    allrecs = recs + other           # 마지막 실행에 ai.req가 없으면 ai.req가 있는 실행을 고른다
+    picked, run = events_query.pick_run(allrecs, None)
+    assert run == events.RUN_ID and all(r["run"] == events.RUN_ID for r in picked)
+    picked, run = events_query.pick_run(allrecs, "zzzzzzzz")
+    assert run == "zzzzzzzz" and len(picked) == 1
+
+
+def test_span_keys_are_per_run_not_per_span_id():
+    a = [{"run": "A", "pid": 1, "evt": "ai.req.start", "span": "1", "t": 1, "ts": "2026-01-01T00:00:00.000", "model": "m"},
+         {"run": "A", "pid": 1, "evt": "ai.req.end", "span": "1", "t": 2, "ok": True, "dur_ms": 1000}]
+    b = [{"run": "B", "pid": 1, "evt": "ai.req.start", "span": "1", "t": 1, "ts": "2026-01-02T00:00:00.000", "model": "m"}]
+    flying = events_query.inflight(a + b)
+    assert [r["run"] for r in flying] == ["B"]     # A의 end가 B의 같은 span id를 닫지 않는다
+
+
+def test_rollover_rewrites_header_and_refs(ev):
+    read, _ = ev
+    events.ref("work", "작품 A")
+    events._day = "20000101"        # 어제 파일이 열린 상태에서 자정이 지났다고 친다
+    events.emit("after")
+    recs = read()
+    i = [n for n, r in enumerate(recs) if r["evt"] == "run.start" and r.get("rollover")]
+    assert len(i) == 1
+    assert recs[i[0] + 1]["evt"] == "ref" and recs[i[0] + 1]["text"] == "작품 A"
+    assert recs[-1]["evt"] == "after"
+
+
+def test_query_reads_multiple_files_and_resolves_work_title(tmp_path, monkeypatch):
+    d = tmp_path
+    (d / "events_20260101.jsonl").write_text(
+        json.dumps({"run": "R", "pid": 1, "evt": "ref", "kind": "work", "id": "w1", "text": "긴 제목", "t": 0}) + "\n"
+        + json.dumps({"run": "R", "pid": 1, "evt": "translate.job.start", "span": "1", "work": "w1", "t": 1}) + "\n",
+        encoding="utf-8")
+    (d / "events_20260102.jsonl").write_text(
+        json.dumps({"run": "R", "pid": 1, "evt": "translate.job.end", "span": "1", "ok": True, "t": 2}) + "\n",
+        encoding="utf-8")
+    monkeypatch.setattr(events_query, "_DIRS", [str(d)])
+    assert len(events_query.latest_files(2)) == 2 and len(events_query.latest_files(1)) == 1
+    recs = [r for p in events_query.latest_files(2) for r in events_query.load(p)]
+    (job,) = events_query.jobs(recs)
+    assert job["work_title"] == "긴 제목" and job["ok"] is True
+
+
+def test_cancel_is_not_an_error(ev):
+    read, path = ev
+
+    class RecommendationCancelled(Exception):
+        pass
+
+    for exc in (asyncio.CancelledError(), RecommendationCancelled("x")):
+        with pytest.raises(BaseException):
+            with events.span("ai.req", model="m"):
+                raise exc
+    recs = read()
+    ends = [r for r in recs if r["evt"] == "ai.req.end"]
+    assert all(e["ok"] is False and e["cancelled"] is True and "fp" not in e and "err" not in e for e in ends)
+    assert not [r for r in recs if r["evt"] == "err.def"]
+    assert events_query.errors(recs) == []
+
+
+def test_refs_assigned_concurrently_are_unique(ev):
+    import threading
+    read, _ = ev
+    ids = []
+
+    def work(n):
+        ids.append(events.ref("work", f"t{n}"))
+
+    ts = [threading.Thread(target=work, args=(n,)) for n in range(50)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert len(set(ids)) == 50
+    assert len([r for r in read() if r["evt"] == "ref"]) == 50
+
+
+def test_secrets_are_masked(ev):
+    read, _ = ev
+    key = "AIza" + "a" * 35
+    events.emit("x", msg=f"bad {key} and sk-ant-abc_123-x, Authorization: Bearer tok123 url?key=XYZ&a=1",
+                path=r"C:\Users\홍길동\AppData\x", nested={"a": [f"api_key=abc {key}"]})
+    r = [r for r in read() if r["evt"] == "x"][0]
+    text = json.dumps(r, ensure_ascii=False)
+    for secret in (key, "abc_123", "tok123", "XYZ", "홍길동", "api_key=abc"):
+        assert secret not in text
+    assert "<user>" in r["path"]
+
+
+def test_batch_events_use_clean_context(ev):
+    read, _ = ev
+
+    async def main():
+        with events.bind(chunk=7, attempt=2):
+            async def collector():
+                events.clean_context()
+                events.emit("batch.submit", job_name="b1", n=3)
+            await asyncio.ensure_future(collector())
+            events.emit("normal")
+
+    asyncio.run(main())
+    recs = read()
+    sub = [r for r in recs if r["evt"] == "batch.submit"][0]
+    assert "chunk" not in sub and "attempt" not in sub
+    assert [r for r in recs if r["evt"] == "normal"][0]["chunk"] == 7
+
+
+def test_client_once_per_target(ev):
+    read, _ = ev
+    events.client_once(1, http_timeout=600, sdk_retry="none")
+    events.client_once(1, http_timeout=600, sdk_retry="none")
+    events.client_once(2, http_timeout="none", sdk_retry="none")
+    cl = [r for r in read() if r["evt"] == "ai.client"]
+    assert [r["target"] for r in cl] == [1, 2]
+
+
+def test_runs_unknown_clean_for_old_versions():
+    recs = [{"run": "a", "pid": 1, "evt": "run.start", "app": "v1.1.26", "ts": "x"},
+            {"run": "b", "pid": 2, "evt": "run.start", "app": "v1.1.27", "ts": "x"}]
+    assert [r["clean"] for r in events_query.runs(recs)] == ["unknown", False]
+
+
+def test_lat_and_inflight_exclude_batch_by_default():
+    recs = [{"run": "A", "evt": "ai.req.start", "span": "1", "t": 1, "ts": "2026-01-01T00:00:00.000", "model": "m", "batch": True},
+            {"run": "A", "evt": "ai.req.start", "span": "2", "t": 1, "ts": "2026-01-01T00:00:00.000", "model": "m"},
+            {"run": "A", "evt": "ai.req.end", "span": "1", "t": 9, "ok": True, "dur_ms": 8000}]
+    assert [r["span"] for r in events_query.inflight(recs)] == ["2"]
+    assert events_query.latency(recs) == []
+    assert events_query.latency(recs, batch=True)[0]["n"] == 1

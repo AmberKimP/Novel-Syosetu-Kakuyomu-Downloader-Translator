@@ -664,7 +664,10 @@ class TranslateDialog(QDialog):
         self.is_stop = True
         events.emit("stop.req", what="translate")
         events.snapshot("stop.req")
-        self.log_panel.add_log('중지: 번역 중지 요청 중... 작업 종료 후 중지')
+        from system.trans_log import waiting_note
+        note = waiting_note()
+        self.log_panel.add_log('중지: 번역 중지 요청 중... 작업 종료 후 중지'
+                               + (f' —{note}' if note else ''))
         self.start_btn.setText('중지 중... (다시 누를 시 강제 번역 종료)')
 
     def stop_trans_i(self):
