@@ -6,6 +6,7 @@ from .registry import ALL_PARAMS, AiRegistry, register_ai
 from .targets import AiTarget
 from .models.base import BaseAiModel, AiResponse
 from . import models
+from system import events
 
 
 class _AiRouteMeta(type):
@@ -167,7 +168,12 @@ class AiRoute(metaclass=_AiRouteMeta):
             target = self.detect_target(model_name)
 
         model = self.get_model(target)
-        return await model.send_text(message, setting)
+        # 모든 AI 요청의 시작·끝을 짝으로 남긴다: end가 없는 요청 = 아직 응답을 기다리는 중
+        with events.span("ai.req", target=int(target), model=model_name, in_chars=len(message or "")) as sp:
+            response = await model.send_text(message, setting)
+            text = getattr(response, "text", None)
+            sp["out_chars"] = len(text) if isinstance(text, str) else 0
+            return response
 
     def send_text_sync(self, message: str, setting: Optional[Dict[str, Any]] = None) -> AiResponse:
         return asyncio.run(self.send_text(message, setting))

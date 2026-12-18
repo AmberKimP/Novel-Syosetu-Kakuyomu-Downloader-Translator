@@ -5,6 +5,7 @@ import re
 from typing import Optional
 
 from ai import AiRoute, AiTarget
+from system import events
 from trans.prompt_sanitizer import get_safety_settings
 from glossary.glossary import extract_glossary_sample as _extract_glossary_sample
 from trans.prom import SYSTEM_PROMPT_EXTRACTION
@@ -477,6 +478,7 @@ async def _call_chunk_api_once(
             if _should_wait_overload(route, e, target, overload_hits):
                 overload_hits += 1
                 wait = GLOSSARY_OVERLOAD_BASE_WAIT * (2 ** (overload_hits - 1))
+                events.emit("wait", reason="overload", s=wait, hit=overload_hits, max=GLOSSARY_OVERLOAD_WAITS)
                 if log_callback:
                     log_callback(f"{prefix} 서버 혼잡: {_short_err(e)} -> {int(wait)}초 후 다시 요청 "
                                  f"(혼잡 대기 {overload_hits}/{GLOSSARY_OVERLOAD_WAITS})")
@@ -654,6 +656,7 @@ async def _extract_glossary_body(
         async def _run_one(idx, chunk_text):
             # 반환: None(미실행/검열 포기), (True, parsed), (False, None)
             nonlocal no_key
+            events.annotate(chunk=idx)   # gather가 청크마다 태스크를 따로 만든다: 이 청크의 요청에만 붙는다
             async with semaphore:
                 if no_key or (check and check()):
                     return None
@@ -778,7 +781,12 @@ async def _extract_glossary_async(*args, **kwargs):
     if missing:
         raise RuntimeError(f"{missing} API 키가 설정되지 않았거나 사용 가능한 키가 없습니다.")
     try:
-        return await _extract_glossary_body(*args, **kwargs)
+        with events.bind(task="glossary", sid=kwargs.get("session_id")), \
+                events.span("glossary", model=kwargs.get("model"), chars=len(args[0]) if args and args[0] else 0) as sp:
+            result = await _extract_glossary_body(*args, **kwargs)
+            sp["terms"] = len(result) if result else 0
+            sp["complete"] = getattr(result, "complete", None)
+            return result
     finally:
         trans_config.persist_key_state()
 

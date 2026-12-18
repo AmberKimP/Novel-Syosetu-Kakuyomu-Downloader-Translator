@@ -15,6 +15,7 @@ import threading
 from typing import Any, Callable, Dict, Iterable, Optional, Union
 
 from ai.targets import AiTarget
+from system import events
 
 _log = logging.getLogger("app.usage")
 
@@ -358,6 +359,10 @@ def record(model: str, usage: Any, batch: bool = False, target: Optional[int] = 
     with _total_lock:
         _process_total += cost
         total = _process_total
+    events.emit("ai.usage", model=model, target=int(target), batch=batch or None,
+                in_tok=tokens["input_tokens"], cache_w=tokens["cache_creation_input_tokens"],
+                cache_r=tokens["cache_read_input_tokens"], out_tok=tokens["output_tokens"],
+                think_tok=tokens.get("thoughts_tokens") or None, cost=round(cost, 6))
     think = f" (추론 {tokens['thoughts_tokens']})" if tokens.get("thoughts_tokens") else ""
     _log.info(
         "%s 요청 model=%s%s in=%d cache_w=%d cache_r=%d out=%d%s 비용≈$%.4f 실행누적≈%s 프로세스누적≈$%.2f",

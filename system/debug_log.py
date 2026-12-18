@@ -7,6 +7,7 @@ import threading
 import faulthandler
 
 from system.config import DATA_FOLDER
+from system import events
 
 LOG_DIR = os.path.join(DATA_FOLDER, "logs")
 KEEP_DAYS = 7
@@ -21,6 +22,7 @@ def get_logger(name=None):
 
 def log_click(window_title, text, debug_name):
     get_logger("click").info("[CLICK] %s | %s | %s", window_title, text, debug_name)
+    events.emit("ui.click", win=window_title, label=text, code=debug_name)
 
 
 def flush_all():
@@ -41,7 +43,7 @@ def _cleanup_old_logs():
     limit = time.time() - KEEP_DAYS * 86400
     try:
         for fn in os.listdir(LOG_DIR):
-            if not fn.startswith(("app_", "usage_")):
+            if not fn.startswith(("app_", "usage_", "events_")):
                 continue
             path = os.path.join(LOG_DIR, fn)
             try:
@@ -80,11 +82,20 @@ def install(app=None):
     usage_handler.addFilter(lambda r: r.name == "app.usage")
     logger.addHandler(usage_handler)
     logger.info("=== 로그 시작 (pid=%s) ===", os.getpid())
+    try:
+        from system.v import V
+    except Exception:
+        V = None
+    try:
+        events.open_log(LOG_DIR, app=V)
+    except Exception:
+        logger.exception("이벤트 로그 열기 실패")
 
     prev_hook = sys.excepthook
 
     def _excepthook(exc_type, exc, tb):
         logger.critical("처리되지 않은 예외", exc_info=(exc_type, exc, tb))
+        events.exception(exc, where="main")
         try:
             prev_hook(exc_type, exc, tb)
         except Exception:
@@ -99,6 +110,8 @@ def install(app=None):
             "스레드 예외 (%s)", getattr(args.thread, "name", "?"),
             exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
         )
+        if args.exc_value is not None:
+            events.exception(args.exc_value, where=getattr(args.thread, "name", "?"))
         try:
             prev_thread_hook(args)
         except Exception:

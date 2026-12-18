@@ -8,6 +8,7 @@ import re
 
 from ai import AiRoute, AiTarget
 from ai import usage as ai_usage
+from system import events
 from trans.prom import (
     SPLIT_PROMPT_RULE,
     SPLIT_PROMPT_RULE_MINI,
@@ -552,10 +553,11 @@ async def _translate_chunk_core(
                     log_callback(f'{prefix_log} 번역 시작: (라인 수: {len(lines)})')
 
                 try:
-                    response = await config.ai_route.send_text(
-                        message=f'번역:\n{current_chunk}',
-                        setting=setting
-                    )
+                    with events.bind(task="translate", chunk=chunk_idx, attempt=attempt):
+                        response = await config.ai_route.send_text(
+                            message=f'번역:\n{current_chunk}',
+                            setting=setting
+                        )
                     got_response = True
                     last_exc = None
                 except asyncio.CancelledError:
@@ -703,6 +705,8 @@ async def _translate_chunk_core(
                             raise ServerOverloadError(
                                 f'서버 혼잡이 계속되어 {OVERLOAD_MAX_RETRIES}번 기다린 뒤 포기 ({_short_err(api_err)})')
                         overload_wait = overload_delay(overload_hits)
+                        events.emit("wait", task="translate", chunk=chunk_idx, reason="overload", s=overload_wait,
+                                    hit=overload_hits, max=OVERLOAD_MAX_RETRIES)
                         # 이 AI 공용 대기: 다른 청크도 그동안 요청하지 않는다 (혼잡한 서버에 계속 보내 503만 늘리지 않게)
                         config.set_overload_pause(overload_wait, ai_target)
                         key_note = ''

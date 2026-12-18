@@ -6,6 +6,7 @@ import uuid
 from typing import Optional
 from collections.abc import Callable
 from ai import AiRoute, AiTarget
+from system import events
 from .utils import PrintIo, RecommendationCancelled, check_cancelled, sleep_with_cancel
 
 _rlog = logging.getLogger("app.recommend")
@@ -113,7 +114,8 @@ class SuggestionAIClient:
             self._wait_rate_limit()
             self._check_cancelled()
             try:
-                response = self.route.send_text_sync(prompt, setting=setting)
+                with events.bind(task="recommend", sid=self.session_id, attempt=attempt):
+                    response = self.route.send_text_sync(prompt, setting=setting)
                 self._check_cancelled()
                 res_text = response.text if response else ""
                 if res_text:
@@ -143,6 +145,8 @@ class SuggestionAIClient:
                         # 서버 혼잡(503)은 몇 분씩 이어진다: 3초 간격 5번이면 15초 만에 포기하므로 5·10·20·40초로 늘린다
                         delay = 5.0 * (2 ** (attempt - 1))
                     delay = min(max(delay, 2.0), 45.0)
+                    events.emit("wait", task="recommend", reason="rate" if is_rate else "transient", s=delay,
+                                hit=attempt, max=max_retries)
                     _rlog.warning(
                         "[%s] 일시 오류 (%s) -> %d초 후 재시도 (%d/%d)",
                         self.target_name, self._extract_error_code(e), int(delay), attempt, max_retries,

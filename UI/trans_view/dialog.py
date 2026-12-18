@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
 
 from system.data import open_folder, load_data
 from system.load_save import update_data
+from system import events
 from main.thread_pyqt import TranslateThread, trans_ai
 from trans.trans_ai import new_terms
 from glossary.trans_glossary import DictionaryDialog
@@ -661,6 +662,8 @@ class TranslateDialog(QDialog):
         if not self.is_trans:
             return
         self.is_stop = True
+        events.emit("stop.req", what="translate")
+        events.snapshot("stop.req")
         self.log_panel.add_log('중지: 번역 중지 요청 중... 작업 종료 후 중지')
         self.start_btn.setText('중지 중... (다시 누를 시 강제 번역 종료)')
 

@@ -13,6 +13,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from ai.models.playground import PlaygroundModel
 from main.thread_pyqt import GlossaryExtractThread, start_glossary_thread
 from system.debug_log import get_logger
+from system import events
 from system.load_save import update_data
 from glossary.trans_glossary import default_ai_values, read_source_text
 
@@ -104,6 +105,8 @@ class GlossaryAutoRunner(QObject):
         if not self.running or self.cancelled:
             return
         self.cancelled = True
+        events.emit("stop.req", what="glossary_auto", sid=self.session_id)
+        events.snapshot("stop.req")
         self.log.emit('[용어집 자동 생성] 중지: 진행 중이던 작품은 결과를 끝까지 받았을 때만 저장하고 멈춥니다 (끝난 작품은 저장됨).')
         sid = self.session_id
         if sid:
@@ -156,6 +159,9 @@ class GlossaryAutoRunner(QObject):
         logger.info("빈 용어집 자동 생성: %s (%d/%d) 청크 수=%s 청크=%s 동시=%s 원문=%d자",
                     name, self.index, len(self.jobs), max_chunks if max_chunks is not None else "전체",
                     chunk, concurrency, len(text))
+        events.emit("glossary_auto.job", sid=self.session_id, work=events.ref("work", name),
+                    n=self.index, of=len(self.jobs), model=self.model, chars=len(text),
+                    max_chunks=max_chunks, chunk=chunk, conc=concurrency)
         start_glossary_thread(th)
 
     def _on_done(self, glossary, error):

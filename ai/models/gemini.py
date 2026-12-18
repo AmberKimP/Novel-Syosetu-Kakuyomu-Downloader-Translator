@@ -10,6 +10,7 @@ from ai.registry import register_ai
 from ai.targets import AiTarget
 from ai import usage
 from .base import BaseAiModel, AiResponse
+from system import events
 
 _log = logging.getLogger("app.usage")
 
@@ -45,6 +46,26 @@ async def _with_retries(make_call, what: str, attempts: int = 8):
             _log.warning("%s 일시 오류 (%d/%d), %d초 뒤 다시 시도: %s", what, i + 1, attempts, int(delay), e)
             await asyncio.sleep(delay)
 
+
+
+_client_cfg_logged = False
+
+
+def _new_client(api_key):
+    """genai 클라이언트를 만든다. 처음 한 번 실제 HTTP 설정(시간 제한·SDK 재시도)을 이벤트 로그에 남긴다."""
+    global _client_cfg_logged
+    client = genai.Client(api_key=api_key)
+    if not _client_cfg_logged:
+        _client_cfg_logged = True
+        try:
+            opts = getattr(getattr(client, "_api_client", None), "_http_options", None)
+            retry = getattr(opts, "retry_options", None)
+            events.emit("ai.client", target=int(AiTarget.GEMINI), sdk=getattr(genai, "__version__", None),
+                        http_timeout=getattr(opts, "timeout", None) or "none",   # none = 응답이 올 때까지 무한정 기다림
+                        sdk_retry=(getattr(retry, "attempts", None) or "default") if retry is not None else "off")
+        except Exception:
+            pass
+    return client
 
 class GeminiBatchRequestError(RuntimeError):
     """배치 작업이 실패했거나 배치 안의 개별 요청이 오류로 끝났을 때."""
@@ -399,11 +420,11 @@ class GeminiModel(BaseAiModel):
                 self._loop_client_pools[loop] = {}
             pool = self._loop_client_pools[loop]
             if target_key not in pool:
-                pool[target_key] = genai.Client(api_key=target_key)
+                pool[target_key] = _new_client(target_key)
             return pool[target_key]
         else:
             if target_key not in self._sync_client_pool:
-                self._sync_client_pool[target_key] = genai.Client(api_key=target_key)
+                self._sync_client_pool[target_key] = _new_client(target_key)
             return self._sync_client_pool[target_key]
 
     def refresh_client(self, api_key: Optional[str] = None) -> genai.Client:
@@ -413,7 +434,7 @@ class GeminiModel(BaseAiModel):
         except RuntimeError:
             loop = None
 
-        new_client = genai.Client(api_key=target_key)
+        new_client = _new_client(target_key)
         if loop is not None:
             if loop not in self._loop_client_pools:
                 self._loop_client_pools[loop] = {}
