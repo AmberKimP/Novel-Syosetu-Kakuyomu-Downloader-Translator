@@ -19,7 +19,8 @@ MIN_MAX_LINES = 100
 
 _TS_FMT = "%Y-%m-%d %H:%M:%S"
 _NAME_FMT = "%Y%m%d-%H%M%S"
-_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]")
+# 줄 머리 시각: [YYYY-MM-DD HH:MM:SS.mmm] (앱 로그와 같은 형식). 예전 파일의 ms 없는 줄도 읽는다
+_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.\d{3})?\]")
 _log = logging.getLogger("app.trans_log")
 
 
@@ -87,7 +88,8 @@ class TransLogFile:
                 self._load_existing()
             now = self._now()
             parts = str(text).splitlines() or [""]
-            body = f"[{now.strftime(_TS_FMT)}] {parts[0]}\n" + "".join(f"    {p}\n" for p in parts[1:])
+            stamp = f"{now.strftime(_TS_FMT)}.{now.microsecond // 1000:03d}"
+            body = f"[{stamp}] {parts[0]}\n" + "".join(f"    {p}\n" for p in parts[1:])
             try:
                 os.makedirs(self.directory, exist_ok=True)
                 with open(self.path, "a", encoding="utf-8") as f:

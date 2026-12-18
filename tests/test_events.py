@@ -229,3 +229,48 @@ def test_route_records_finish_reason(ev, monkeypatch):
     asyncio.run(route.send_text("x", {"model_name": "gemini-x", "ai_target": 0}))
     end = [r for r in read() if r["evt"] == "ai.req.end"][0]
     assert end["finish"] == "MAX_TOKENS" and end["empty"] is True and end["why"] == "출력 한도"
+
+
+def test_lat_groups_by_model_from_start_line(ev):
+    read, path = ev
+    import time as _t
+    with events.span("ai.req", model="fast"):
+        pass
+    with events.span("ai.req", model="slow"):
+        _t.sleep(0.05)
+    recs, _ = events_query.pick_pid(events_query.load(path), None)
+    lat = {row["model"]: row for row in events_query.latency(recs)}
+    assert set(lat) == {"fast", "slow"} and lat["fast"]["n"] == 1 and lat["slow"]["n"] == 1
+    assert lat["slow"]["max_s"] >= lat["fast"]["max_s"]
+
+
+def test_fingerprint_stable_after_propagation(ev):
+    def inner():
+        with events.span("ai.req"):
+            _boom()
+
+    try:
+        inner()                      # 한 단계 더 올라온 곳에서 다시 계산해도 span의 지문과 같아야 한다
+    except _Err503 as e:
+        caught = e
+    end = [r for r in ev[0]() if r["evt"] == "ai.req.end"][0]
+    assert events.fingerprint(caught) == end["fp"]
+
+
+def test_daily_handler_switches_file_at_midnight(tmp_path, monkeypatch):
+    import logging
+    from system import debug_log
+    monkeypatch.setattr(debug_log, "LOG_DIR", str(tmp_path))
+    h = debug_log._DailyFileHandler("app", encoding="utf-8")
+    h.setFormatter(debug_log._formatter())
+    rec = logging.LogRecord("app", logging.INFO, "", 0, "before", None, None)
+    h.emit(rec)
+    h._day = "20000101"              # 어제 파일이 열린 상태로 자정이 지났다고 친다
+    rec2 = logging.LogRecord("app", logging.INFO, "", 0, "after", None, None)
+    h.emit(rec2)
+    h.close()
+    import re as _re
+    files = sorted(os.listdir(tmp_path))
+    assert len(files) == 1 and files[0].startswith("app_")   # 오늘 파일로 다시 열어 이어 씀
+    text = open(os.path.join(tmp_path, files[0]), encoding="utf-8").read()
+    assert "after" in text and _re.match(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} INFO", text)

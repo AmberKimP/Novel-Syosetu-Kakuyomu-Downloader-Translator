@@ -182,7 +182,8 @@ QUEUE_MIN_MS = 20   # 이보다 짧은 대기는 남기지 않는다 (거의 모
 def queued(kind: str, since: float, **fields):
     """since(time.monotonic())부터 지금까지 기다린 시간을 queue 이벤트로 남긴다.
 
-    kind: rpm(분당 요청 제한) / slot(동시 작업 수) / pause(혼잡 공용 대기) / overload(혼잡 재시도 대기) / budget 등.
+    kind: rpm(분당 요청 제한) / slot(동시 작업 수) / retry(재시도 대기: 혼잡·연결·한도, 혼잡 공용 대기 포함) /
+    overload(용어집 혼잡 재시도 대기) / budget(비용 상한 대기).
     ai.req의 dur_ms(서버 응답 시간)와 따로 보아, 느린 원인이 서버인지 우리 쪽 줄 서기인지 나눈다."""
     if _fh is None:
         return
@@ -232,11 +233,22 @@ def _status_code(err):
 
 
 def fingerprint(err: BaseException) -> str:
-    """예외 종류 + 호출 위치(파일:함수, 줄 번호 제외)로 만든 8자리 지문. 같은 원인은 같은 지문."""
+    """예외 종류 + 호출 위치(파일:함수, 줄 번호 제외)로 만든 8자리 지문. 같은 원인은 같은 지문.
+
+    처음 계산한 지문을 예외 객체에 붙여 둔다: 위로 전파되며 트레이스백 프레임이 늘어도
+    (ai.req span에서 계산한 지문과 호출부 로그에 적는 지문이) 같은 값이 되게 한다."""
+    cached = getattr(err, "_events_fp", None)
+    if cached:
+        return cached
     frames = traceback.extract_tb(err.__traceback__) if err.__traceback__ else []
     sig = type(err).__qualname__ + "|" + "|".join(
         f"{os.path.basename(f.filename)}:{f.name}" for f in frames)
-    return hashlib.sha1(sig.encode("utf-8", "replace")).hexdigest()[:8]
+    fp = hashlib.sha1(sig.encode("utf-8", "replace")).hexdigest()[:8]
+    try:
+        err._events_fp = fp
+    except Exception:
+        pass
+    return fp
 
 
 def error_fields(err: BaseException) -> dict:

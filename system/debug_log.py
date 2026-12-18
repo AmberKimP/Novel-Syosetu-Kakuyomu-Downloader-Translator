@@ -55,6 +55,42 @@ def _cleanup_old_logs():
         pass
 
 
+def _formatter():
+    """시각은 모든 로그 공통으로 YYYY-MM-DD HH:MM:SS.mmm (기본값의 ',mmm' 대신 '.mmm')."""
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    fmt.default_msec_format = "%s.%03d"
+    return fmt
+
+
+class _DailyFileHandler(logging.handlers.RotatingFileHandler):
+    """<prefix>_YYYYMMDD.log: 자정이 지나면 그날 날짜 파일로 옮겨 쓴다 (크기 제한은 그대로).
+
+    예전에는 실행을 시작한 날짜 파일에 계속 써서, 자정을 넘긴 줄이 전날 파일에 남았다."""
+
+    def __init__(self, prefix, **kwargs):
+        self._prefix = prefix
+        self._day = time.strftime("%Y%m%d")
+        super().__init__(self._path_for(self._day), **kwargs)
+
+    def _path_for(self, day):
+        return os.path.join(LOG_DIR, f"{self._prefix}_{day}.log")
+
+    def emit(self, record):
+        day = time.strftime("%Y%m%d", time.localtime(record.created))
+        if day != self._day:
+            self.acquire()
+            try:
+                if day != self._day:
+                    self._day = day
+                    if self.stream:
+                        self.stream.close()
+                        self.stream = None
+                    self.baseFilename = os.path.abspath(self._path_for(day))
+            finally:
+                self.release()
+        super().emit(record)
+
+
 def install(app=None):
     """로그 파일, 예외 훅, faulthandler, Qt 메시지 핸들러를 설치한다."""
     global _installed, _crash_file
@@ -68,17 +104,15 @@ def install(app=None):
     logger = logging.getLogger(_ROOT_NAME)
     logger.setLevel(logging.DEBUG)
     logger.propagate = False
-    path = os.path.join(LOG_DIR, f"app_{time.strftime('%Y%m%d')}.log")
     # 반복되는 Qt 경고 등으로 하루 파일이 끝없이 커지지 않게 5MB x 3개로 제한
-    handler = logging.handlers.RotatingFileHandler(path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    handler = _DailyFileHandler("app", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    handler.setFormatter(_formatter())
     # 요청마다 남는 사용량 기록(app.usage INFO)은 따로 쓴다: 앱 로그의 95%를 차지해 다른 이벤트가 묻혔다.
     # 경고 이상(요금표에 없는 모델 등)은 앱 로그에도 남긴다.
     handler.addFilter(lambda r: not (r.name == "app.usage" and r.levelno < logging.WARNING))
     logger.addHandler(handler)
-    usage_path = os.path.join(LOG_DIR, f"usage_{time.strftime('%Y%m%d')}.log")
-    usage_handler = logging.handlers.RotatingFileHandler(usage_path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
-    usage_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    usage_handler = _DailyFileHandler("usage", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    usage_handler.setFormatter(_formatter())
     usage_handler.addFilter(lambda r: r.name == "app.usage")
     logger.addHandler(usage_handler)
     logger.info("=== 로그 시작 (pid=%s) ===", os.getpid())

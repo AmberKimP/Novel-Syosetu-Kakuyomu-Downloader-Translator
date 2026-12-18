@@ -42,6 +42,9 @@ def test_503_backs_off_longer_and_is_logged(monkeypatch, caplog):
     msgs = [r.getMessage() for r in caplog.records if r.name == "app.recommend"]
     assert any("일시 오류" in m and "503" in m for m in msgs)
     assert any("AI 호출 실패" in m for m in msgs)
+    # 재시도를 다 쓴 503은 이미 분류된 오류: 트레이스백 없이 지문(fp)만 한 줄로 남긴다
+    fail = [r for r in caplog.records if "AI 호출 실패" in r.getMessage()][0]
+    assert not fail.exc_info and "fp=" in fail.getMessage()
 
 
 def _recommender(monkeypatch, screen_log):

@@ -67,16 +67,16 @@ def _pct(values, p):
 
 
 def latency(recs):
+    # 모델은 start 줄에만 있다: end를 (pid, span)으로 start에 이어 모델별로 묶는다
+    starts = {(r.get("pid"), r.get("span")): r for r in recs if r.get("evt") == "ai.req.start"}
     by = collections.defaultdict(list)
     for r in recs:
         if r.get("evt") == "ai.req.end":
-            by[r.get("model")].append(r)
-    starts = {r.get("span"): r for r in recs if r.get("evt") == "ai.req.start"}
+            by[starts.get((r.get("pid"), r.get("span")), {}).get("model")].append(r)
     rows = []
     for model, ends in sorted(by.items(), key=lambda kv: str(kv[0])):
         ok = [e["dur_ms"] for e in ends if e.get("ok")]
         codes = collections.Counter(e.get("code") or e.get("err") for e in ends if not e.get("ok"))
-        model = model or (starts.get(ends[0].get("span"), {}).get("model"))
         rows.append({
             "model": model, "n": len(ends), "ok": len(ok),
             "p50_s": round(_pct(ok, 50) / 1000, 1) if ok else None,
@@ -102,7 +102,7 @@ def errors(recs):
 
 def queue(recs):
     """작업(task)별로 서버 응답 시간 합계와 줄 선 시간 합계를 나란히 본다."""
-    rows = collections.defaultdict(lambda: {"req_n": 0, "req_s": 0.0, "queue_s": collections.Counter()})
+    rows = collections.defaultdict(lambda: {"req_n": 0, "req_s": 0.0, "queue_s": collections.Counter(), "wait_s": 0.0})
     for r in recs:
         task = r.get("task") or "-"
         if r.get("evt") == "ai.req.end":
@@ -110,11 +110,14 @@ def queue(recs):
             rows[task]["req_s"] += r.get("dur_ms", 0) / 1000
         elif r.get("evt") == "queue":
             rows[task]["queue_s"][r.get("kind")] += r.get("ms", 0) / 1000
+        elif r.get("evt") == "wait":
+            rows[task]["wait_s"] += r.get("s") or 0
     out = []
     for task, v in sorted(rows.items()):
         q = {k: round(x, 2) for k, x in v["queue_s"].most_common()}
         out.append({"task": task, "req_n": v["req_n"], "req_s": round(v["req_s"], 1),
-                    "queue_s": round(sum(v["queue_s"].values()), 1), "by_kind": q})
+                    "queue_s": round(sum(v["queue_s"].values()), 1), "by_kind": q,
+                    "planned_wait_s": round(v["wait_s"], 1)})
     return out
 
 
@@ -129,7 +132,7 @@ def jobs(recs):
         name, _, edge = evt.rpartition(".")
         if name in _JOB_NAMES and edge == "start":
             row = {k: v for k, v in r.items() if k not in ("evt", "t", "pid", "parent")}
-            row.update(name=name, req_n=0, req_fail=0, req_s=0.0, queue_s=0.0,
+            row.update(name=name, req_n=0, req_fail=0, req_s=0.0, queue_s=0.0, planned_wait_s=0.0,
                        verdicts=collections.Counter(), cost=0.0, out_tok=0)
             out[r.get("span")] = row
             continue
@@ -146,6 +149,8 @@ def jobs(recs):
             row["req_s"] += r.get("dur_ms", 0) / 1000
         elif evt == "queue":
             row["queue_s"] += r.get("ms", 0) / 1000
+        elif evt == "wait":
+            row["planned_wait_s"] += r.get("s") or 0
         elif evt == "verdict":
             row["verdicts"][r.get("v")] += 1
         elif evt == "ai.usage":
@@ -154,6 +159,7 @@ def jobs(recs):
     for row in out.values():
         row["req_s"] = round(row["req_s"], 1)
         row["queue_s"] = round(row["queue_s"], 1)
+        row["planned_wait_s"] = round(row["planned_wait_s"], 1)
         row["cost"] = round(row["cost"], 4)
         row["verdicts"] = dict(row["verdicts"])
     return list(out.values())

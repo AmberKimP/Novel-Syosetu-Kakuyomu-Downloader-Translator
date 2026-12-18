@@ -152,13 +152,18 @@ class SuggestionAIClient:
                         "[%s] 일시 오류 (%s) -> %d초 후 재시도 (%d/%d)",
                         self.target_name, self._extract_error_code(e), int(delay), attempt, max_retries,
                     )
-                    sleep_with_cancel(delay, self.check)
+                    with events.waiting("retry", task="recommend", sid=self.session_id):
+                        sleep_with_cancel(delay, self.check)
                     continue
 
                 err_code = self._extract_error_code(e)
                 self.last_error = err_code
                 self.log("info", f'AI 호출 에러 "{err_code}"')
-                _rlog.error("[%s] AI 호출 실패 (%s, 모델 %s)", self.target_name, err_code, self.model, exc_info=True)
+                # 재시도를 다 쓴 혼잡·한도·연결·인증 오류는 원인이 이미 분류됐다: 트레이스백 없이 한 줄과 지문만 남긴다
+                # (전체 트레이스백은 이벤트 로그 err.def에 지문마다 한 번 남는다)
+                known = is_transient or bool(getattr(self.route, "is_auth_error", lambda _e: False)(e))
+                _rlog.error("[%s] AI 호출 실패 (%s, 모델 %s, fp=%s)", self.target_name, err_code, self.model,
+                            events.fingerprint(e), exc_info=not known)
                 return ""
 
         return ""

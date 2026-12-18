@@ -37,7 +37,7 @@ def test_rotates_with_start_and_end_time(tmp_path):
     ]
     with open(tmp_path / files[1], encoding="utf-8") as f:
         lines = f.read().splitlines()
-    assert len(lines) == 100 and lines[0] == "[2026-12-09 00:55:01] line 0"
+    assert len(lines) == 100 and lines[0] == "[2026-12-09 00:55:01.000] line 0"
     with open(tmp_path / "translate.log", encoding="utf-8") as f:
         assert len(f.read().splitlines()) == 50
 
@@ -57,7 +57,7 @@ def test_multiline_entry_counts_each_line(tmp_path):
     w = TransLogFile(str(tmp_path), max_lines=100, now=_Clock())
     w.write("head\nsecond\nthird")
     with open(tmp_path / "translate.log", encoding="utf-8") as f:
-        assert f.read().splitlines() == ["[2026-12-09 00:55:01] head", "    second", "    third"]
+        assert f.read().splitlines() == ["[2026-12-09 00:55:01.000] head", "    second", "    third"]
     assert w._lines == 3
 
 
@@ -67,3 +67,8 @@ def test_lowering_limit_rotates_immediately(tmp_path):
         w.write(f"x {i}")
     w.set_max_lines(100)
     assert len(_files(tmp_path)) == 1 and _files(tmp_path)[0].startswith("translate_")
+
+
+def test_reads_old_lines_without_millis():
+    assert trans_log._parse_ts("[2026-12-09 00:55:01] old") == datetime.datetime(2026, 12, 9, 0, 55, 1)
+    assert trans_log._parse_ts("[2026-12-09 00:55:01.123] new") == datetime.datetime(2026, 12, 9, 0, 55, 1)

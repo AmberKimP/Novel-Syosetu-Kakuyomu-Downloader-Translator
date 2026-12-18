@@ -486,7 +486,8 @@ async def _translate_chunk_core(
         pause_seen = config.get_overload_pause_until(ai_target)  # 이 시각까지의 공용 대기는 이번에 따랐다
         if overload_wait:
             # 동시 작업 슬롯(semaphore)을 잡지 않은 채, 중지를 확인하며 기다린다
-            with events.waiting("pause", task="translate", chunk=chunk_idx):
+            # 재시도 대기(혼잡·연결·한도)와 다른 청크가 건 혼잡 공용 대기를 모두 여기서 기다린다
+            with events.waiting("retry", task="translate", chunk=chunk_idx):
                 resumed = await _sleep_unless_stopped(overload_wait, check, check_i)
             if not resumed:
                 return None, 0, True
