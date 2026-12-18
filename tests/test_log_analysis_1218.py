@@ -255,6 +255,29 @@ def test_terms_only_reply_retries_once_before_split(env, monkeypatch):
     assert text and not ignored and len(calls) == 2 and calls[1] == calls[0]   # 같은 크기로 한 번 더
 
 
+def test_terms_only_retry_drops_new_terms_rule(env, monkeypatch):
+    """새 용어 블록만 온 뒤에는 새 용어 규칙을 빼고 다시 보낸다 (2026-12-17 로그: 같은 요청은 17번 중 12번 또 블록만 옴)."""
+    monkeypatch.setattr(config, "AUTO_NEW_TERMS", True)
+    collector = new_terms.NewTermCollector("작품", dicts={})
+    jp = _jp_lines(8)
+    prompts = []
+
+    async def fake_send(message, setting=None):
+        prompts.append(setting["system_instruction"])
+        if len(prompts) == 1:
+            return AiResponse("<<<NEW_TERMS>>>\nアリス => 앨리스 | 인물\n<<<END_TERMS>>>")
+        return AiResponse(_ko_of(message.split("\n", 1)[1]))
+    monkeypatch.setattr(config.ai_route, "send_text", fake_send)
+    logs = []
+    text, _n, ignored = asyncio.run(ct.translate_chunk_safe_async(
+        jp, "gemini-3.5-flash-lite", None, _RL(), max_retries=3, isno_x=False,
+        ai_target=AiTarget.GEMINI, log_callback=logs.append, term_collector=collector))
+    assert text and not ignored and len(prompts) == 2
+    assert ct.NEW_TERMS_PROMPT_RULE in prompts[0]
+    assert ct.NEW_TERMS_PROMPT_RULE not in prompts[1]
+    assert any("새 용어 요청을 빼고 재시도" in l for l in logs)
+
+
 def test_glossary_halves_no_key_is_not_an_exception(monkeypatch):
     text = "".join(f"アルベルトは{i}番目の道を歩いた。" * 4 + "\n" for i in range(40))
 

@@ -254,11 +254,12 @@ async def _wait_budget(ai_target, prefix_log, log_callback, check, check_i):
         await asyncio.sleep(1.0)
 
 
-def _build_chunk_system_prompt(current_chunk, masked_chunk, raw, expected_img_count, is_censored, dicts, log_callback, prefix_log, check_i, term_collector=None, log_glossary=True):
+def _build_chunk_system_prompt(current_chunk, masked_chunk, raw, expected_img_count, is_censored, dicts, log_callback, prefix_log, check_i, term_collector=None, log_glossary=True, ask_new_terms=True):
     """청크 번역용 시스템 프롬프트.
 
     순서: 고정 지침 -> 사용자 지정 지침 -> 조건부 규칙 -> 용어집(청크마다 바뀜).
     요청마다 같은 앞부분이 길수록 Gemini 암시적 캐시가 잘 맞으므로, 바뀌는 부분은 뒤로 보낸다.
+    ask_new_terms=False: 새 용어 보고 규칙을 빼고 번역만 요청한다 (새 용어 블록만 돌려준 청크를 다시 보낼 때).
     """
     data = state.get("minedown_setting_miniprom", "False") == "True"
     if term_collector is not None:
@@ -276,7 +277,7 @@ def _build_chunk_system_prompt(current_chunk, masked_chunk, raw, expected_img_co
     if not raw and '+---+' in current_chunk:
         system_prompt += '\n\n' + (SPLIT_PROMPT_RULE_MINI if data else SPLIT_PROMPT_RULE)
 
-    if term_collector is not None and config.AUTO_NEW_TERMS and not is_censored:
+    if term_collector is not None and config.AUTO_NEW_TERMS and not is_censored and ask_new_terms:
         system_prompt += '\n\n' + NEW_TERMS_PROMPT_RULE
 
     if expected_img_count > 0:
@@ -528,6 +529,9 @@ async def _translate_chunk_core(
                     current_chunk, masked_chunk, raw, expected_img_count,
                     is_censored, dicts, log_callback, prefix_log, check_i, term_collector,
                     log_glossary=not glossary_logged,   # 재시도마다 같은 줄을 다시 찍지 않는다
+                    # 새 용어 블록만 돌려준 뒤에는 그 규칙을 빼고 번역만 요청한다.
+                    # 같은 요청을 다시 보내면 대부분 또 블록만 온다 (2026-12-17 로그: 17개 청크 중 12개가 두 번째도 블록만 와서 분할)
+                    ask_new_terms=terms_only_retries == 0,
                 )
                 glossary_logged = True
 
@@ -829,7 +833,7 @@ async def _translate_chunk_core(
                         and (not raw or line_ratio >= get_ratio_thresholds(len(masked_chunk.strip()))[2])
                         and (best_reply is None or ko_ratio > best_reply[0])):
                     best_reply = (ko_ratio, res_text)
-                # 새 용어 블록만 온 응답은 출력 형식 실수라 같은 크기로 한 번 더 보낸다 (두 번째도 그러면 나눈다)
+                # 새 용어 블록만 온 응답은 출력 형식 실수라 새 용어 규칙을 빼고 같은 크기로 한 번 더 보낸다 (두 번째도 그러면 나눈다)
                 untranslated = (ko_ratio < UNTRANSLATED_MAX_KO and len(lines) > 2 and depth < max_split_depth
                                 and not (terms_only and terms_only_retries == 0)
                                 and not (is_censored and config.USE_ADVANCED_CENSOR))
@@ -843,7 +847,7 @@ async def _translate_chunk_core(
                         f'{prefix_log} 경고: 번역 조건 미달 '
                         f'(한글: {ko_ratio:.2f}% [기준 {min_ko_ratio}%], 일어: {jp_ratio:.2f}% [기준 <{max_jp_ratio}%, '
                         f'한글 {LENIENT_MIN_KO:g}% 이상이면 <{LENIENT_MAX_JP:g}% 그리고 일어 {jp_cap}자 이하], 일어 {jp_chars}자) '
-                        f'{reply_note} -> {"번역되지 않은 응답이라 바로 청크 분할" if untranslated else "재시도"}'
+                        f'{reply_note} -> {"번역되지 않은 응답이라 바로 청크 분할" if untranslated else ("새 용어 요청을 빼고 재시도" if terms_only else "재시도")}'
                     )
                 if untranslated:
                     split_for_untranslated = True
