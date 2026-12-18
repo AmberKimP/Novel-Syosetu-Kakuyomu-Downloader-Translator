@@ -335,6 +335,12 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.add_address_row)
 
     def delete_row(self, row_widget):
+        answer = QMessageBox.question(
+            self, "목록에서 삭제",
+            f"'{row_widget.title_text}' 을(를) 목록에서 지울까요?\n\n이미 받은 파일은 지우지 않습니다.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
         if not delete_novel_entry(row_widget.title_text):
             QMessageBox.warning(self, "저장 실패", "작품을 목록에서 삭제하지 못했습니다.")
             return

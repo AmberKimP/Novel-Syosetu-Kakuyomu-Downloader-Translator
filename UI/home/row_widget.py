@@ -196,7 +196,7 @@ class AddressRowWidget(QWidget):
         self.del_btn = QPushButton("삭제")
         self.del_btn.setFixedSize(65, 32)
         self.del_btn.setObjectName("del")
-        self.del_btn.hide()
+        self.del_btn.setToolTip("목록에서만 지웁니다 (받은 파일은 그대로 둡니다)")
 
         button_layout.addWidget(self.select_btn)
         button_layout.addWidget(self.trans_btn)
