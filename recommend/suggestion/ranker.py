@@ -190,6 +190,7 @@ class CandidateRanker:
         self._check_cancelled()
 
         if not valid_recs or not isinstance(final_output, dict):
+            self.ai.mark_degraded("최종 순위")
             return self._build_triage_fallback(eval_candidates, top_k)
 
         final_output["recommended_works"] = valid_recs

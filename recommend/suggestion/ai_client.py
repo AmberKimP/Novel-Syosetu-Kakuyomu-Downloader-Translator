@@ -28,6 +28,7 @@ class SuggestionAIClient:
         self.log = log_callback or (lambda *args, **kwargs: None)
         self.check = check_callback or (lambda: False)
         self.last_error = ""
+        self.degraded_steps = []   # AI 응답을 못 받아 기본값으로 대신 처리한 단계 (결과에 알린다)
         self.session_id = session_id or f"rec_{uuid.uuid4().hex[:8]}"
         self._rate_lock = threading.Lock()
         self._next_request_time = 0.0
@@ -56,6 +57,15 @@ class SuggestionAIClient:
 
     def _check_cancelled(self):
         check_cancelled(self.check)
+
+    def mark_degraded(self, step: str):
+        """AI 응답 없이 기본값으로 넘어간 단계를 기록한다. 결과는 나오지만 덜 정확하므로 사용자에게 알린다."""
+        if step in self.degraded_steps:
+            return
+        self.degraded_steps.append(step)
+        reason = f' ("{self.last_error}")' if self.last_error else ""
+        _rlog.warning("[%s] %s 단계를 AI 응답 없이 기본값으로 처리%s", self.target_name, step, reason)
+        self.log("info", f"{step}: AI 응답을 받지 못해{reason} 기본값으로 대신 처리합니다.")
 
     def _wait_rate_limit(self):
         if self.ai_target != int(AiTarget.PLAYGROUND):

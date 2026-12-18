@@ -113,6 +113,8 @@ class SearchAgent:
             ):
                 parsed = candidate_parsed
                 break
+        if not parsed:
+            self.ai.mark_degraded("취향 분석")
 
         raw_ai = parsed.get("ai")
         if not isinstance(raw_ai, dict):
@@ -253,7 +255,8 @@ class SearchAgent:
             parsed = extract_json_from_response(raw_res)
             if isinstance(parsed, dict) and ("actions" in parsed or "decision" in parsed):
                 return parsed
-        return {"ai_thought": "탐색 전략 응답을 받지 못해 현재까지 모은 작품으로 정리합니다.", "decision": "FINISH", "actions": []}
+        self.ai.mark_degraded("검색 전략")
+        return {"ai_thought": "탐색 전략 응답을 받지 못해 현재까지 모은 작품으로 정리합니다.", "decision": "FINISH", "actions": [], "_failed": True}
 
     def triage_candidates(
         self,
@@ -307,6 +310,8 @@ class SearchAgent:
                     parsed = candidate_parsed
                     break
             results = parsed.get("triage_results", [])
+            if not parsed:
+                self.ai.mark_degraded("1차 거르기")
 
             status_map: Dict[int, Dict[str, Any]] = {}
             for r in results:
@@ -412,6 +417,9 @@ class SearchAgent:
         discarded_urls: set = set()
 
         max_agent_rounds = 7
+        # 검색 전략 응답을 못 받았을 때: 후보가 모자라면 결과가 나왔던 검색을 다음 페이지로 이어서 찾는다 (최대 2번)
+        last_productive_actions: List[Dict[str, Any]] = []
+        fallback_reuse_left = 2
         round_idx = 0
         round_all = 0
         round_miss = 0
@@ -434,6 +442,15 @@ class SearchAgent:
                 collected_summary=list(all_candidates.values())
             )
             self._check_cancelled()
+
+            if plan.get("_failed") and last_productive_actions and fallback_reuse_left > 0 \
+                    and len(all_candidates) < max(top_k * 2, 10):
+                fallback_reuse_left -= 1
+                plan = {
+                    "ai_thought": "탐색 전략 응답을 받지 못해, 작품이 나왔던 검색을 다음 페이지로 이어서 찾습니다.",
+                    "decision": "CONTINUE",
+                    "actions": [dict(a, page=int(a.get("page", 1) or 1) + 1) for a in last_productive_actions],
+                }
 
             ai_thought = str(plan.get("ai_thought", "")).strip()
             decision = str(plan.get("decision", "CONTINUE")).upper()
@@ -465,6 +482,7 @@ class SearchAgent:
 
             round_pending_items: List[Dict[str, Any]] = []
             action_meta_list: List[Dict[str, Any]] = []
+            productive_actions: List[Dict[str, Any]] = []
 
             for act in actions:
                 self._check_cancelled()
@@ -541,6 +559,8 @@ class SearchAgent:
                             valid_action_items.append(it)
 
                     self.log("info", f"[{site_name}] {len(valid_action_items)}작품")
+                    if valid_action_items:
+                        productive_actions.append(dict(act, page=page))
 
                     action_meta_list.append({
                         "action_idx": action_idx,
@@ -569,6 +589,9 @@ class SearchAgent:
                         "raw_count": 0,
                         "valid_count": 0
                     })
+
+            if productive_actions:
+                last_productive_actions = productive_actions
 
             if not round_pending_items:
                 for act_meta in action_meta_list:

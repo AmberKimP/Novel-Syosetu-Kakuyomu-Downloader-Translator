@@ -1,4 +1,4 @@
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -13,6 +13,7 @@ from UI import ui_codes
 class RecommendSessionTab(QWidget):
     close_requested = Signal(object)
     count_changed = Signal(object, int)
+    more_requested = Signal(object)
 
     def __init__(
         self,
@@ -21,7 +22,9 @@ class RecommendSessionTab(QWidget):
         curator_note: str,
         parent_dialog,
         condition: str = "",
-        parent=None
+        parent=None,
+        more_context: Optional[Dict[str, Any]] = None,
+        run_settings: Optional[Dict[str, Any]] = None
     ):
         super().__init__(parent)
         self.session_number = session_number
@@ -29,6 +32,10 @@ class RecommendSessionTab(QWidget):
         self.curator_note = curator_note
         self.parent_dialog = parent_dialog
         self.condition = condition.strip()
+        # '더 보기': 남은 후보와 처음 추천 때의 AI 설정 (키, 모델, 개수)
+        self.more_context = more_context
+        self.run_settings = run_settings or {}
+        self.shown_count = len(works)
         self.init_ui()
 
     def init_ui(self):
@@ -99,16 +106,77 @@ class RecommendSessionTab(QWidget):
             self.cards_layout.addWidget(no_lbl)
         else:
             for order, work in enumerate(self.works):
-                card = cd.RecommendedWorkCard(work, order + 1, self.parent_dialog)
-                card.setProperty(ui_codes.LATE, True)
-                card.work_excluded.connect(self.parent_dialog.on_work_excluded)
-                card.work_excluded.connect(self.on_card_excluded)
-                self.cards_layout.addWidget(card)
+                self.cards_layout.addWidget(self._make_card(work, order + 1))
+
+        self.more_btn = QPushButton()
+        self.more_btn.setObjectName("secondaryBtn")
+        self.more_btn.setFixedHeight(40)
+        self.more_btn.setCursor(Qt.PointingHandCursor)
+        self.more_btn.setProperty(ui_codes.LATE, True)
+        self.more_btn.clicked.connect(lambda: self.more_requested.emit(self))
+        self.cards_layout.addWidget(self.more_btn)
+        self.set_more_busy(False)
 
         self.cards_layout.addStretch()
 
         self.scroll_area.setWidget(self.cards_container)
         root_layout.addWidget(self.scroll_area)
+
+    def _make_card(self, work: Dict[str, Any], order: int):
+        card = cd.RecommendedWorkCard(work, order, self.parent_dialog)
+        card.setProperty(ui_codes.LATE, True)
+        card.work_excluded.connect(self.parent_dialog.on_work_excluded)
+        card.work_excluded.connect(self.on_card_excluded)
+        return card
+
+    def remaining_candidates(self) -> int:
+        return len((self.more_context or {}).get("remaining", []))
+
+    def more_count(self) -> int:
+        return int(self.run_settings.get("top_k") or 5)
+
+    def set_more_busy(self, busy: bool):
+        """'더 보기' 버튼 글자/사용 가능 여부를 남은 후보 수에 맞춘다."""
+        if not self.works or self.more_context is None:
+            self.more_btn.hide()
+            return
+        self.more_btn.show()
+        left = self.remaining_candidates()
+        if busy:
+            self.more_btn.setText("다음 순위 작품을 고르는 중...")
+            self.more_btn.setEnabled(False)
+        elif left <= 0:
+            self.more_btn.setText("더 보여 드릴 후보가 없습니다")
+            self.more_btn.setEnabled(False)
+        else:
+            n = min(self.more_count(), left)
+            self.more_btn.setText(f"다음 {n}작품 더 보기 ({self.shown_count + 1}위~, 남은 후보 {left}작품)")
+            self.more_btn.setEnabled(True)
+
+    def append_works(self, works: List[Dict[str, Any]], curator_note: str, more_context: Optional[Dict[str, Any]]):
+        """'더 보기' 결과를 이 탭 아래에 이어 붙인다 (순번은 앞 결과 다음부터)."""
+        self.more_context = more_context
+        insert_at = self.cards_layout.indexOf(self.more_btn)
+        widgets = []
+        if works:
+            head = QLabel(f"추가 추천 · {self.shown_count + 1}위 ~ {self.shown_count + len(works)}위")
+            head.setObjectName("lbl_url")
+            head.setStyleSheet("font-size: 12px; font-weight: bold; padding: 6px 4px 0 4px;")
+            widgets.append(head)
+        if curator_note:
+            note = QLabel(curator_note)
+            note.setObjectName("detail_description")
+            note.setWordWrap(True)
+            note.setStyleSheet("padding: 0 4px;")
+            widgets.append(note)
+        for i, work in enumerate(works):
+            widgets.append(self._make_card(work, self.shown_count + i + 1))
+        for offset, w in enumerate(widgets):
+            self.cards_layout.insertWidget(insert_at + offset, w)
+        self.works = list(self.works) + list(works)
+        self.shown_count += len(works)
+        self.set_more_busy(False)
+        self.update_count()
 
     def on_card_excluded(self, url: str, title_ja: str, title_ko: str):
         QTimer.singleShot(0, self.update_count)
@@ -128,6 +196,7 @@ class RecommendSessionTab(QWidget):
 
 class RecommendWorkspacePanel(QWidget):
     toggle_exclude_requested = Signal()
+    more_requested = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -287,7 +356,9 @@ class RecommendWorkspacePanel(QWidget):
         works: List[Dict[str, Any]],
         curator_note: str,
         parent_dialog,
-        condition: str = ""
+        condition: str = "",
+        more_context: Optional[Dict[str, Any]] = None,
+        run_settings: Optional[Dict[str, Any]] = None
     ):
         self.session_counter += 1
         session_num = self.session_counter
@@ -302,9 +373,12 @@ class RecommendWorkspacePanel(QWidget):
             curator_note=curator_note,
             parent_dialog=parent_dialog,
             condition=condition,
-            parent=self
+            parent=self,
+            more_context=more_context,
+            run_settings=run_settings
         )
         session_tab.setProperty(ui_codes.LATE, True)
+        session_tab.more_requested.connect(self.more_requested.emit)
         session_tab.close_requested.connect(self.close_session_tab)
         session_tab.count_changed.connect(self.on_session_count_changed)
 

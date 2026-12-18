@@ -27,6 +27,8 @@ class NovelRecommendDialog(QDialog):
         self.cancel_requested = False
         self.current_condition = ""
         self.conversation_history: List[Dict[str, str]] = []
+        self.run_settings: Dict[str, Any] = {}   # 이번 추천의 AI 설정: 결과 탭의 '더 보기'에 같이 넘긴다
+        self.more_target_tab = None              # '더 보기' 를 실행 중인 결과 탭
         self.init_ui()
 
     def set_value_detail_ui(ui):
@@ -50,6 +52,7 @@ class NovelRecommendDialog(QDialog):
         self.control_panel.log_requested.connect(self.workspace_panel.append_info_card)
 
         self.workspace_panel.toggle_exclude_requested.connect(self.toggle_exclude_panel)
+        self.workspace_panel.more_requested.connect(self.on_more_requested)
         self.exclude_panel.excluded_changed.connect(self.workspace_panel.set_exclude_count)
 
         self.splitter.addWidget(self.control_panel)
@@ -102,6 +105,8 @@ class NovelRecommendDialog(QDialog):
 
         self.cancel_requested = False
         self.current_condition = condition
+        self.more_target_tab = None
+        self.run_settings = {"api_key": api_key, "model": model, "top_k": top_k, "ai_target": ai_target}
         self.control_panel.set_running(True)
         self.workspace_panel.set_status(f"[{target_name}] AI 분석 중...")
         self.workspace_panel.focus_log_tab()
@@ -141,6 +146,64 @@ class NovelRecommendDialog(QDialog):
         self.recommend_worker.error_signal.connect(self.on_recommendation_failed)
         self.recommend_worker.finished.connect(self.on_worker_thread_finished)
         self.recommend_worker.start()
+
+    def on_more_requested(self, session_tab):
+        """결과 탭의 '더 보기': 그 추천에서 남은 후보 중 다음 순위 작품을 고른다."""
+        if self.recommend_worker and self.recommend_worker.isRunning():
+            QMessageBox.warning(self, "알림", "추천 작업이 진행 중입니다.")
+            return
+        settings = session_tab.run_settings
+        top_k = session_tab.more_count()
+        target_name = AiRoute.get_target_name(settings.get("ai_target"))
+
+        self.cancel_requested = False
+        self.more_target_tab = session_tab
+        session_tab.set_more_busy(True)
+        self.control_panel.set_running(True)
+        self.workspace_panel.set_status(f"[{target_name}] 다음 순위 선별 중...")
+        self.workspace_panel.append_info_card(
+            f"세션 #{session_tab.session_number} 추가 추천: {session_tab.shown_count + 1}위부터 {top_k}작품 "
+            f"(남은 후보 {session_tab.remaining_candidates()}작품)"
+        )
+
+        self.current_session_id = f"rec_{uuid.uuid4().hex[:8]}"
+        self.recommend_worker = RecommendWorker(
+            api_key=settings.get("api_key", ""),
+            model=settings.get("model", ""),
+            condition="",
+            top_k=top_k,
+            user_data={"list": {}},
+            ai_target=settings.get("ai_target"),
+            session_id=self.current_session_id,
+            check=self.is_cancel_requested,
+            more_context=session_tab.more_context,
+        )
+        self.recommend_worker.log_signal.connect(self.on_worker_log)
+        self.recommend_worker.finished_signal.connect(self.on_recommendation_finished)
+        self.recommend_worker.error_signal.connect(self.on_recommendation_failed)
+        self.recommend_worker.finished.connect(self.on_worker_thread_finished)
+        self.recommend_worker.start()
+
+    def _more_tab_alive(self):
+        tab = self.more_target_tab
+        return tab if tab is not None and tab in self.workspace_panel.session_tabs else None
+
+    def _on_more_finished(self, result: Dict[str, Any]):
+        tab = self._more_tab_alive()
+        works = result.get("recommended_works", []) if isinstance(result, dict) else []
+        if tab is None:   # 기다리는 동안 탭을 닫았다
+            self.workspace_panel.set_status("대기 중")
+            return
+        tab.append_works(works, result.get("curator_note", "") if works else "", result.get("more_context"))
+        if works:
+            degraded = " (일부 단계 AI 없이 처리)" if result.get("degraded_steps") else ""
+            self.workspace_panel.set_status(f"{len(works)}작품 추가 완료{degraded}")
+            idx = self.workspace_panel.tab_widget.indexOf(tab)
+            if idx >= 0:
+                self.workspace_panel.tab_widget.setCurrentIndex(idx)
+        else:
+            self.workspace_panel.set_status("남은 후보 없음")
+            self.workspace_panel.append_info_card("더 보여 드릴 후보가 없습니다. 새로 추천을 시작해 보세요.")
 
     def on_stop_recommendation(self):
         if not (self.recommend_worker and self.recommend_worker.isRunning()):
@@ -186,6 +249,10 @@ class NovelRecommendDialog(QDialog):
             self.workspace_panel.append_info_card(text)
 
     def on_worker_thread_finished(self):
+        tab = self._more_tab_alive()
+        if tab is not None:
+            tab.set_more_busy(False)   # 중단·실패로 끝나도 '더 보기' 버튼을 되살린다
+        self.more_target_tab = None
         if self.control_panel.is_running:
             self.control_panel.set_running(False)
             if self.cancel_requested:
@@ -207,6 +274,10 @@ class NovelRecommendDialog(QDialog):
             self.on_recommendation_failed(str(result["error"]))
             return
 
+        if self.more_target_tab is not None:
+            self._on_more_finished(result)
+            return
+
         if isinstance(result, dict) and isinstance(result.get("conversation_history"), list):
             self.conversation_history = list(result.get("conversation_history", []))
 
@@ -221,8 +292,12 @@ class NovelRecommendDialog(QDialog):
             self.workspace_panel.add_session_results([], curator_note, self, condition=self.current_condition)
             return
 
-        self.workspace_panel.set_status(f"{len(works)}작품 추천 완료")
-        self.workspace_panel.add_session_results(works, curator_note, self, condition=self.current_condition)
+        degraded = " (일부 단계 AI 없이 처리)" if result.get("degraded_steps") else ""
+        self.workspace_panel.set_status(f"{len(works)}작품 추천 완료{degraded}")
+        self.workspace_panel.add_session_results(
+            works, curator_note, self, condition=self.current_condition,
+            more_context=result.get("more_context"), run_settings=dict(self.run_settings),
+        )
 
     def on_recommendation_failed(self, error_msg: str):
         self.control_panel.set_running(False)

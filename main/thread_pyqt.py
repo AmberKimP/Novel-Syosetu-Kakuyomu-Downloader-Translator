@@ -530,9 +530,11 @@ class RecommendWorker(QThread):
         ai_target: Optional[int] = None,
         session_id: Optional[str] = None,
         check=None,
-        conversation_history=None
+        conversation_history=None,
+        more_context=None
     ):
         super().__init__()
+        self.more_context = more_context   # 있으면 새 추천 대신 앞선 추천의 다음 순위 작품을 고른다
         self.api_key = api_key
         self.model = model
         self.condition = condition
@@ -564,10 +566,13 @@ class RecommendWorker(QThread):
             )
             self.recommender = recommender
 
-            result = recommender.run_recommendation(
-                top_k=self.top_k,
-                user_custom_prompt=self.condition
-            )
+            if self.more_context is not None:
+                result = recommender.run_more(self.more_context, top_k=self.top_k)
+            else:
+                result = recommender.run_recommendation(
+                    top_k=self.top_k,
+                    user_custom_prompt=self.condition
+                )
             self.finished_signal.emit(result)
 
         except Exception as e:
