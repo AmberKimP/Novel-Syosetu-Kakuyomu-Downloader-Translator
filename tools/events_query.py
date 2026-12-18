@@ -3,6 +3,9 @@
   python tools/events_query.py inflight   # 응답을 기다리는 AI 요청 (start는 있고 end가 없는 span)
   python tools/events_query.py lat        # 모델별 응답 시간·성공률·오류 코드
   python tools/events_query.py errors     # 오류 지문별 횟수와 대표 메시지
+  python tools/events_query.py queue      # 작업별 서버 응답 시간 vs 우리 쪽 대기(rpm·slot·pause·overload) 합계
+  python tools/events_query.py jobs       # 작업(번역·추천·용어집)별 설정·결과·요청 수·판정·비용·대기 시간
+  python tools/events_query.py runs       # 실행별 시작·종료 (end 없음 = 충돌이나 강제 종료)
   python tools/events_query.py run        # 실행별 환경(run.start, ai.client)
   python tools/events_query.py tail 30    # 마지막 N줄 (원본 JSON)
 
@@ -97,9 +100,84 @@ def errors(recs):
             for fp, n in count.most_common()]
 
 
+def queue(recs):
+    """작업(task)별로 서버 응답 시간 합계와 줄 선 시간 합계를 나란히 본다."""
+    rows = collections.defaultdict(lambda: {"req_n": 0, "req_s": 0.0, "queue_s": collections.Counter()})
+    for r in recs:
+        task = r.get("task") or "-"
+        if r.get("evt") == "ai.req.end":
+            rows[task]["req_n"] += 1
+            rows[task]["req_s"] += r.get("dur_ms", 0) / 1000
+        elif r.get("evt") == "queue":
+            rows[task]["queue_s"][r.get("kind")] += r.get("ms", 0) / 1000
+    out = []
+    for task, v in sorted(rows.items()):
+        q = {k: round(x, 2) for k, x in v["queue_s"].most_common()}
+        out.append({"task": task, "req_n": v["req_n"], "req_s": round(v["req_s"], 1),
+                    "queue_s": round(sum(v["queue_s"].values()), 1), "by_kind": q})
+    return out
+
+
+_JOB_NAMES = ("translate.job", "recommend.job", "recommend.more", "glossary")
+
+
+def jobs(recs):
+    """작업 span마다: 시작 설정, 끝 결과, 그 안에서 생긴 요청·판정·비용·대기를 모은다."""
+    out = collections.OrderedDict()
+    for r in recs:
+        evt = r.get("evt", "")
+        name, _, edge = evt.rpartition(".")
+        if name in _JOB_NAMES and edge == "start":
+            row = {k: v for k, v in r.items() if k not in ("evt", "t", "pid", "parent")}
+            row.update(name=name, req_n=0, req_fail=0, req_s=0.0, queue_s=0.0,
+                       verdicts=collections.Counter(), cost=0.0, out_tok=0)
+            out[r.get("span")] = row
+            continue
+        if name in _JOB_NAMES and edge == "end" and r.get("span") in out:
+            row = out[r["span"]]
+            row.update({k: v for k, v in r.items() if k not in ("evt", "t", "pid", "ts", "span", "task", "sid")})
+            continue
+        row = out.get(r.get("job"))
+        if row is None:
+            continue
+        if evt == "ai.req.end":
+            row["req_n"] += 1
+            row["req_fail"] += 0 if r.get("ok") else 1
+            row["req_s"] += r.get("dur_ms", 0) / 1000
+        elif evt == "queue":
+            row["queue_s"] += r.get("ms", 0) / 1000
+        elif evt == "verdict":
+            row["verdicts"][r.get("v")] += 1
+        elif evt == "ai.usage":
+            row["cost"] += r.get("cost") or 0
+            row["out_tok"] += r.get("out_tok") or 0
+    for row in out.values():
+        row["req_s"] = round(row["req_s"], 1)
+        row["queue_s"] = round(row["queue_s"], 1)
+        row["cost"] = round(row["cost"], 4)
+        row["verdicts"] = dict(row["verdicts"])
+    return list(out.values())
+
+
+def runs(recs):
+    """pid별 실행: 시작·끝 시각, 종료 코드. clean=False면 run.end 없이 끝났다 (충돌·강제 종료·아직 실행 중)."""
+    by = collections.OrderedDict()
+    for r in recs:
+        if r.get("evt") == "run.start":
+            by[r.get("pid")] = {"pid": r.get("pid"), "app": r.get("app"), "start": r.get("ts"),
+                                "last": r.get("ts"), "end": None, "code": None, "clean": False}
+        row = by.get(r.get("pid"))
+        if row is None:
+            continue
+        row["last"] = r.get("ts")
+        if r.get("evt") == "run.end":
+            row.update(end=r.get("ts"), code=r.get("code"), clean=True)
+    return list(by.values())
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["inflight", "lat", "errors", "run", "tail"])
+    ap.add_argument("cmd", choices=["inflight", "lat", "errors", "queue", "jobs", "runs", "run", "tail"])
     ap.add_argument("n", nargs="?", type=int, default=30)
     ap.add_argument("--file")
     ap.add_argument("--pid", type=int)
@@ -112,11 +190,13 @@ def main(argv=None):
     recs = load(path)
     if args.cmd == "run":
         rows = [r for r in recs if r.get("evt") in ("run.start", "ai.client")]
+    elif args.cmd == "runs":
+        rows = runs(recs)
     elif args.cmd == "tail":
         rows = recs[-args.n:]
     else:
         recs, _ = pick_pid(recs, args.pid)
-        rows = {"inflight": inflight, "lat": latency, "errors": errors}[args.cmd](recs)
+        rows = {"inflight": inflight, "lat": latency, "errors": errors, "queue": queue, "jobs": jobs}[args.cmd](recs)
     for row in rows:
         print(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
     return 0

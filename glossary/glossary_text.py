@@ -2,6 +2,7 @@ import ast
 import asyncio
 from collections import Counter
 import re
+import time
 from typing import Optional
 
 from ai import AiRoute, AiTarget
@@ -422,7 +423,8 @@ async def _call_chunk_api_once(
 ):
     if check and check():
         return False, None, False
-    await rate_limiter.wait()
+    with events.waiting("rpm"):
+        await rate_limiter.wait()
     if check and check():
         return False, None, False
     route, target, model_name = _get_route(model, ai_target)
@@ -451,14 +453,18 @@ async def _call_chunk_api_once(
             )
 
             if _is_blocked_by_safety(response=response):
+                events.emit("verdict", v="blocked")
                 if log_callback:
                     log_callback(f"{prefix} 안전 검열에 의해 차단됨")
                 return False, None, True
 
             if not response or not response.text:
+                events.emit("verdict", v="empty", why=getattr(response, "reason", None) or None)
                 return False, None, False
 
             parsed = _parse_glossary_response(response.text, log_callback, chunk_text=chunk_text)
+            events.emit("verdict", v="ok" if parsed else "no_terms", terms=len(parsed) if parsed else 0,
+                        out_chars=len(response.text))
             return True, parsed, False
 
         except Exception as e:
@@ -482,9 +488,12 @@ async def _call_chunk_api_once(
                 if log_callback:
                     log_callback(f"{prefix} 서버 혼잡: {_short_err(e)} -> {int(wait)}초 후 다시 요청 "
                                  f"(혼잡 대기 {overload_hits}/{GLOSSARY_OVERLOAD_WAITS})")
-                if not await _sleep_unless_checked(wait, check):
+                with events.waiting("overload"):
+                    resumed = await _sleep_unless_checked(wait, check)
+                if not resumed:
                     return False, None, False
-                await rate_limiter.wait()
+                with events.waiting("rpm"):
+                    await rate_limiter.wait()
                 continue
 
             if log_callback:
@@ -657,7 +666,9 @@ async def _extract_glossary_body(
             # 반환: None(미실행/검열 포기), (True, parsed), (False, None)
             nonlocal no_key
             events.annotate(chunk=idx)   # gather가 청크마다 태스크를 따로 만든다: 이 청크의 요청에만 붙는다
+            t_slot = time.monotonic()
             async with semaphore:
+                events.queued("slot", t_slot)
                 if no_key or (check and check()):
                     return None
                 if chunk_callback:
@@ -782,7 +793,7 @@ async def _extract_glossary_async(*args, **kwargs):
         raise RuntimeError(f"{missing} API 키가 설정되지 않았거나 사용 가능한 키가 없습니다.")
     try:
         with events.bind(task="glossary", sid=kwargs.get("session_id")), \
-                events.span("glossary", model=kwargs.get("model"), chars=len(args[0]) if args and args[0] else 0) as sp:
+                events.job("glossary", model=kwargs.get("model"), chars=len(args[0]) if args and args[0] else 0) as sp:
             result = await _extract_glossary_body(*args, **kwargs)
             sp["terms"] = len(result) if result else 0
             sp["complete"] = getattr(result, "complete", None)

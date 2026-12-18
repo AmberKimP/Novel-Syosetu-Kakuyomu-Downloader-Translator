@@ -13,6 +13,7 @@ from .chunk_utils import (
     attach_last_success, previous_failed, update_failed, is_failure_text, too_much_japanese,
     pieces_dir_of, REASON_CENSOR, REASON_OVERLOAD, REASON_OTHER, REASON_BOUNDARY, CENSOR_MANUAL_STREAK, BOUNDARY_MANUAL_STREAK,
 )
+from system import events
 from .chunk_translator import translate_chunk_safe_async, ChunkFailedError, CensorBlockedError, ServerOverloadError
 from .episode_cache import emit_volumes, clear_plan
 from .runner import run_worker_pool
@@ -504,7 +505,7 @@ class TranslationItem:
         self.log_extra = log_extra
 
 
-async def run_translation_batch(
+async def _run_translation_batch_body(
     items,
     workers,
     title,
@@ -956,7 +957,7 @@ class MultiTranslationJob:
         self.finalized = False   # 마무리(JSON·EPUB)를 한 번 했는가: 그 뒤 청크 탭에서 고친 청크가 있으면 다시 마무리한다
 
 
-async def run_multi_translation_batch(
+async def _run_multi_translation_batch_body(
     jobs,
     workers,
     batch_id,
@@ -1490,3 +1491,34 @@ async def run_multi_translation_batch(
     _is_stopped(check, check_i)
 
     return [job.saved_json_path for job in jobs if job.saved_json_path]
+
+
+def _workers_snapshot(workers):
+    """번역 설정 스냅샷 (이벤트 로그용): 실행끼리 설정과 결과를 비교한다."""
+    if not events.enabled():
+        return None
+    out = []
+    for w in workers or []:
+        g = lambda name: getattr(w, name, None)   # noqa: E731 (테스트용 가짜 워커는 일부 속성이 없다)
+        out.append({"target": g("ai_target"), "model": g("model_name"), "rpm": g("rpm"),
+                    "conc": g("max_concurrent"), "temp": g("temperature"),
+                    "think": g("thinking_budget"), "isno_x": g("isno_x") or None})
+    return out
+
+
+async def run_translation_batch(items, workers, title, max_chars, *args, **kwargs):
+    with events.bind(task="translate"), events.job(
+            "translate.job", work=events.ref("work", title), chunks=len(items), chunk_chars=max_chars,
+            raw=kwargs.get("raw") or None, workers=_workers_snapshot(workers)) as sp:
+        result = await _run_translation_batch_body(items, workers, title, max_chars, *args, **kwargs)
+        sp["stopped"] = _stop_requested(kwargs.get("check"), kwargs.get("check_i")) or None
+        return result
+
+
+async def run_multi_translation_batch(jobs, workers, batch_id, *args, **kwargs):
+    with events.bind(task="translate"), events.job(
+            "translate.job", batch=batch_id, files=len(jobs),
+            chunks=sum(len(j.items) for j in jobs), workers=_workers_snapshot(workers)) as sp:
+        result = await _run_multi_translation_batch_body(jobs, workers, batch_id, *args, **kwargs)
+        sp["stopped"] = _stop_requested(kwargs.get("check"), kwargs.get("check_i")) or None
+        return result

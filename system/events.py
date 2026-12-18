@@ -176,6 +176,53 @@ def span(name: str, **fields):
         _ctx.reset(token)
 
 
+QUEUE_MIN_MS = 20   # 이보다 짧은 대기는 남기지 않는다 (거의 모든 요청에서 생겨 잡음만 늘린다)
+
+
+def queued(kind: str, since: float, **fields):
+    """since(time.monotonic())부터 지금까지 기다린 시간을 queue 이벤트로 남긴다.
+
+    kind: rpm(분당 요청 제한) / slot(동시 작업 수) / pause(혼잡 공용 대기) / overload(혼잡 재시도 대기) / budget 등.
+    ai.req의 dur_ms(서버 응답 시간)와 따로 보아, 느린 원인이 서버인지 우리 쪽 줄 서기인지 나눈다."""
+    if _fh is None:
+        return
+    ms = int((time.monotonic() - since) * 1000)
+    if ms >= QUEUE_MIN_MS:
+        emit("queue", kind=kind, ms=ms, **fields)
+
+
+@contextlib.contextmanager
+def waiting(kind: str, **fields):
+    """블록 안에서 기다린 시간을 queue 이벤트로 남긴다 (await를 감싸도 된다)."""
+    t0 = time.monotonic()
+    try:
+        yield
+    finally:
+        queued(kind, t0, **fields)
+
+
+def run_end(code=None, reason=None):
+    """정상 종료 기록. run.start만 있고 run.end가 없는 실행 = 충돌이나 강제 종료."""
+    emit("run.end", code=code, reason=reason, open_spans=len(_inflight) or None)
+    with _lock:
+        try:
+            if _fh is not None:
+                _fh.flush()
+        except Exception:
+            pass
+
+
+@contextlib.contextmanager
+def job(name: str, **fields):
+    """작업 하나(번역 실행, 추천 한 번 등): <name>.start/.end span을 남기고,
+    안의 모든 이벤트(그 안에서 만든 asyncio 태스크 포함)에 job=<span id>를 붙인다.
+    tools/events_query.py jobs 가 이 id로 요청 수·판정·비용·대기 시간을 모은다."""
+    with span(name, **fields) as sp:
+        sid = _ctx.get().get("span")
+        with bind(job=sid):
+            yield sp
+
+
 def _status_code(err):
     for attr in ("status_code", "code", "status"):
         val = getattr(err, attr, None)

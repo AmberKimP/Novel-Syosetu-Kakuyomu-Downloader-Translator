@@ -2,6 +2,7 @@ from app_state import state
 
 import os
 import asyncio
+import time
 import weakref
 import contextvars
 import re
@@ -469,6 +470,11 @@ async def _translate_chunk_core(
         """검열로 비어 온 응답 다음 동작 문구: 더 나눌 수 없으면 분할한다고 쓰지 않는다."""
         return '청크 분할' if _can_split() else '더 나눌 수 없음 (분할 한계)'
 
+    def _verdict(v, **fields):
+        """응답을 받은 뒤의 판정 (HTTP는 성공했어도 결과가 쓸모없는 경우를 구분한다)."""
+        events.emit("verdict", task="translate", chunk=chunk_idx, attempt=attempt, depth=depth or None,
+                    censored=is_censored or None, v=v, **fields)
+
     while not force_split and resume_mid is None:
         if _is_stopped(check, check_i):
             if log_callback and not (check_i and check_i()):
@@ -480,7 +486,9 @@ async def _translate_chunk_core(
         pause_seen = config.get_overload_pause_until(ai_target)  # 이 시각까지의 공용 대기는 이번에 따랐다
         if overload_wait:
             # 동시 작업 슬롯(semaphore)을 잡지 않은 채, 중지를 확인하며 기다린다
-            if not await _sleep_unless_stopped(overload_wait, check, check_i):
+            with events.waiting("pause", task="translate", chunk=chunk_idx):
+                resumed = await _sleep_unless_stopped(overload_wait, check, check_i)
+            if not resumed:
                 return None, 0, True
             overload_wait = 0.0
 
@@ -505,8 +513,11 @@ async def _translate_chunk_core(
 
         try:
             sem_ctx = semaphore if semaphore is not None else _NullAsyncContext()
+            t_slot = time.monotonic()
             async with sem_ctx:
-                await rate_limiter.wait()
+                events.queued("slot", t_slot, task="translate", chunk=chunk_idx)
+                with events.waiting("rpm", task="translate", chunk=chunk_idx):
+                    await rate_limiter.wait()
 
                 # 슬롯·속도 제한을 기다리는 사이 다른 청크가 새 혼잡 대기를 걸었으면 보내지 않는다:
                 # 슬롯을 놓고 루프 맨 앞에서 기다린다(시도 횟수는 늘지 않고, 검열 시도는 got_response=False로 되돌린다)
@@ -523,7 +534,9 @@ async def _translate_chunk_core(
 
                 cur_used_key = config.get_active_key(ai_target)
 
-                if not await _wait_budget(ai_target, prefix_log, log_callback, check, check_i):
+                with events.waiting("budget", task="translate", chunk=chunk_idx):
+                    budget_ok = await _wait_budget(ai_target, prefix_log, log_callback, check, check_i)
+                if not budget_ok:
                     return None, 0, True
 
                 system_prompt = _build_chunk_system_prompt(
@@ -761,6 +774,7 @@ async def _translate_chunk_core(
                 if expected_img_count > 0:
                     actual_img_count = res_text.count(IMG_PLACEHOLDER)
                     if actual_img_count != expected_img_count:
+                        _verdict("img_mismatch", exp=expected_img_count, got=actual_img_count)
                         if log_callback and not (check_i and check_i()):
                             log_callback(
                                 f"{prefix_log} 경고: '-+++-' 이미지 태그 개수 불일치 "
@@ -774,6 +788,8 @@ async def _translate_chunk_core(
                     actual_delimiter_count = res_text.count('+---+')
                     if actual_delimiter_count != expected_delimiter_count:
                         split_at = delimiter_split_index(lines) if depth < max_split_depth and len(lines) > 2 else None
+                        _verdict("delim_mismatch", exp=expected_delimiter_count, got=actual_delimiter_count,
+                                 act="split" if split_at is not None else "retry")
                         if split_at is not None:
                             # 같은 크기로 다시 보내도 회복률이 낮다(출력 토큰만 다시 청구됨): 회차 경계에서 바로 나눈다
                             if log_callback and not (check_i and check_i()):
@@ -794,6 +810,7 @@ async def _translate_chunk_core(
                 if raw and '====' in masked_chunk:
                     actual_delimiter_count = len(re.findall(r'^={4,}$', res_text, re.MULTILINE))
                     if actual_delimiter_count != expected_delimiter_count:
+                        _verdict("line_mismatch", exp=expected_delimiter_count, got=actual_delimiter_count)
                         if log_callback and not (check_i and check_i()):
                             log_callback(
                                 f"{prefix_log} 경고: '====...' 라인 개수 불일치 "
@@ -807,6 +824,8 @@ async def _translate_chunk_core(
                 )
 
                 if success:
+                    _verdict("ok", ko=round(ko_ratio, 2), jp=round(jp_ratio, 2),
+                             lines=round(line_ratio, 2) if raw else None, terms=len(new_term_pairs) if new_term_pairs else None)
                     _is_stopped(check, check_i)
                     if jp_ratio >= max_jp_ratio and log_callback and not (check_i and check_i()):
                         log_callback(
@@ -853,6 +872,9 @@ async def _translate_chunk_core(
                         f'한글 {LENIENT_MIN_KO:g}% 이상이면 <{LENIENT_MAX_JP:g}% 그리고 일어 {jp_cap}자 이하], 일어 {jp_chars}자) '
                         f'{reply_note} -> {"번역되지 않은 응답이라 바로 청크 분할" if untranslated else ("새 용어 요청을 빼고 재시도" if terms_only else "재시도")}'
                     )
+                _verdict("ratio_fail", ko=round(ko_ratio, 2), jp=round(jp_ratio, 2), min_ko=min_ko_ratio,
+                         max_jp=max_jp_ratio, terms_only=terms_only or None,
+                         act="split" if untranslated else "retry")
                 if untranslated:
                     split_for_untranslated = True
                     break
@@ -868,6 +890,7 @@ async def _translate_chunk_core(
                 last_reply_empty = _looks_censored(why)
                 seen_block = seen_block or last_reply_empty
                 input_blocked = str(why or '').startswith(INPUT_BLOCKED_PREFIX)
+                _verdict("empty", why=why or None, input_blocked=input_blocked or None)
                 why = f' (사유: {why})' if why else ''
 
                 if isno_x:

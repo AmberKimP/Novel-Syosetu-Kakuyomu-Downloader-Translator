@@ -152,3 +152,80 @@ def test_query_inflight_latency_errors(ev):
     assert errs[0]["n"] == 1 and errs[0]["code"] == 503
     assert events_query.main(["inflight", "--file", path]) == 0
     cm.__exit__(None, None, None)
+
+
+def test_queue_waits_and_query(ev):
+    read, path = ev
+    import time as _t
+    with events.bind(task="translate"):
+        with events.waiting("rpm", chunk=1):
+            _t.sleep(0.05)
+        with events.waiting("slot", chunk=1):
+            pass                                   # 20ms 미만은 남기지 않는다
+        with events.span("ai.req"):
+            _t.sleep(0.03)
+    q = [r for r in read() if r["evt"] == "queue"]
+    assert [(r["kind"], r["task"], r["chunk"]) for r in q] == [("rpm", "translate", 1)]
+    assert q[0]["ms"] >= 40
+    recs, _ = events_query.pick_pid(events_query.load(path), None)
+    row = [r for r in events_query.queue(recs) if r["task"] == "translate"][0]
+    assert row["req_n"] == 1 and row["by_kind"]["rpm"] >= 0.04
+
+
+def test_run_end_marks_clean_run(ev):
+    read, path = ev
+    events.run_end(0, reason="exit")
+    recs = events_query.load(path)
+    assert events_query.runs(recs)[0]["clean"] is True and events_query.runs(recs)[0]["code"] == 0
+    # run.end 없는 실행(강제 종료)은 clean=False
+    recs.append({"pid": 999, "evt": "run.start", "ts": "x"})
+    assert [r["clean"] for r in events_query.runs(recs)] == [True, False]
+
+
+def test_job_collects_requests_verdicts_cost_and_queue(ev):
+    read, path = ev
+
+    async def chunk(i):
+        events.annotate(chunk=i)
+        with events.waiting("rpm"):
+            await asyncio.sleep(0.03)
+        with events.span("ai.req", model="m"):
+            await asyncio.sleep(0)
+        events.emit("ai.usage", cost=0.01, out_tok=100)
+        events.emit("verdict", v="ok" if i == 1 else "ratio_fail")
+
+    async def main():
+        with events.bind(task="translate"), events.job("translate.job", chunks=2) as sp:
+            await asyncio.gather(*(asyncio.create_task(chunk(i)) for i in (1, 2)))
+            sp["stopped"] = None
+
+    asyncio.run(main())
+    recs, _ = events_query.pick_pid(events_query.load(path), None)
+    (job,) = events_query.jobs(recs)
+    assert job["name"] == "translate.job" and job["chunks"] == 2 and job["ok"] is True
+    assert job["req_n"] == 2 and job["req_fail"] == 0
+    assert job["verdicts"] == {"ok": 1, "ratio_fail": 1}
+    assert job["cost"] == 0.02 and job["out_tok"] == 200 and job["queue_s"] >= 0.05
+
+
+def test_route_records_finish_reason(ev, monkeypatch):
+    read, _ = ev
+    from ai import AiRoute
+    from ai.models.base import AiResponse
+
+    class _Cand:
+        finish_reason = type("E", (), {"name": "MAX_TOKENS"})()
+
+    class _Raw:
+        candidates = [_Cand()]
+        prompt_feedback = None
+
+    class _Model:
+        async def send_text(self, message, setting):
+            return AiResponse("", raw_response=_Raw(), reason="출력 한도")
+
+    route = AiRoute()
+    monkeypatch.setattr(route, "get_model", lambda target=None: _Model())
+    asyncio.run(route.send_text("x", {"model_name": "gemini-x", "ai_target": 0}))
+    end = [r for r in read() if r["evt"] == "ai.req.end"][0]
+    assert end["finish"] == "MAX_TOKENS" and end["empty"] is True and end["why"] == "출력 한도"

@@ -111,7 +111,8 @@ class SuggestionAIClient:
 
         for attempt in range(1, max_retries + 1):
             self._check_cancelled()
-            self._wait_rate_limit()
+            with events.waiting("rpm", task="recommend", sid=self.session_id):
+                self._wait_rate_limit()
             self._check_cancelled()
             try:
                 with events.bind(task="recommend", sid=self.session_id, attempt=attempt):

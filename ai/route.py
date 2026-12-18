@@ -9,6 +9,42 @@ from . import models
 from system import events
 
 
+def _enum_name(val):
+    if val is None:
+        return None
+    name = getattr(val, "name", None)
+    return str(name if name is not None else val)
+
+
+def _finish_info(response):
+    """응답이 왜 끝났는지 (이벤트 로그용): 정상 종료·출력 한도·검열·빈 응답을 구분한다. 실패해도 비워 둔다."""
+    info = {}
+    try:
+        if not getattr(response, "text", ""):
+            info["empty"] = True
+        why = getattr(response, "reason", "")
+        if why:
+            info["why"] = str(why)[:200]
+        raw = getattr(response, "raw_response", None)
+        if raw is None:
+            return info
+        if isinstance(raw, dict):   # Ollama 등
+            info["finish"] = raw.get("done_reason") or raw.get("stop_reason")
+            return {k: v for k, v in info.items() if v is not None}
+        stop = getattr(raw, "stop_reason", None)          # Claude
+        if stop is not None:
+            info["finish"] = _enum_name(stop)
+        cands = getattr(raw, "candidates", None)          # Gemini·Vertex
+        if cands:
+            info["finish"] = _enum_name(getattr(cands[0], "finish_reason", None))
+        block = _enum_name(getattr(getattr(raw, "prompt_feedback", None), "block_reason", None))
+        if block:
+            info["blocked"] = block
+    except Exception:
+        pass
+    return {k: v for k, v in info.items() if v is not None}
+
+
 class _AiRouteMeta(type):
     @property
     def DEFAULT_TARGET(cls) -> int:
@@ -173,6 +209,7 @@ class AiRoute(metaclass=_AiRouteMeta):
             response = await model.send_text(message, setting)
             text = getattr(response, "text", None)
             sp["out_chars"] = len(text) if isinstance(text, str) else 0
+            sp.update(_finish_info(response))
             return response
 
     def send_text_sync(self, message: str, setting: Optional[Dict[str, Any]] = None) -> AiResponse:

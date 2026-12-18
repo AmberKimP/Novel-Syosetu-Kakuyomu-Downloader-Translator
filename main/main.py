@@ -78,6 +78,8 @@ def _exit_process(code):
     try:
         from system import debug_log
         debug_log.get_logger().info("=== 정상 종료 (code=%s) ===", code)
+        from system import events
+        events.run_end(code, reason="exit")
         debug_log.flush_all()
     except Exception:
         pass

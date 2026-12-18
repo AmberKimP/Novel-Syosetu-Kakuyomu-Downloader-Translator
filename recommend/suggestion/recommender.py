@@ -13,6 +13,7 @@ from .ai_client import SuggestionAIClient
 from .executor import SearchExecutor
 from .agent import SearchAgent
 from .ranker import CandidateRanker
+from system import events
 from .utils import PrintIo, RecommendationCancelled, check_cancelled, normalize_url
 
 _rlog = logging.getLogger("app.recommend")
@@ -188,7 +189,7 @@ class NovelRecommender:
 
         return {"items": history_items, "read_urls": read_urls}
 
-    def run_recommendation(
+    def _run_recommendation_body(
         self,
         top_k: int = 5,
         user_custom_prompt: Optional[str] = None,
@@ -329,7 +330,26 @@ class NovelRecommender:
                 except Exception:
                     pass
 
-    def run_more(
+    def run_recommendation(self, top_k: int = 5, user_custom_prompt: Optional[str] = None,
+                           previous_history: Optional[List[Dict[str, str]]] = None,
+                           check: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
+        with events.bind(task="recommend", sid=self.ai.session_id), events.job(
+                "recommend.job", model=self.ai.model, target=self.ai.ai_target, top_k=top_k,
+                history=len(self.user_data.get("list", {})), prompt_chars=len(user_custom_prompt or "")) as sp:
+            result = self._run_recommendation_body(top_k, user_custom_prompt, previous_history, check)
+            _job_result(sp, result, self.ai.degraded_steps)
+            return result
+
+    def run_more(self, more_context: Dict[str, Any], top_k: int = 5,
+                 check: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
+        with events.bind(task="recommend", sid=self.ai.session_id), events.job(
+                "recommend.more", model=self.ai.model, top_k=top_k,
+                remaining=len((more_context or {}).get("remaining") or [])) as sp:
+            result = self._run_more_body(more_context, top_k, check)
+            _job_result(sp, result, self.ai.degraded_steps)
+            return result
+
+    def _run_more_body(
         self,
         more_context: Dict[str, Any],
         top_k: int = 5,
@@ -383,3 +403,12 @@ class NovelRecommender:
                     PlaygroundModel.close_session(self.ai.session_id)
                 except Exception:
                     pass
+
+
+def _job_result(sp, result, degraded):
+    """추천 작업 결과를 이벤트 로그의 job.end 줄에 붙인다."""
+    result = result or {}
+    sp["works"] = len(result.get("recommended_works") or [])
+    sp["cancelled"] = bool(result.get("cancelled")) or None
+    sp["error"] = (str(result["error"])[:200] if result.get("error") else None)
+    sp["degraded"] = list(degraded) if degraded else None
