@@ -50,6 +50,10 @@ OVERLOAD_BASE_WAIT = 10.0      # 첫 대기(초), 이후 2배씩
 OVERLOAD_MAX_WAIT = 300.0      # 한 번 대기 최대(초)
 OVERLOAD_MAX_RETRIES = 6       # 이만큼 기다려도 계속 혼잡이면 이 청크는 번역 실패로 남긴다 (약 10분)
 SOFT_OVERLOAD_WAITS = 2        # 500·504(원문이 너무 길어서일 수도 있음)는 이만큼만 기다리고 일반 재시도·분할로 넘긴다
+# 같은 청크가 503(혼잡)을 이만큼 연달아 맞으면, 키가 여럿일 때 다음 대기 뒤에는 다른 키로 보낸다.
+# 503은 대개 모델 전체 혼잡이라 키를 바꿔도 같지만, 한 프로젝트(키)에만 503이 몰리거나 무료·유료 키가 섞인 경우에는 도움이 된다.
+# 대기 시간은 그대로 두므로(바꿔도 바로 보내지 않음) 전체 혼잡일 때 요청이 늘지 않는다. 키를 막아 두지는 않는다.
+OVERLOAD_SWITCH_KEY_AFTER = 2
 CONN_MAX_RETRIES = 5           # 연결 오류 재연결 최대 횟수: 넘으면 이 AI를 멈춘다(인터넷·방화벽·로컬 서버 확인)
 RATE_LIMIT_MAX_WAITS = 10      # 요청 한도(429) 대기 최대 횟수: 시도 횟수·분할에는 넣지 않는다
 
@@ -697,9 +701,16 @@ async def _translate_chunk_core(
                         overload_wait = overload_delay(overload_hits)
                         # 이 AI 공용 대기: 다른 청크도 그동안 요청하지 않는다 (혼잡한 서버에 계속 보내 503만 늘리지 않게)
                         config.set_overload_pause(overload_wait, ai_target)
+                        key_note = ''
+                        if (needs_key and overload_hits >= OVERLOAD_SWITCH_KEY_AFTER
+                                and config.ai_route.is_busy_error(api_err, target=ai_target)
+                                and len(set(config.get_usable_keys(ai_target)) - {cur_used_key}) > 0):
+                            moved, new_idx = await config.switch_away_from_key(cur_used_key, target=ai_target)
+                            if moved and config.get_active_key(ai_target) != cur_used_key:
+                                key_note = f', [{new_idx}]번 키로 바꿔서'
                         if log_callback and not (check_i and check_i()):
                             log_callback(
-                                f'{prefix_log} 경고: 서버 혼잡/일시 장애 ({_short_err(api_err)}) -> {int(overload_wait)}초 후 재시도 '
+                                f'{prefix_log} 경고: 서버 혼잡/일시 장애 ({_short_err(api_err)}) -> {int(overload_wait)}초 후{key_note} 재시도 '
                                 f'(혼잡 대기 {overload_hits}/{OVERLOAD_MAX_RETRIES}, 시도 횟수·청크 분할에 포함 안 함)')
                         continue
                     elif _thinking_set(cur_thinking_budget) and any(kw in str(api_err).lower() for kw in ("thinking", "budget")):

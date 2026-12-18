@@ -102,6 +102,52 @@ def test_pipeline_marks_overload_chunk_failed(monkeypatch, tmp_path):
     assert not (tmp_path / "1.txt").exists()
 
 
+def _run_keys(monkeypatch, replies):
+    """보낼 때마다 그때 쓰인 키를 기록한다."""
+    keys_used, logs = [], []
+    replies = list(replies)
+
+    async def fake_send(message, setting=None):
+        keys_used.append(config.get_active_key(AiTarget.GEMINI))
+        r = replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    monkeypatch.setattr(config.ai_route, "send_text", fake_send)
+    res = asyncio.run(ct.translate_chunk_safe_async(
+        SRC, "gemini-3.5-flash-lite", None, _RL(), max_retries=3,
+        ai_target=AiTarget.GEMINI, log_callback=logs.append))
+    return res, logs, keys_used
+
+
+OK = AiResponse("이것은 일본어 문장입니다.\n두 번째 줄 문장입니다.\n세 번째 줄입니다.\n")
+
+
+def test_overload_switches_key_after_repeated_503(env, monkeypatch):
+    """같은 청크가 503을 연달아 맞으면 대기는 그대로 하고, 다음에는 다른 키로 보낸다."""
+    config.set_api_keys(["g1", "g2"], 0)
+    (text, _, ignore), logs, keys_used = _run_keys(monkeypatch, [_503()] * 3 + [OK])
+    assert not ignore and '세 번째' in text
+    assert keys_used == ["g1", "g1", "g2", "g1"]                    # 503 두 번째부터 매번 다른 키로
+    assert env == [10.0, 20.0, 40.0]                                # 대기 시간은 바뀌지 않는다
+    assert any('[1]번 키로 바꿔서' in l for l in logs)
+    assert config.is_key_usable(AiTarget.GEMINI, "g1")              # 503은 키를 막아 두지 않는다
+
+
+def test_overload_single_key_does_not_switch(env, monkeypatch):
+    (text, _, ignore), logs, keys_used = _run_keys(monkeypatch, [_503()] * 3 + [OK])
+    assert not ignore and set(keys_used) == {"g1"}
+    assert not any('키로 바꿔서' in l for l in logs)
+
+
+def test_soft_overload_500_does_not_switch_key(env, monkeypatch):
+    """500·504는 키 문제가 아니라 원문 크기 문제일 수 있어 키를 바꾸지 않는다."""
+    config.set_api_keys(["g1", "g2"], 0)
+    e500 = errors.ServerError(500, {"error": {"code": 500, "status": "INTERNAL", "message": "internal"}})
+    (text, _, ignore), logs, keys_used = _run_keys(monkeypatch, [e500] * 2 + [OK])
+    assert not ignore and set(keys_used) == {"g1"}
+
+
 # ---------- 그 밖의 오류 대응 ----------
 def _ko_for(message):
     body = message.split('\n', 1)[1]
