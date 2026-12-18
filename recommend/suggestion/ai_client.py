@@ -1,12 +1,14 @@
+import logging
 import re
 import threading
 import time
-import traceback
 import uuid
 from typing import Optional
 from collections.abc import Callable
 from ai import AiRoute, AiTarget
 from .utils import PrintIo, RecommendationCancelled, check_cancelled, sleep_with_cancel
+
+_rlog = logging.getLogger("app.recommend")
 
 
 class SuggestionAIClient:
@@ -106,6 +108,7 @@ class SuggestionAIClient:
                 res_text = response.text if response else ""
                 if res_text:
                     return res_text
+                _rlog.warning("[%s] 빈 응답 (%d/%d)", self.target_name, attempt, max_retries)
                 if attempt == max_retries:
                     self.last_error = "EMPTY_RESPONSE"
                     self.log("info", 'AI 호출 에러 "EMPTY_RESPONSE"')
@@ -124,16 +127,23 @@ class SuggestionAIClient:
                     self.route.refresh_client(self.api_key)
 
                 if is_transient and attempt < max_retries:
-                    delay = self.route.extract_retry_delay(e) if is_rate else 3.0
+                    if is_rate:
+                        delay = self.route.extract_retry_delay(e)
+                    else:
+                        # 서버 혼잡(503)은 몇 분씩 이어진다: 3초 간격 5번이면 15초 만에 포기하므로 5·10·20·40초로 늘린다
+                        delay = 5.0 * (2 ** (attempt - 1))
                     delay = min(max(delay, 2.0), 45.0)
-                    print(f"[{self.target_name} 일시 오류] {int(delay)}초 대기 후 재시도... ({attempt}/{max_retries})")
+                    _rlog.warning(
+                        "[%s] 일시 오류 (%s) -> %d초 후 재시도 (%d/%d)",
+                        self.target_name, self._extract_error_code(e), int(delay), attempt, max_retries,
+                    )
                     sleep_with_cancel(delay, self.check)
                     continue
 
                 err_code = self._extract_error_code(e)
                 self.last_error = err_code
                 self.log("info", f'AI 호출 에러 "{err_code}"')
-                print(f"[{self.target_name} 에러]: {e}\n{traceback.format_exc()}")
+                _rlog.error("[%s] AI 호출 실패 (%s, 모델 %s)", self.target_name, err_code, self.model, exc_info=True)
                 return ""
 
         return ""

@@ -202,6 +202,11 @@ class NovelRecommendDialog(QDialog):
             self.workspace_panel.focus_log_tab()
             return
 
+        if isinstance(result, dict) and result.get("error"):
+            # 감상 목록 없음·AI 호출 실패 등: '후보작 없음' 으로 보이지 않게 실패로 알린다
+            self.on_recommendation_failed(str(result["error"]))
+            return
+
         if isinstance(result, dict) and isinstance(result.get("conversation_history"), list):
             self.conversation_history = list(result.get("conversation_history", []))
 

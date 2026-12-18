@@ -1,3 +1,4 @@
+import logging
 import re
 import traceback
 from datetime import datetime
@@ -13,6 +14,19 @@ from .executor import SearchExecutor
 from .agent import SearchAgent
 from .ranker import CandidateRanker
 from .utils import PrintIo, RecommendationCancelled, check_cancelled, normalize_url
+
+_rlog = logging.getLogger("app.recommend")
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _file_logged(log: Optional[Callable]) -> Callable:
+    """화면 로그 콜백을 감싸 같은 내용을 앱 로그(app.recommend)에도 남긴다. 화면에만 보이면 나중에 원인을 알 수 없다."""
+    def wrapped(log_type, text, *args, **kwargs):
+        plain = _TAG_RE.sub("", str(text)).replace("\n", " ").strip()
+        _rlog.info("[%s] %s", log_type, plain[:600])
+        if log:
+            log(log_type, text, *args, **kwargs)
+    return wrapped
 
 
 class NovelRecommender:
@@ -31,7 +45,7 @@ class NovelRecommender:
         chosen_model = model or AiRoute.DEFAULT_MODEL
         chosen_target = ai_target if ai_target is not None else AiRoute.detect_target(chosen_model)
 
-        self.log = log or (lambda *args, **kwargs: None)
+        self.log = _file_logged(log)
         self.check = check or (lambda: False)
         self.ai = SuggestionAIClient(
             api_key=api_key,
@@ -141,6 +155,11 @@ class NovelRecommender:
     ) -> Dict[str, Any]:
         start_time = datetime.now()
         PrintIo("=== 신규 파이프라인 가동 ===")
+        _rlog.info(
+            "추천 시작: [%s] 모델 %s, 상위 %s, 감상 목록 %s개, 요청 조건 %s자",
+            self.ai.target_name, self.ai.model, top_k,
+            len(self.user_data.get("list", {})), len(user_custom_prompt or ""),
+        )
         active_check = check if check is not None else self.check
         self._apply_check_callback(active_check)
 
@@ -158,6 +177,7 @@ class NovelRecommender:
 
             if not history_items:
                 msg = "읽은 작품 기록이 없습니다."
+                _rlog.warning("추천 실패: %s", msg)
                 return {"error": msg, "recommended_works": []}
 
             system_data = load_data()
@@ -196,6 +216,12 @@ class NovelRecommender:
                 check_callback=active_check
             )
             self._check_cancelled(active_check)
+
+            if not candidates and self.ai.last_error:
+                # AI 호출이 실패해 검색 전략을 못 받은 경우: '후보작 없음' 이 아니라 실패로 알린다
+                msg = f'AI 호출 실패 ("{self.ai.last_error}") 로 작품을 찾지 못했습니다. 잠시 후 다시 시도하세요.'
+                _rlog.warning("추천 실패: %s", msg)
+                return {"error": msg, "recommended_works": []}
 
             all_excluded_for_ranker: List[str] = []
             seen_ex = set()
@@ -247,6 +273,10 @@ class NovelRecommender:
 
             duration = (datetime.now() - start_time).total_seconds()
             PrintIo(f"=== 추천 파이프라인 완료 ({duration:.2f}초 소요) ===")
+            _rlog.info(
+                "추천 완료: 후보 %s작품 중 %s작품 선별 (%.0f초)",
+                len(candidates), len(final_result.get("recommended_works", [])), duration,
+            )
             return final_result
 
         except RecommendationCancelled:
@@ -257,6 +287,7 @@ class NovelRecommender:
             err_code = self._extract_error_code(e)
             self.log("info", f'AI 호출 에러 "{err_code}"')
             PrintIo(f"[치명적 오류]: {e}\n{traceback.format_exc()}")
+            _rlog.error("추천 중 오류", exc_info=True)
             return {"error": str(e), "recommended_works": []}
         finally:
             if self.ai.ai_target == int(AiTarget.PLAYGROUND):
