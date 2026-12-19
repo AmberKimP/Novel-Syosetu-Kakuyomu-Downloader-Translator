@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import time
 import down.down as down
 from ai import AiTarget
@@ -160,6 +161,44 @@ def _warn_short_glossary_keys(dicts, log_callback, check_i=None, label=''):
     shown = ', '.join(short[:10]) + (f' 외 {len(short) - 10}개' if len(short) > 10 else '')
     log_callback(f'{label}알림: 용어집에 한 글자 원어가 {len(short)}개 있습니다 ({shown}). '
                  f'그 글자가 일반 단어로 쓰인 곳도 이름으로 번역될 수 있으니 [22] 용어집 관리 창에서 확인하세요')
+
+
+def _find_mismatched_glossary_terms(dicts):
+    """긴 용어(풀네임)의 번역에 그 안에 든 짧은 용어(성·이름)의 번역이 없는 쌍을 찾는다.
+    반환: [(긴 원어, 긴 번역, 짧은 원어, 짧은 번역)]. 한 글자 원어는 따로 알리므로 뺀다."""
+    terms = [(str(k).strip(), str(v).strip()) for k, v in (dicts or {}).items()]
+    terms = [(k, v) for k, v in terms if len(k) > 1 and v]
+    found = []
+    for short, short_ko in terms:
+        # '성검(엑스칼리버)'처럼 번역어가 여럿이면 하나만 들어 있어도 맞는 것으로 본다
+        options = [o for o in re.split(r'[()（）,/]', re.sub(r'\s+', '', short_ko)) if o]
+        # 가타카나 낱말의 일부일 뿐인 것('フレッド' 속 'レッド')은 같은 이름으로 보지 않는다
+        pattern = re.escape(short)
+        if re.match(r'[ァ-ヺー]', short):
+            pattern = r'(?<![ァ-ヺー])' + pattern
+        if re.search(r'[ァ-ヺー]$', short):
+            pattern += r'(?![ァ-ヺー])'
+        for full, full_ko in terms:
+            if len(full) <= len(short) or short not in full or not re.search(pattern, full):
+                continue
+            target = re.sub(r'\s+', '', full_ko)
+            if options and not any(o in target for o in options):
+                found.append((full, full_ko, short, short_ko))
+    return found
+
+
+def _warn_mismatched_glossary_terms(dicts, log_callback, check_i=None, label=''):
+    """풀네임과 성·이름의 번역이 어긋난 용어를 알린다. 일부러 다르게 둔 것일 수 있어 고치지는 않는다."""
+    if not dicts or not log_callback or (check_i and check_i()):
+        return
+    found = _find_mismatched_glossary_terms(dicts)
+    if not found:
+        return
+    shown = ', '.join(f'{a}→{b} / {c}→{d}' for a, b, c, d in found[:10])
+    if len(found) > 10:
+        shown += f' 외 {len(found) - 10}쌍'
+    log_callback(f'{label}알림: 용어집에 서로 겹치지만 번역이 다른 용어가 {len(found)}쌍 있습니다 ({shown}). '
+                 f'같은 인물이 다른 이름으로 번역될 수 있으니 [22] 용어집 관리 창에서 확인하세요')
 
 
 async def _settle_term_conflicts(collector, chunk_key, item, result_text, worker, session_id,
@@ -544,6 +583,7 @@ async def _run_translation_batch_body(
     plan = _plan_chunks(ai_dir, items, work, raw)
     _log_plan_summary(ai_dir, items, log_callback, check_i, plan=plan)
     _warn_short_glossary_keys(dicts, log_callback, check_i)
+    _warn_mismatched_glossary_terms(dicts, log_callback, check_i)
     failed_now = {}  # 이번에 실패한 청크 번호 -> 원문
     fail_reasons = {}  # 실패 사유 (검열 차단·서버 혼잡·번역 실패)
     fail_times = {}  # 실패한 시각 (그 뒤 청크 탭 다시하기로 파일이 생겼는지 본다)
@@ -1026,6 +1066,7 @@ async def _run_multi_translation_batch_body(
         if warn_key not in warned_glossaries:
             warned_glossaries.add(warn_key)
             _warn_short_glossary_keys(job.dicts, log_callback, check_i, label=f'[{job.glossary_title or job.title}] ')
+            _warn_mismatched_glossary_terms(job.dicts, log_callback, check_i, label=f'[{job.glossary_title or job.title}] ')
         # 같은 작품명의 파일들은 수집기(작업 용어집)를 하나로 공유한다
         if job.glossary_title and job.glossary_title in collectors:
             job.term_collector = collectors[job.glossary_title]

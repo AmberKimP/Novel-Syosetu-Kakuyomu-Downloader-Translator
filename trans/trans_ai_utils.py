@@ -384,6 +384,25 @@ def apply_japanese_corrections(json_path, corrections):
         return False, 0, str(e)
 
 
+def _order_glossary_matches(matched):
+    """많이 나온 순으로 두되, 다른 용어를 품은 긴 용어(풀네임)는 품긴 용어(성·이름)보다 앞에 둔다.
+    짧은 용어의 횟수에는 긴 용어 속에 나온 것도 들어가므로, 횟수로만 세우면 글자 수 제한에서 풀네임이 먼저 잘린다."""
+    ordered = []
+    placed = set()
+    by_length = sorted(matched, key=lambda x: len(x[1]), reverse=True)
+    for item in sorted(matched, key=lambda x: (-x[0], -len(x[1]))):
+        for other in by_length:
+            if len(other[1]) <= len(item[1]):
+                break
+            if other[1] not in placed and item[1] in other[1]:
+                placed.add(other[1])
+                ordered.append(other)
+        if item[1] not in placed:
+            placed.add(item[1])
+            ordered.append(item)
+    return ordered
+
+
 def build_dynamic_glossary(chunk, dictionary, max_chars=GLOSSARY_MAX_CHARS):
     if not dictionary:
         return ''
@@ -403,7 +422,7 @@ def build_dynamic_glossary(chunk, dictionary, max_chars=GLOSSARY_MAX_CHARS):
     if not matched:
         return ''
 
-    matched.sort(key=lambda x: x[0], reverse=True)
+    matched = _order_glossary_matches(matched)
 
     selected = []
     current_length = 0
