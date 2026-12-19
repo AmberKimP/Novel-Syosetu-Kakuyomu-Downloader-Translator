@@ -4,9 +4,9 @@ import uuid
 import threading
 from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QLineEdit, QPushButton, QLabel,
-    QDialog, QMessageBox, QComboBox, QScrollArea, QWidget
+    QApplication, QDialog, QInputDialog, QMessageBox, QComboBox, QScrollArea, QWidget
 )
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 
 from ai import AiTarget
 from ai.models.playground import PlaygroundModel
@@ -204,6 +204,32 @@ class GlossaryAiDialog(QDialog):
         )
 
 
+class WikiNamesThread(QThread):
+    """위키 문서를 읽어 등장인물 이름을 뽑는다 (창이 멈추지 않게 따로 돌린다)."""
+    # 용어, 등록하지 않은 이름, 오류 문구. Signal(dict)는 키 순으로 바뀌어 문서 순서를 잃으므로 object 로 보낸다
+    finished_signal = Signal(object, object, str)
+
+    def __init__(self, url, parent=None):
+        super().__init__(parent)
+        self.url = url
+
+    def run(self):
+        from glossary.wiki_names import WikiNamesError, fetch_character_terms
+        try:
+            terms, skipped = fetch_character_terms(self.url)
+            self.finished_signal.emit(terms, skipped, "")
+        except WikiNamesError as e:
+            self.finished_signal.emit({}, [], str(e))
+        except Exception as e:
+            logger.exception("위키 등장인물 가져오기 실패")
+            self.finished_signal.emit({}, [], f"{type(e).__name__}: {e}")
+
+
+def sort_terms(dictionary):
+    """용어집을 일본어 원문 순으로 정렬한 새 dict."""
+    return dict(sorted(dictionary.items(), key=lambda kv: str(kv[0])))
+
+
 class DictionaryDialog(QDialog):
     def __init__(self, parent=None, title='', dictionary=None, model=None, rpm=5, ai_target=None,
                  source_paths=None):
@@ -220,6 +246,10 @@ class DictionaryDialog(QDialog):
         self.ai_glossary_thread = None
         self.current_glossary_session_id = None
         self._ai_glossary_cancelled = False
+        self.wiki_thread = None
+        self._asking_duplicate = False
+        self._last_edited = None      # 마지막으로 글자를 고친 줄: 겹치면 이 줄이 '새로 입력'이다
+        self._kept_duplicates = set()  # '다시 편집'을 고른 중복: 칸을 벗어날 때마다 또 묻지 않는다
         self.setWindowTitle('용어집 설정')
         self.resize(620, 560)
         self.setMinimumSize(500, 450)
@@ -269,7 +299,7 @@ class DictionaryDialog(QDialog):
         add_btn = QPushButton('+ 용어 추가')
         add_btn.setObjectName('dictionaryAdd')
         add_btn.setMinimumHeight(36)
-        add_btn.clicked.connect(lambda: self.add_row('', ''))
+        add_btn.clicked.connect(self.add_new_term)
 
         ai_add_btn = QPushButton('AI 용어집 추가')
         ai_add_btn.setObjectName('dictionaryAdd')
@@ -315,10 +345,20 @@ class DictionaryDialog(QDialog):
         action_layout.addWidget(reset_btn, 1)
         self.reset_btn = reset_btn
 
+        # 초기화와 같은 이유로 맨 뒤에 붙인다: 20-b07
+        wiki_btn = QPushButton('위키 인물 추가')
+        wiki_btn.setObjectName('dictionaryAdd')
+        wiki_btn.setMinimumHeight(36)
+        wiki_btn.setToolTip('일본어 위키백과 작품 문서의 링크를 넣으면 등장인물 이름을 용어집에 추가합니다.\n'
+                            '저장하기 전까지 실제로 저장되지 않습니다.')
+        wiki_btn.clicked.connect(self.open_wiki_import)
+        action_layout.addWidget(wiki_btn, 1)
+        self.wiki_btn = wiki_btn
+
         self.update_count()
 
     def load_dictionary(self):
-        for src, dst in self.dictionary.items():
+        for src, dst in sort_terms(self.dictionary).items():
             self.add_row(src, dst)
 
     def add_row(self, src='', dst=''):
@@ -355,12 +395,118 @@ class DictionaryDialog(QDialog):
         row_layout.addWidget(remove_btn)
 
         self.container_layout.insertWidget(self.container_layout.count() - 1, row_widget)
-        self.rows.append((row_widget, source_edit, target_edit))
+        row = (row_widget, source_edit, target_edit)
+        self.rows.append(row)
+        for edit in (source_edit, target_edit):
+            edit.textEdited.connect(lambda _text, r=row: setattr(self, '_last_edited', r))
+            edit.editingFinished.connect(lambda r=row: self._on_row_edited(r))
 
         self.update_count()
 
         if not src and not dst:
             source_edit.setFocus()
+
+    def add_new_term(self):
+        """[+ 용어 추가] 빈 줄을 맨 뒤에 만든다. 앞서 입력한 용어가 겹치면 그것부터 고르게 한다."""
+        if not self._resolve_all_duplicates():
+            return
+        self.add_row('', '')
+        self._scroll_to_end()
+
+    def _scroll_to_end(self):
+        def _scroll():
+            if _is_valid(self):
+                self.container.adjustSize()    # 새 줄까지 높이를 먼저 반영해야 끝이 맞는다
+                bar = self.scroll.verticalScrollBar()
+                bar.setValue(bar.maximum())
+        QTimer.singleShot(0, _scroll)    # 새 줄이 배치된 뒤에
+
+    def _notice(self, title, text, icon=QMessageBox.Icon.Information):
+        """알림 창. 위키 문서나 용어에서 온 글이 섞이므로 HTML 로 해석하지 않는다 (링크에 넣은 <img> 가 열리지 않게)."""
+        box = QMessageBox(icon, title, text, QMessageBox.StandardButton.Ok, self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.exec()
+
+    # ---------- 같은 용어 ----------
+    def _find_duplicate(self, row):
+        """row 와 일본어가 같고 번역까지 입력된 다른 줄. 없으면 None."""
+        source = row[1].text().strip()
+        if not source or not row[2].text().strip():
+            return None
+        for other in self.rows:
+            if other[0] is not row[0] and other[1].text().strip() == source and other[2].text().strip():
+                return other
+        return None
+
+    def _on_row_edited(self, row):
+        # 입력 칸의 포커스 처리가 끝난 뒤에 묻는다
+        QTimer.singleShot(0, lambda: self._check_row(row))
+
+    def _check_row(self, row):
+        if not _is_valid(self) or not self.isVisible() or self._asking_duplicate:
+            return
+        if QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            # 누르는 중에 창을 띄우면 그 클릭이 사라진다: 뗀 뒤에 다시 본다
+            QTimer.singleShot(50, lambda: self._check_row(row))
+            return
+        # 그 클릭으로 줄이 지워졌거나 다른 확인 창이 떴으면 묻지 않는다 (추가·저장 버튼은 스스로 검사한다)
+        if QApplication.activeModalWidget() is not None or not any(r[0] is row[0] for r in self.rows):
+            return
+        other = self._find_duplicate(row)
+        if other is not None and self._duplicate_key(row, other) not in self._kept_duplicates:
+            self._resolve_duplicate(other, row)
+
+    @staticmethod
+    def _duplicate_key(row, other):
+        return row[1].text().strip(), frozenset((row[2].text().strip(), other[2].text().strip()))
+
+    def _ask_duplicate(self, source, old, new):
+        """같은 용어의 두 번역 중 하나를 고르게 한다. 반환: 'old' | 'new' | None(다시 편집)."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle('같은 용어가 있습니다')
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f"'{source}'의 번역이 두 개입니다. 어느 쪽을 사용할까요?\n\n기존: {old}\n새로 입력: {new}")
+        old_btn = box.addButton('기존 번역 사용', QMessageBox.ButtonRole.AcceptRole)
+        new_btn = box.addButton('새 번역 사용', QMessageBox.ButtonRole.AcceptRole)
+        edit_btn = box.addButton('다시 편집', QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(old_btn)
+        box.setEscapeButton(edit_btn)
+        box.exec()
+        return {old_btn: 'old', new_btn: 'new'}.get(box.clickedButton())
+
+    def _resolve_duplicate(self, old_row, new_row):
+        """겹친 두 줄 중 고르지 않은 줄을 지운다. '다시 편집'이면 둘 다 두고 False."""
+        source = new_row[1].text().strip()
+        old, new = old_row[2].text().strip(), new_row[2].text().strip()
+        self._asking_duplicate = True
+        try:
+            if old == new:
+                self._notice('같은 용어가 있습니다', f"'{source} → {old}'은(는) 이미 등록되어 있어 하나만 남깁니다.")
+                choice = 'old'
+            else:
+                choice = self._ask_duplicate(source, old, new)
+        finally:
+            self._asking_duplicate = False
+        if choice is None:
+            self._kept_duplicates.add(self._duplicate_key(new_row, old_row))
+            new_row[2].setFocus()
+            return False
+        self.remove_row((new_row if choice == 'old' else old_row)[0])
+        logger.info("용어 중복 선택: %s", choice)
+        return True
+
+    def _resolve_all_duplicates(self):
+        """남은 중복을 모두 고르게 한다. 하나라도 '다시 편집'이면 False."""
+        for row in list(self.rows):
+            while any(r[0] is row[0] for r in self.rows):
+                other = self._find_duplicate(row)
+                if other is None:
+                    break
+                old_row, new_row = sorted((row, other), key=lambda r: (r is self._last_edited, self.rows.index(r)))
+                if not self._resolve_duplicate(old_row, new_row):
+                    return False
+        return True
 
     def remove_row(self, widget):
         for index, row in enumerate(self.rows):
@@ -407,7 +553,7 @@ class DictionaryDialog(QDialog):
         if result != QMessageBox.StandardButton.Yes:
             return
         self._clear_rows()
-        for src, dst in self._initial_dictionary.items():
+        for src, dst in sort_terms(self._initial_dictionary).items():
             self.add_row(src, dst)
         self.update_count()
 
@@ -436,6 +582,12 @@ class DictionaryDialog(QDialog):
         return extract_json_source_text(data)
 
     def save_dictionary(self):
+        if self._wiki_running():
+            QMessageBox.information(self, '알림', '위키에서 등장인물을 가져오는 중입니다.\n끝난 뒤에 저장하세요.')
+            return
+        if not self._resolve_all_duplicates():
+            return
+
         result = {}
 
         for widget, source_edit, target_edit in self.rows:
@@ -474,8 +626,73 @@ class DictionaryDialog(QDialog):
             logger.info("AI 용어집 추출 중 저장: 사용자가 추출 중단 후 저장 선택")
             self._stop_ai_glossary_thread()
 
-        self.dictionary = result
+        self.dictionary = sort_terms(result)
         self.accept()
+
+    # ---------- 위키 등장인물 ----------
+    def _wiki_running(self):
+        return self.wiki_thread is not None    # 결과를 받으면 on_wiki_finished 가 비운다
+
+    def open_wiki_import(self):
+        if self._wiki_running():
+            return
+        url, ok = QInputDialog.getText(
+            self, '위키 인물 추가',
+            '일본어 위키백과의 작품 문서 링크를 넣으세요.\n예: https://ja.wikipedia.org/wiki/작품명'
+        )
+        if not ok or not url.strip():
+            return
+        from glossary.wiki_names import WikiNamesError, title_from_url
+        try:
+            title_from_url(url)
+        except WikiNamesError as e:
+            self._notice('위키 인물 추가', str(e), QMessageBox.Icon.Warning)
+            return
+        self._set_wiki_running(True)
+        self.wiki_thread = WikiNamesThread(url)
+        self.wiki_thread.finished_signal.connect(self.on_wiki_finished)
+        start_glossary_thread(self.wiki_thread)
+
+    def _set_wiki_running(self, running):
+        self.wiki_btn.setEnabled(not running)
+        self.wiki_btn.setText('가져오는 중…' if running else '위키 인물 추가')
+
+    def on_wiki_finished(self, terms, skipped, error):
+        if not _is_valid(self):
+            return
+        self.wiki_thread = None
+        self._set_wiki_running(False)
+        logger.info("위키 등장인물: 용어 %d개, 건너뜀 %d개, 오류=%s", len(terms), len(skipped), error)
+        if error:
+            self._notice('위키 인물 추가', error, QMessageBox.Icon.Warning)
+            return
+        added, existed = self._add_terms(terms)
+        if added:
+            self._scroll_to_end()
+        text = f"찾은 이름: {len(terms)}개\n새로 추가: {added}개\n기존 용어 유지: {existed}개"
+        if skipped:
+            shown = ', '.join(skipped[:10]) + (f' 외 {len(skipped) - 10}개' if len(skipped) > 10 else '')
+            text += f"\n\n등록하지 않음 (읽는 법이 없거나 너무 짧음): {len(skipped)}개\n{shown}"
+        if added:
+            text += "\n\n목록 맨 뒤에 추가했습니다. 확인한 뒤 저장하세요."
+        self._notice('위키 인물 추가', text)
+
+    def _add_terms(self, terms):
+        """terms 중 없는 용어만 맨 뒤에 추가한다. 반환: (추가한 수, 이미 있어 건너뛴 수)."""
+        added = skipped = 0
+        existing = {src.text().strip() for _w, src, _t in self.rows}
+        for source, target in terms.items():
+            source, target = str(source).strip(), str(target).strip()
+            if not source or not target:
+                continue
+            if source in existing:
+                skipped += 1
+                continue
+            existing.add(source)
+            self.dictionary[source] = target
+            self.add_row(source, target)
+            added += 1
+        return added, skipped
 
     def open_ai_glossary_dialog(self):
         try:
@@ -619,25 +836,7 @@ class DictionaryDialog(QDialog):
             QMessageBox.information(self, 'AI 용어집', '추출된 용어가 없습니다.')
             return
 
-        added = 0
-        skipped = 0
-        existing = {src.text().strip() for _w, src, _t in self.rows}
-
-        for source, target in glossary.items():
-            source = str(source).strip()
-            target = str(target).strip()
-
-            if not source or not target:
-                continue
-
-            if source in existing:
-                skipped += 1
-                continue
-
-            existing.add(source)
-            self.dictionary[source] = target
-            self.add_row(source, target)
-            added += 1
+        added, skipped = self._add_terms(glossary)
 
         if hasattr(parent, 'log_panel'):
             parent.log_panel.add_log(f"[AI 용어집] 추출 완료: {len(glossary)}개 / 추가: {added}개 / 기존 용어: {skipped}개")

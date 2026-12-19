@@ -398,6 +398,7 @@ PIN_TRANSLATE = [
 PIN_DICTIONARY = [
     ('20-b01', '+ 용어 추가'), ('20-b02', 'AI 용어집 추가'), ('20-b03', '전체 삭제'),
     ('20-b04', '취소'), ('20-b05', '저장'), ('20-b06', '초기화'),
+    ('20-b07', '위키 인물 추가'),
 ]
 
 PIN_GLOSSARY_AI = [
@@ -444,7 +445,7 @@ def test_pin_dictionary_dialog(app):
     d = DictionaryDialog(None, "t", {"a": "b", "c": "d"}, model="m", rpm=5, ai_target=None)
     assert _describe(d) == PIN_DICTIONARY
     rows = [b for b in ui_codes.buttons_of(d) if b.text() == "×"]
-    assert [ui_codes.button_code(b) for b in rows] == ["20-b07", "20-b08"]
+    assert [ui_codes.button_code(b) for b in rows] == ["20-b08", "20-b09"]
     d.add_row("x", "y")
     assert _describe(d) == PIN_DICTIONARY            # 행 추가해도 고정 버튼 번호 그대로
     d.deleteLater()
